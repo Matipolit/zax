@@ -155,6 +155,15 @@ bugs found on the way: rows a list touched twice were placed twice and the secon
   marked the list's path, so placement didn't reach it
 cost: the scrollbar is an estimate until the rows have been seen; an offset doesn't bring a far row near
 
+### 17. Styled text costs plain text nothing  [CHECK] (components step 1)
+hypothesis: text now carries a style and spans, a brush that knows its span, and decorations made with
+  its glyphs; plain text should pay none of it
+result: A/B against the commit before, interleaved, 3 runs each, E-core (core 9): open the thread 53–56
+  vs 54–61 ms, stream a word following the end 0.088–0.090 vs 0.088–0.094 ms, append a row 0.049 vs
+  0.045–0.049 ms: no change beyond noise
+why: plain text pushes no ranged styles, has no decorations or links, and its glyph key grew by two
+  integers (the variation coordinates' hash and the synthesis flags, which bold in a variable font needs)
+
 ### Reverted / not done
 - Taffy block layout for the long column instead of flex: −18% of Taffy's time. Lists made it moot.
 - Grouping rows into nested columns of 32: Taffy 0.4 → 0.12 ms. Lists do better without changing the tree.

@@ -233,6 +233,8 @@ pub(crate) enum Modifier {
     Layer,
     OnClick(Handler),
     Clip,
+    Hovered(Signal<bool>),
+    Pressed(Signal<bool>),
     Cursor(CursorShape),
     Measure(Signal<(f32, f32)>),
     /// A size along one axis that may change: layout class.
@@ -263,6 +265,8 @@ impl<V: View> View for Styled<V> {
             Modifier::Layer => ui.borrow_mut().set_layer(id, true),
             Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
             Modifier::Clip => ui.borrow_mut().set_clip(id, true),
+            Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
+            Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
             Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
             Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
             Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
@@ -393,6 +397,17 @@ pub trait ViewExt: View + Sized {
     /// that isn't in a layer, and costs a swapchain; use it for large things that move.
     fn layer(self) -> Styled<Self> {
         styled(self, Modifier::Layer)
+    }
+
+    /// Sets `into` while the pointer is over it (and over nothing above it that takes the
+    /// pointer).
+    fn hovered(self, into: Signal<bool>) -> Styled<Self> {
+        styled(self, Modifier::Hovered(into))
+    }
+
+    /// Sets `into` while a press that went down on it is held.
+    fn pressed(self, into: Signal<bool>) -> Styled<Self> {
+        styled(self, Modifier::Pressed(into))
     }
 
     /// The pointer's look over it, and over what it holds that has none of its own: `Text` over

@@ -84,12 +84,13 @@ fn box_shadow(lo: vec2<f32>, hi: vec2<f32>, p: vec2<f32>, sigma: f32, radius: f3
     let high = q.y + half.y;
     let start = clamp(-3.0 * sigma, low, high);
     let end = clamp(3.0 * sigma, low, high);
-    let step = (end - start) / 4.0;
-    var y = start + step * 0.5;
+    // Not `step`: naga took a local of that name for the builtin, and the shadow came out empty.
+    let dy = (end - start) / 4.0;
+    var y = start + dy * 0.5;
     var value = 0.0;
     for (var i = 0; i < 4; i++) {
-        value += shadow_row(q.x, q.y - y, sigma, corner, half) * gaussian(y, sigma) * step;
-        y += step;
+        value += shadow_row(q.x, q.y - y, sigma, corner, half) * gaussian(y, sigma) * dy;
+        y += dy;
     }
     return value;
 }

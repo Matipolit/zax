@@ -1397,6 +1397,14 @@ impl Ui {
                 self.damage_viewport(id, &new);
             }
         }
+        // A clipping box that changed shows another part of what it holds, which keeps its place
+        // and isn't entered: what it showed and shows is repainted, and text it brings into view
+        // gets its glyphs.
+        if self.node(id).clips && was_placed && moved {
+            self.damage_viewport(id, &old);
+            self.damage_viewport(id, &new);
+            self.raster_pending = true;
+        }
         let same_place = was_placed && old.local.x == new.local.x && old.local.y == new.local.y && old.surface == new.surface && old.clip == new.clip && old.alpha == new.alpha && old.zoom == new.zoom;
         match painted {
             // New text where the old was: only from its first changed glyph on (text appended to
@@ -2668,6 +2676,34 @@ mod tests {
             assert_eq!(ui.hit(50.0, 20.0), Some(child));
         });
         s.dispose();
+    }
+
+    #[test]
+    fn a_clipping_box_that_grows_shows_and_repaints_what_it_hid() {
+        let mut ui = ui();
+        let a = ui.new_text("first", 15.0, rgb(0xffffff));
+        let b = ui.new_text("second", 15.0, rgb(0xffffff));
+        for t in [a, b] {
+            ui.update_style(t, |s| s.size.height = Dimension::length(20.0));
+        }
+        let spacer = sized_box(&mut ui, 10.0, 40.0, 0x000000);
+        ui.set_background(spacer, None);
+        let inner = column(&mut ui, 0.0, &[a, spacer, b]);
+        ui.update_style(inner, |s| s.flex_shrink = 0.0);
+        let clip = column(&mut ui, 0.0, &[inner]);
+        ui.update_style(clip, |s| s.size.height = Dimension::length(20.0));
+        ui.set_clip(clip, true);
+        let root = column(&mut ui, 0.0, &[clip]);
+        ui.set_root(root);
+        ui.layout();
+        assert_eq!(glyphs(&ui, b), 0, "hidden by the clip");
+        ui.take_damage();
+        ui.update_style(clip, |s| s.size.height = Dimension::length(80.0));
+        ui.layout();
+        assert!(glyphs(&ui, b) > 0, "shown, it has its glyphs");
+        let d = ui.take_damage();
+        let e = ui.extent(b);
+        assert!(d.rects().iter().any(|r| r.intersects(&e)), "and is repainted: {e:?} {:?}", d.rects());
     }
 
     #[test]

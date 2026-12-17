@@ -171,10 +171,35 @@ fn main() {
     are never shaded.
   - A thin scrollbar shows the position, drawn over the content. It can't be dragged yet.
 - **Modifiers on every view** (`ViewExt`):
-  - layout: `padding`, `padding_xy`, `gap`, `size`, `width`, `height`, `min_width`, `max_width`,
-    `grow`, `align_center`, `align_start`, `justify_center`, `justify_between`
-  - paint: `background`, `border`, `radius`, `visible` (hidden keeps its space)
-  - input: `on_click`
+  - layout: `padding`, `padding_xy`, `gap`, `size`, `width` and `height` (values or signals),
+    `min_width`, `max_width`, `grow`, `align_center`, `align_start`, `justify_center`,
+    `justify_between`
+  - paint: `background`, `border`, `radius`, `shadow`, `visible` (hidden keeps its space),
+    `clip`
+  - transform (nothing laid out again): `offset`, `scale`, `opacity`, `layer`
+  - input: `on_click`, `hovered`, `pressed`, `cursor`
+  - `measure`: its laid-out size into a signal, for a box that animates toward its content's
+    height. If what reads it changes layout, one more pass follows in the same update.
+- **Design values** (`theme`): every colour role (canvas, surfaces, borders, three text
+  strengths, accent, status, link, code, hover and press overlays) is made in OKLCH from one
+  accent, with the neutrals leaning toward its hue. Then type sizes on a 4 px grid, spacing,
+  radii, two shadows and three motion presets. `Theme::plasma()` (the default) reads the accent,
+  light or dark, and the fonts from Plasma's `kdeglobals` once at start; `.light()` and `.dark()`
+  give the other mode. Tests hold the text and status colours to WCAG contrast in both modes.
+- **Shadows:** a blurred rounded rectangle worked out in closed form in the one shader, counted
+  in damage and in subtree bounds, so a shadow reaching into view from something scrolled out
+  still paints.
+- **Icons:** `icon(Icon::Copy)`, 27 of Lucide's line icons (`tools/lucide.py` writes them into
+  `src/icons_data.rs`), stroked into the glyph atlas once per size when first shown, tinted, and
+  turned with `.rotation(degrees)` in the shader (a paint change).
+- **Styled text:** `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`.
+  Spans take weight, italic, size, colour, monospace, inline code (on a rounded background),
+  underline, strike and links; a link underlines while hovered, shows the pointer, and hands its
+  target to `.on_link`. All of it is one text layout, one node. `text` takes the theme's font and
+  line height.
+- **Cursor shapes:** `.cursor(CursorShape::Text)`, set through `wp_cursor_shape_v1` only when the
+  shape under the pointer changes.
+- `cargo run --release --example gallery` shows all of this; `GALLERY_LIGHT=1` in light.
 - **Timers.** `cx.interval`, `cx.timeout` and effects belong to the scope they're made in and
   stop with it. An effect's rerun disposes what its previous run made. That's how the spinner and
   the caret stop costing anything once hidden or unfocused.
@@ -344,7 +369,9 @@ counts cycles, which is what costs energy.
 
 In rough order:
 
-- **Keyboard and text input** (xkbcommon, compose keys): the composer needs them.
+- **Step 2 of the components** (`docs/superpowers/specs/2026-12-17-zax-components-design.md`):
+  keyboard (xkbcommon, compose keys), editing and selection with a styling hook, the clipboard,
+  and popups. The composer needs all four.
 - **Scrolling by moving kept pixels.** A scroll repaints its whole view, and with 4 swapchain
   images each such repaint is drawn into each of them. Following a stream, that is 98.6% of the
   pixels zax draws (0.71% GPU here). Keeping one retained image that is always current, moving

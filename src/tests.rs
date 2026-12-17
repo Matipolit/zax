@@ -892,7 +892,7 @@ fn inline_code_gets_a_background_behind_its_glyphs_and_inside_its_ink() {
     let t = node(&d, "call f(x) now");
     let e = d.ui.borrow().extent(t);
     let inst = instances(&d, e);
-    let bg = inst.iter().position(|i| i.params[2] == 0.0 && i.color == theme.sunken).expect("a code background");
+    let bg = inst.iter().position(|i| i.params[2] == 0.0 && i.color == theme.code).expect("a code background");
     let r = inst[bg].bounds();
     assert_eq!(e.union(&r), e, "the extent holds the background");
     let inside: Vec<usize> = inst.iter().enumerate().filter(|(_, i)| i.params[2] == 1.0 && r.union(&i.bounds()) == r).map(|(n, _)| n).collect();
@@ -1020,4 +1020,23 @@ fn the_cursor_is_set_only_when_it_changes() {
     assert_eq!(crate::app::cursor_change(&mut last, Default), None);
     assert_eq!(crate::app::cursor_change(&mut last, Text), Some(Text));
     assert_eq!(crate::app::cursor_change(&mut last, Text), None);
+}
+
+#[test]
+fn a_view_reports_hover_and_press() {
+    let mut sigs = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let (h, p) = (cx.signal(false), cx.signal(false));
+        sigs = Some((h, p));
+        column((column((text("press me"),)).hovered(h).pressed(p),)).align_start()
+    });
+    let (h, p) = sigs.unwrap();
+    point_at(&mut d, "press me");
+    assert!(h.get() && !p.get());
+    d.press();
+    assert!(p.get());
+    d.release();
+    assert!(!p.get());
+    d.pointer_move(390.0, 290.0);
+    assert!(!h.get());
 }

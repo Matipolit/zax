@@ -52,7 +52,7 @@ pub struct SpanStyle {
     pub size: Option<f32>,
     pub color: Option<[f32; 4]>,
     pub mono: bool,
-    /// Inline code: monospace, a size smaller, on the theme's sunken colour.
+    /// Inline code: monospace, a size smaller, on the theme's code colour.
     pub code: bool,
     /// A rounded rectangle behind its glyphs, line by line.
     pub background: Option<[f32; 4]>,
@@ -208,6 +208,10 @@ impl Hasher for FxHasher {
 struct GlyphKey {
     font: u64,
     index: u32,
+    /// Its variation coordinates, hashed (a variable font's weight is one), and whether it is
+    /// emboldened or slanted to stand in for a face the font lacks.
+    coords: u64,
+    synthesis: u8,
     glyph: u32,
     size_bits: u32,
     subpixel: u8,
@@ -483,11 +487,21 @@ impl TextSystem {
                 let font = run.run().font();
                 let font_size = run.run().font_size();
                 let Some(font_ref) = FontRef::from_index(font.data.data(), font.index as usize) else { continue };
+                let coords = {
+                    let mut h = FxHasher::default();
+                    for c in run.run().normalized_coords() {
+                        h.write_u32(c.to_bits() as u32);
+                    }
+                    h.finish()
+                };
+                let synthesis = run.run().synthesis();
+                let skew = synthesis.skew().filter(|a| *a != 0.0);
+                let synth = synthesis.embolden() as u8 | (skew.is_some() as u8) << 1;
                 let key_of = |g: &parley::Glyph| {
                     let fract = g.x - g.x.floor();
                     let subpixel = ((fract * SUBPIXEL_STEPS).round() as u8) % SUBPIXEL_STEPS as u8;
                     let x = g.x.floor() as i32 + if (fract * SUBPIXEL_STEPS).round() >= SUBPIXEL_STEPS { 1 } else { 0 };
-                    (GlyphKey { font: font.data.id(), index: font.index, glyph: g.id, size_bits: font_size.to_bits(), subpixel }, x, g.y.round() as i32)
+                    (GlyphKey { font: font.data.id(), index: font.index, coords, synthesis: synth, glyph: g.id, size_bits: font_size.to_bits(), subpixel }, x, g.y.round() as i32)
                 };
                 // Built only if a glyph of the run is missing from the atlas: with hinting on,
                 // building one runs the font's own setup, which costs more than placing every
@@ -504,7 +518,17 @@ impl TextSystem {
                         Some(slot) => *slot,
                         None => {
                             let offset = swash::zeno::Vector::new(subpixel as f32 / SUBPIXEL_STEPS, 0.0);
-                            let image = scaler.as_mut().and_then(|s| Render::new(&[Source::Outline]).format(Format::Alpha).offset(offset).render(s, g.id as u16));
+                            let image = scaler.as_mut().and_then(|s| {
+                                let mut render = Render::new(&[Source::Outline]);
+                                render.format(Format::Alpha).offset(offset);
+                                if synthesis.embolden() {
+                                    render.embolden(font_size / 32.0);
+                                }
+                                if let Some(angle) = skew {
+                                    render.transform(Some(swash::zeno::Transform::skew(swash::zeno::Angle::from_degrees(angle), swash::zeno::Angle::ZERO)));
+                                }
+                                render.render(s, g.id as u16)
+                            });
                             let slot = match image {
                                 Some(img) if img.placement.width > 0 && img.placement.height > 0 => {
                                     // A full atlas drops the glyph (an empty place); a real
@@ -539,6 +563,25 @@ impl TextSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The atlas slot of the first glyph of `text` set at `weight` in Ubuntu Sans (a variable
+    /// font: one file, its weight an axis).
+    fn first_glyph_uv(ts: &mut TextSystem, text: &str, weight: u16) -> [f32; 4] {
+        let style = TextStyle { family: "Ubuntu Sans".into(), ..TextStyle::plain(20.0, [1.0; 4]) };
+        let spans = vec![(0..text.len(), SpanStyle { weight: Some(weight), ..SpanStyle::default() })];
+        let mut block = ts.shape(text, &style, &spans, 1.0);
+        ts.rasterize(&mut block);
+        block.glyphs[0].uv
+    }
+
+    #[test]
+    fn a_glyph_at_another_weight_of_a_variable_font_is_its_own_image() {
+        let mut ts = TextSystem::new();
+        let regular = first_glyph_uv(&mut ts, "o", 400);
+        let bold = first_glyph_uv(&mut ts, "o", 700);
+        assert_ne!(regular, bold, "the bold o isn't the regular one's image");
+        assert_eq!(first_glyph_uv(&mut ts, "o", 700), bold, "and is made once");
+    }
 
     #[test]
     fn shelves_pack_without_overlap() {

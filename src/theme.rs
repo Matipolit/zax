@@ -96,6 +96,8 @@ pub struct Theme {
     pub negative: Color,
     pub warning: Color,
     pub link: Color,
+    /// Behind inline code: a faint tint of the text, so it shows on any surface.
+    pub code: Color,
     /// Laid over a surface while hovered and pressed (see `over`).
     pub hover: Color,
     pub pressed: Color,
@@ -119,7 +121,7 @@ impl Default for Theme {
 
 /// Lightness of the neutral roles: canvas, sunken, surface, raised, border, border_strong,
 /// text, text_dim, text_faint.
-const DARK_STEPS: [f32; 9] = [0.18, 0.155, 0.215, 0.25, 0.30, 0.38, 0.93, 0.72, 0.55];
+const DARK_STEPS: [f32; 9] = [0.18, 0.155, 0.215, 0.265, 0.30, 0.38, 0.93, 0.72, 0.55];
 const LIGHT_STEPS: [f32; 9] = [0.985, 0.955, 1.0, 1.0, 0.90, 0.82, 0.22, 0.45, 0.60];
 const NEUTRAL_CHROMA: f32 = 0.012;
 
@@ -163,11 +165,12 @@ impl Theme {
             negative: status(25.0),
             warning: status(75.0),
             link,
+            code: alpha(text, if dark { 0.09 } else { 0.07 }),
             hover: alpha(text, 0.06),
             pressed: alpha(text, 0.10),
             type_scale: TypeScale { caption: ts(12.0, 16.0), small: ts(13.0, 20.0), body: ts(15.0, 24.0), title: ts(18.0, 24.0), heading: ts(22.0, 28.0) },
-            shadow_rest: if dark { shadow(1.0, 2.0, 0.35) } else { shadow(1.0, 2.0, 0.10) },
-            shadow_float: if dark { shadow(8.0, 12.0, 0.45) } else { shadow(8.0, 14.0, 0.16) },
+            shadow_rest: if dark { shadow(1.0, 3.0, 0.5) } else { shadow(1.0, 2.0, 0.10) },
+            shadow_float: if dark { shadow(10.0, 16.0, 0.6) } else { shadow(8.0, 14.0, 0.16) },
             motion: Motion {
                 quick: Transition::tween(120, Ease::Out),
                 standard: Transition::Spring { response: 0.3, damping: 1.0 },

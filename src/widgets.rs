@@ -194,11 +194,11 @@ impl Rich {
     }
 }
 
-/// The theme's colours for what spans ask by role: code on `sunken`, links in `link`.
+/// The theme's colours for what spans ask by role: code on `code`, links in `link`.
 fn themed(theme: &Theme, mut spans: Vec<Span>) -> Vec<Span> {
     for s in &mut spans {
         if s.style.code && s.style.background.is_none() {
-            s.style.background = Some(theme.sunken);
+            s.style.background = Some(theme.code);
         }
         if s.style.link.is_some() && s.style.color.is_none() {
             s.style.color = Some(theme.link);

@@ -12,7 +12,7 @@ out=$(realpath -m "$1")
 shift
 cd "$root"
 . "$root/tools/headless.sh"
-cargo build -q --release --example demo --example list --example "${SHOT_EXAMPLE:-demo}"
+cargo build -q --release --example demo --example list --example gallery --example "${SHOT_EXAMPLE:-demo}"
 demo=
 trap '[ -z "$demo" ] || kill $demo 2>/dev/null; headless_stop' EXIT
 headless_start "zax-shot-$$" 1600x1000 "${SHOT_SCALE:-1.25}"
