@@ -226,6 +226,11 @@ pub(crate) enum Modifier {
     Opacity(Prop<f32>),
     Layer,
     OnClick(Handler),
+    Clip,
+    Measure(Signal<(f32, f32)>),
+    /// A size along one axis that may change: layout class.
+    Width(Prop<f32>),
+    Height(Prop<f32>),
 }
 
 /// A view with one modifier applied after it's built.
@@ -250,6 +255,10 @@ impl<V: View> View for Styled<V> {
             Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
             Modifier::Layer => ui.borrow_mut().set_layer(id, true),
             Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
+            Modifier::Clip => ui.borrow_mut().set_clip(id, true),
+            Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
+            Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
+            Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
         }
         id
     }
@@ -285,12 +294,14 @@ pub trait ViewExt: View + Sized {
         self.layout(move |s| s.size = taffy::Size { width: Dimension::length(w), height: Dimension::length(h) })
     }
 
-    fn width(self, w: f32) -> Styled<Self> {
-        self.layout(move |s| s.size.width = Dimension::length(w))
+    /// Its width, logical pixels: a value, or a signal or closure (an animated width).
+    fn width(self, w: impl IntoProp<f32>) -> Styled<Self> {
+        styled(self, Modifier::Width(w.into_prop()))
     }
 
-    fn height(self, h: f32) -> Styled<Self> {
-        self.layout(move |s| s.size.height = Dimension::length(h))
+    /// Its height, logical pixels: a value, or a signal or closure (a panel growing open).
+    fn height(self, h: impl IntoProp<f32>) -> Styled<Self> {
+        styled(self, Modifier::Height(h.into_prop()))
     }
 
     fn min_width(self, w: f32) -> Styled<Self> {
@@ -374,6 +385,19 @@ pub trait ViewExt: View + Sized {
     /// that isn't in a layer, and costs a swapchain; use it for large things that move.
     fn layer(self) -> Styled<Self> {
         styled(self, Modifier::Layer)
+    }
+
+    /// Cuts what it holds to its box: it paints and takes the pointer only inside.
+    fn clip(self) -> Styled<Self> {
+        styled(self, Modifier::Clip)
+    }
+
+    /// Tells `into` its laid-out size, logical (before any offset or scale), after each layout
+    /// pass that changes it. What reads it runs after that pass; if that changes layout (a box
+    /// taking the height its content measured), one more pass follows in the same update,
+    /// never a loop. In a list, a row far from the view isn't laid out and tells nothing.
+    fn measure(self, into: Signal<(f32, f32)>) -> Styled<Self> {
+        styled(self, Modifier::Measure(into))
     }
 
     /// Runs `f` on a click: pressed and released over it.

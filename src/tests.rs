@@ -810,3 +810,47 @@ fn a_row_growing_above_the_view_moves_nothing_on_screen_and_repaints_nothing_the
     let view = Rect::new(0, 0, 300 - 12, 200);
     assert!(region.rects().iter().all(|r| r.intersect(&view).is_empty()), "only the scrollbar repaints: {region:?}");
 }
+
+#[test]
+fn measuring_reports_the_laid_out_size() {
+    let mut size = None;
+    let d = Driver::new(1.0, (800, 600), Theme::default(), |cx| {
+        let s = cx.signal((0.0f32, 0.0f32));
+        size = Some(s);
+        column((text("Measured").measure(s),)).align_start()
+    });
+    let size = size.unwrap();
+    let b = d.ui.borrow().bounds(node(&d, "Measured"));
+    assert!(b.w > 0.0 && b.h > 0.0);
+    assert_eq!(size.get(), (b.w, b.h));
+}
+
+#[test]
+fn measuring_costs_at_most_one_more_pass() {
+    let mut handles = None;
+    let mut d = Driver::new(1.0, (800, 600), Theme::default(), |cx| {
+        let words = cx.signal("short".to_owned());
+        let measured = cx.signal((0.0f32, 0.0f32));
+        // Bound directly: `cx.animated` would take the new height on the next frame.
+        let height = move || measured.get().1;
+        handles = Some(words);
+        column((
+            column((text(move || words.get()).measure(measured),)).height(height).clip(),
+        ))
+        .width(120.0)
+    });
+    let words = handles.unwrap();
+    d.ui.borrow_mut().take_visits();
+    words.set("a much longer text that wraps onto lines".to_owned());
+    d.update();
+    assert_eq!(d.ui.borrow_mut().take_visits().passes, 2, "the change, then the height it measured");
+    let t = node(&d, "a much longer text that wraps onto lines");
+    let (text_h, clip_h) = {
+        let ui = d.ui.borrow();
+        (ui.bounds(t).h, ui.bounds(ui.parent(t).unwrap()).h)
+    };
+    assert!(text_h > 30.0, "wrapped: {text_h}");
+    assert_eq!(clip_h, text_h, "the clip box took the measured height");
+    d.update();
+    assert_eq!(d.ui.borrow_mut().take_visits().passes, 0);
+}

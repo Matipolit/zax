@@ -137,6 +137,10 @@ struct Node {
     placed_scale: f32,
     /// Its own opacity, multiplied into what it holds.
     opacity: f32,
+    /// What it holds is cut to its box.
+    clips: bool,
+    /// Told its size, logical, each time a layout pass gives it a new one.
+    measure: Option<Signal<(f32, f32)>>,
     /// Set when it's the root of a layer.
     layer: Option<Box<LayerState>>,
     placed: bool,
@@ -219,6 +223,8 @@ pub struct Visits {
     pub rows: usize,
     /// Texts whose glyph quads were made on coming into view.
     pub rasterized: usize,
+    /// Layout passes run.
+    pub passes: usize,
 }
 
 /// How many pixels beyond its rectangle a primitive may paint: none. Every quad is drawn as its
@@ -472,6 +478,8 @@ impl Ui {
             placed_offset: (0.0, 0.0),
             scale: 1.0,
             placed_scale: 1.0,
+            clips: false,
+            measure: None,
             opacity: 1.0,
             layer: None,
             placed: false,
@@ -736,6 +744,10 @@ impl Ui {
                     reach: Some(p.reach.map_or(p.bounds, |r| r.intersect(&p.bounds))),
                     ..base
                 }
+            }
+            None if self.node(id).clips => {
+                let own = p.local.snap(self.scale);
+                Ctx { clip: Some(p.clip.map_or(own, |c| c.intersect(&own))), reach: Some(p.reach.map_or(p.bounds, |r| r.intersect(&p.bounds))), ..base }
             }
             None => base,
         }
@@ -1201,6 +1213,7 @@ impl Ui {
             return false;
         }
         self.layout_dirty = false;
+        self.count(|v| v.passes += 1);
         self.compute_layout();
         if let Some(root) = self.root {
             let ctx = self.root_ctx();
@@ -1276,6 +1289,13 @@ impl Ui {
         let (p, b) = (layout.padding, layout.border);
         let inset = [p.left + b.left, p.top + b.top, p.right + b.right, p.bottom + b.bottom];
         let loc = self.taffy_loc(id, &layout);
+        let size = (layout.size.width, layout.size.height);
+        if let Some(m) = self.node(id).measure
+            && (!was_placed || self.node(id).size != size)
+        {
+            // Its effects run after this pass, in the same update.
+            m.set(size);
+        }
         {
             let n = self.node_mut(id);
             if n.inset != inset {
@@ -1600,7 +1620,8 @@ impl Ui {
         }
         let mut has_layers = false;
         let mut overflow = 0.0f32;
-        let scrolls = n.scroll.is_some();
+        // What it holds can't paint or take the pointer outside its box.
+        let scrolls = n.scroll.is_some() || n.clips;
         for &c in &n.children {
             let cn = self.node(c);
             if cn.layer.is_some() {
@@ -1663,7 +1684,7 @@ impl Ui {
             }
             for &c in &n.children {
                 let cn = ui.node(c);
-                if cn.layer.is_none() && n.scroll.is_none() && !cn.sub.is_empty() {
+                if cn.layer.is_none() && n.scroll.is_none() && !n.clips && !cn.sub.is_empty() {
                     let s = child_sub(cn);
                     let u = n.sub.union(&s);
                     assert!((u.x - n.sub.x).abs() < 1e-3 && (u.y - n.sub.y).abs() < 1e-3 && (u.w - n.sub.w).abs() < 1e-3 && (u.h - n.sub.h).abs() < 1e-3, "{c:?} is within {id:?}'s subtree bounds: {s:?} {:?}", n.sub);
@@ -1757,6 +1778,29 @@ impl Ui {
 
     pub fn set_pressed_signal(&mut self, id: NodeId, s: Signal<bool>) {
         self.node_mut(id).pressed = Some(s);
+    }
+
+    /// Cuts what it holds to its box, or stops.
+    pub fn set_clip(&mut self, id: NodeId, on: bool) {
+        if self.node(id).clips != on {
+            self.node_mut(id).clips = on;
+            self.node_mut(id).content_dirty = true;
+            self.mark_dirty(id);
+        }
+    }
+
+    /// `s` is told its size, logical, after each layout pass that gives it a new one (and the
+    /// first).
+    pub fn set_measure(&mut self, id: NodeId, s: Signal<(f32, f32)>) {
+        self.node_mut(id).measure = Some(s);
+        if self.node(id).placed {
+            s.set(self.node(id).size);
+        }
+    }
+
+    /// Its parent, if it has one.
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).parent
     }
 
     /// Makes it focusable; `s` follows whether it has the focus.
@@ -2380,6 +2424,34 @@ mod tests {
         ui.set_visible(col, true);
         ui.layout();
         assert_eq!(ui.text.atlas.icons.len(), 1, "shown, it gets its image");
+    }
+
+    #[test]
+    fn a_clipping_box_cuts_its_children_to_its_bounds() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let child = sized_box(&mut ui, 100.0, 200.0, 0x00ff00);
+            ui.update_style(child, |s| s.flex_shrink = 0.0);
+            ui.set_hover_signal(child, reactive::signal(false));
+            let clip = column(&mut ui, 0.0, &[child]);
+            ui.update_style(clip, |s| s.size = taffy::Size { width: Dimension::length(100.0), height: Dimension::length(40.0) });
+            ui.set_clip(clip, true);
+            let root = column(&mut ui, 0.0, &[clip]);
+            ui.set_root(root);
+            ui.layout();
+            let boxr = ui.bounds(clip).snap(1.25);
+            let inst = painted(&ui, Rect::new(0, 0, 1000, 800));
+            let green: Vec<&Instance> = inst.iter().filter(|i| i.color == rgb(0x00ff00)).collect();
+            assert_eq!(green.len(), 1);
+            assert_eq!(green[0].bounds(), boxr, "cut to the box");
+            ui.take_visits();
+            assert!(painted(&ui, Rect::new(0, boxr.y1 + 10, 100, 20)).is_empty(), "below the box, nothing of it is painted");
+            assert_eq!(ui.take_visits().painted, 1, "nor entered: only the root is");
+            assert_eq!(ui.hit(50.0, 100.0), None, "below the box, the pointer doesn't reach it");
+            assert_eq!(ui.hit(50.0, 20.0), Some(child));
+        });
+        s.dispose();
     }
 
     #[test]
