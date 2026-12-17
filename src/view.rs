@@ -222,6 +222,7 @@ pub(crate) enum Modifier {
     Shadow(Prop<Option<Shadow>>),
     Visible(Prop<bool>),
     Offset(Prop<(f32, f32)>),
+    Scale(Prop<f32>),
     Opacity(Prop<f32>),
     Layer,
     OnClick(Handler),
@@ -245,6 +246,7 @@ impl<V: View> View for Styled<V> {
             Modifier::Shadow(p) => p.bind(move |s| ui.borrow_mut().set_shadow(id, s)),
             Modifier::Visible(p) => p.bind(move |v| ui.borrow_mut().set_visible(id, v)),
             Modifier::Offset(p) => p.bind(move |o| ui.borrow_mut().set_offset(id, o)),
+            Modifier::Scale(p) => p.bind(move |k| ui.borrow_mut().set_scale(id, k)),
             Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
             Modifier::Layer => ui.borrow_mut().set_layer(id, true),
             Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
@@ -351,6 +353,14 @@ pub trait ViewExt: View + Sized {
     /// the compositor moves it, in whole logical pixels, with nothing redrawn.
     fn offset(self, offset: impl IntoProp<(f32, f32)>) -> Styled<Self> {
         styled(self, Modifier::Offset(offset.into_prop()))
+    }
+
+    /// Scales it, and what it holds, about its centre, without taking or giving up layout space:
+    /// nothing is laid out again; text is drawn stretched, so keep scales near 1 or brief (a
+    /// press, something appearing). Animate it with `cx.animated`. A `.layer()` under it is
+    /// placed by the scale but not drawn scaled.
+    fn scale(self, scale: impl IntoProp<f32>) -> Styled<Self> {
+        styled(self, Modifier::Scale(scale.into_prop()))
     }
 
     /// Its opacity, 0 to 1, multiplied into what it holds. Fully transparent, it paints nothing

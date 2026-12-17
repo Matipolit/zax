@@ -118,6 +118,10 @@ struct Node {
     /// layer's in whole logical pixels).
     offset: (f32, f32),
     placed_offset: (f32, f32),
+    /// Scaled by this about its centre, with what it holds, without taking or giving up layout
+    /// space; and the scale last placed.
+    scale: f32,
+    placed_scale: f32,
     /// Its own opacity, multiplied into what it holds.
     opacity: f32,
     /// Set when it's the root of a layer.
@@ -170,6 +174,8 @@ struct Ctx {
     clip: Option<Rect>,
     alpha: f32,
     reach: Option<LRect>,
+    /// How much its children are scaled, by the scales of their ancestors.
+    zoom: f32,
 }
 
 /// A node where it is: its box in the window and in its surface, and what it paints with.
@@ -182,6 +188,9 @@ struct Placed {
     clip: Option<Rect>,
     alpha: f32,
     reach: Option<LRect>,
+    /// How much it is scaled, its own scale and its ancestors': its box is scaled already; what
+    /// it draws inside is scaled by this.
+    zoom: f32,
 }
 
 /// How many nodes the last passes visited, for measuring and tests: placed by a layout pass,
@@ -448,6 +457,8 @@ impl Ui {
             size: (0.0, 0.0),
             offset: (0.0, 0.0),
             placed_offset: (0.0, 0.0),
+            scale: 1.0,
+            placed_scale: 1.0,
             opacity: 1.0,
             layer: None,
             placed: false,
@@ -657,23 +668,32 @@ impl Ui {
     /// Where the root is placed from: the window's own origin.
     fn root_ctx(&self) -> Ctx {
         let o = self.taffy.layout(self.window).unwrap().location;
-        Ctx { origin: (o.x, o.y), surface: None, surface_origin: (0.0, 0.0), clip: None, alpha: 1.0, reach: None }
+        Ctx { origin: (o.x, o.y), surface: None, surface_origin: (0.0, 0.0), clip: None, alpha: 1.0, reach: None, zoom: 1.0 }
     }
 
     /// It, placed by a parent that places children as `ctx` says.
     fn placed(&self, id: NodeId, ctx: &Ctx) -> Placed {
         let n = self.node(id);
-        let bounds = LRect::new(ctx.origin.0 + n.loc.0 + n.placed_offset.0, ctx.origin.1 + n.loc.1 + n.placed_offset.1, n.size.0, n.size.1);
+        let (z, k) = (ctx.zoom, n.placed_scale);
+        let (x, y) = (ctx.origin.0 + (n.loc.0 + n.placed_offset.0) * z, ctx.origin.1 + (n.loc.1 + n.placed_offset.1) * z);
+        let bounds = if k == 1.0 || n.layer.is_some() {
+            // A layer is placed by its ancestors' scales, not drawn scaled: the compositor shows it.
+            let z = if n.layer.is_some() { 1.0 } else { z };
+            LRect::new(x, y, n.size.0 * z, n.size.1 * z)
+        } else {
+            let (w, h) = (n.size.0 * z, n.size.1 * z);
+            LRect::new(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k)
+        };
         if n.layer.is_some() {
             // A layer starts a surface of its own, at whole logical pixels: what's inside is
             // placed within it, at full opacity; where it is, how opaque and what of it shows
             // are its state, for the compositor.
             let so = (bounds.x.round(), bounds.y.round());
             let reach = self.layer_info(id).map(|i| if i.alpha > 0.0 { LRect::new(i.position.0 as f32, i.position.1 as f32, i.size.0 as f32, i.size.1 as f32) } else { LRect::default() });
-            Placed { bounds, local: bounds.translate(-so.0, -so.1), surface: Some(id), surface_origin: so, clip: None, alpha: 1.0, reach }
+            Placed { bounds, local: bounds.translate(-so.0, -so.1), surface: Some(id), surface_origin: so, clip: None, alpha: 1.0, reach, zoom: 1.0 }
         } else {
             let local = bounds.translate(-ctx.surface_origin.0, -ctx.surface_origin.1);
-            Placed { bounds, local, surface: ctx.surface, surface_origin: ctx.surface_origin, clip: ctx.clip, alpha: ctx.alpha * n.opacity, reach: ctx.reach }
+            Placed { bounds, local, surface: ctx.surface, surface_origin: ctx.surface_origin, clip: ctx.clip, alpha: ctx.alpha * n.opacity, reach: ctx.reach, zoom: z * k }
         }
     }
 
@@ -686,13 +706,13 @@ impl Ui {
     /// As `child_ctx`; `shown`: a scroll area's content where it was last placed or painted, not
     /// where its offsets are now.
     fn child_ctx_at(&self, id: NodeId, p: &Placed, shown: bool) -> Ctx {
-        let base = Ctx { origin: (p.bounds.x, p.bounds.y), surface: p.surface, surface_origin: p.surface_origin, clip: p.clip, alpha: p.alpha, reach: p.reach };
+        let base = Ctx { origin: (p.bounds.x, p.bounds.y), surface: p.surface, surface_origin: p.surface_origin, clip: p.clip, alpha: p.alpha, reach: p.reach, zoom: p.zoom };
         match self.node(id).scroll.as_deref() {
             Some(state) => {
                 let viewport = p.local.snap(self.scale);
                 let (ox, oy) = if shown { state.shown } else { state.offset() };
                 Ctx {
-                    origin: (p.bounds.x - ox, p.bounds.y - oy),
+                    origin: (p.bounds.x - ox * p.zoom, p.bounds.y - oy * p.zoom),
                     clip: Some(p.clip.map_or(viewport, |c| c.intersect(&viewport))),
                     reach: Some(p.reach.map_or(p.bounds, |r| r.intersect(&p.bounds))),
                     ..base
@@ -733,7 +753,7 @@ impl Ui {
     /// Where its glyphs start, physical pixels in its surface: inside its padding.
     fn text_origin(n: &Node, p: &Placed, scale: f32) -> (i32, i32) {
         let [left, top, ..] = n.inset;
-        (((p.local.x + left) * scale).round() as i32, ((p.local.y + top) * scale).round() as i32)
+        (((p.local.x + left * p.zoom) * scale).round() as i32, ((p.local.y + top * p.zoom) * scale).round() as i32)
     }
 
     /// The pixels it paints itself, placed as `p` says: exactly what `emit` can touch.
@@ -758,9 +778,9 @@ impl Ui {
         let d = &n.decor;
         let mut e = if d.background.is_some() || d.border > 0.0 || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
         if let Some(s) = &d.shadow {
-            e = e.union(&shadow_quad(p.local, s, d.radius, scale).bounds());
+            e = e.union(&shadow_quad(p.local, s, d.radius, scale, p.zoom).bounds());
         }
-        let ink = ink.outset(AA);
+        let ink = ink.scaled(p.zoom).outset(AA);
         if !ink.is_empty() {
             let (ox, oy) = Self::text_origin(n, p, scale);
             e = e.union(&Rect { x0: ink.x0 + ox, y0: ink.y0 + oy, x1: ink.x1 + ox, y1: ink.y1 + oy });
@@ -798,7 +818,7 @@ impl Ui {
         if !n.shown || !n.placed || n.layer.is_some() || p.alpha <= INVISIBLE {
             return;
         }
-        let mut r = n.sub.translate(p.local.x, p.local.y).cover(self.scale);
+        let mut r = n.sub.scaled(p.zoom).translate(p.local.x, p.local.y).cover(self.scale);
         if let Some(c) = p.clip {
             r = r.intersect(&c);
         }
@@ -1021,6 +1041,23 @@ impl Ui {
         }
     }
 
+    /// Scales it, and what it holds, by `scale` about its centre, without taking or giving up
+    /// layout space: the next pass moves it whole. A layer under it is placed by the scale but
+    /// not drawn scaled.
+    pub fn set_scale(&mut self, id: NodeId, scale: f32) {
+        let scale = scale.max(0.0);
+        if self.node(id).scale != scale {
+            self.node_mut(id).scale = scale;
+            if self.node(id).wrapper.is_some()
+                && let Some(p) = self.node(id).parent
+                && let Some(state) = self.node_mut(p).list.as_deref_mut()
+            {
+                state.touched.push(id);
+            }
+            self.mark_parent_dirty(id);
+        }
+    }
+
     /// Its opacity, 0 to 1, multiplied into what it holds. Painting applies it: nothing is
     /// placed again.
     pub fn set_opacity(&mut self, id: NodeId, opacity: f32) {
@@ -1200,10 +1237,11 @@ impl Ui {
             n.loc = loc;
             n.size = (layout.size.width, layout.size.height);
             n.placed_offset = applied_offset(n);
+            n.placed_scale = n.scale;
         }
         let new = self.placed(id, &ctx);
         let content = self.node(id).content_dirty;
-        let moved = old.local != new.local || old.surface != new.surface || old.clip != new.clip || old.alpha != new.alpha;
+        let moved = old.local != new.local || old.surface != new.surface || old.clip != new.clip || old.alpha != new.alpha || old.zoom != new.zoom;
         if content || moved || !was_placed {
             self.prepare(id);
             self.rasterize_if_in_view(id, &new);
@@ -1228,7 +1266,7 @@ impl Ui {
                 self.damage_viewport(id, &new);
             }
         }
-        let same_place = was_placed && old.local.x == new.local.x && old.local.y == new.local.y && old.surface == new.surface && old.clip == new.clip && old.alpha == new.alpha;
+        let same_place = was_placed && old.local.x == new.local.x && old.local.y == new.local.y && old.surface == new.surface && old.clip == new.clip && old.alpha == new.alpha && old.zoom == new.zoom;
         match painted {
             // New text where the old was: only from its first changed glyph on (text appended to
             // a paragraph damages its last lines, not all of them).
@@ -1338,8 +1376,8 @@ impl Ui {
         // Where it is on screen, before and after: a row that moved in its list by as much as its
         // scroll area's offset (rows above it laid out, the view held still) stays where it was.
         let same = |a: f32, b: f32| (a - b).abs() < 0.01;
-        let (now, was) = ((ctx.origin.0 + loc.0, ctx.origin.1 + loc.1), (old_ctx.origin.0 + n.loc.0, old_ctx.origin.1 + n.loc.1));
-        if same(now.0, was.0) && same(now.1, was.1) && offset == n.placed_offset && ctx.surface_origin == old_ctx.surface_origin {
+        let (now, was) = ((ctx.origin.0 + loc.0 * ctx.zoom, ctx.origin.1 + loc.1 * ctx.zoom), (old_ctx.origin.0 + n.loc.0 * old_ctx.zoom, old_ctx.origin.1 + n.loc.1 * old_ctx.zoom));
+        if same(now.0, was.0) && same(now.1, was.1) && offset == n.placed_offset && n.scale == n.placed_scale && ctx.zoom == old_ctx.zoom && ctx.surface_origin == old_ctx.surface_origin {
             self.node_mut(c).loc = loc;
             return;
         }
@@ -1352,6 +1390,7 @@ impl Ui {
         let n = self.node_mut(c);
         n.loc = loc;
         n.placed_offset = offset;
+        n.placed_scale = n.scale;
         let new = self.placed(c, &ctx);
         self.damage_sub(c, &new);
     }
@@ -1427,7 +1466,7 @@ impl Ui {
         if !n.visible || p.alpha <= INVISIBLE {
             return;
         }
-        let mut reach = n.sub.translate(p.local.x, p.local.y).cover(self.scale);
+        let mut reach = n.sub.scaled(p.zoom).translate(p.local.x, p.local.y).cover(self.scale);
         if let Some(c) = p.clip {
             reach = reach.intersect(&c);
         }
@@ -1448,7 +1487,7 @@ impl Ui {
         let ctx = self.child_ctx(id, p);
         let n = self.node(id);
         let range = match n.list {
-            Some(_) => self.list_range(id, reach.y0 as f32 / self.scale - p.local.y, reach.y1 as f32 / self.scale - p.local.y),
+            Some(_) => self.list_range(id, (reach.y0 as f32 / self.scale - p.local.y) / p.zoom, (reach.y1 as f32 / self.scale - p.local.y) / p.zoom),
             None => 0..n.children.len(),
         };
         let children: Vec<NodeId> = n.children[range].to_vec();
@@ -1490,7 +1529,7 @@ impl Ui {
             }
             has_layers |= cn.has_layers;
             if !scrolls {
-                let s = cn.sub.translate(cn.loc.0 + cn.placed_offset.0, cn.loc.1 + cn.placed_offset.1);
+                let s = child_sub(cn);
                 if !s.is_empty() {
                     overflow = overflow.max(cn.loc.1 - s.y).max(s.y + s.h - (cn.loc.1 + cn.size.1));
                 }
@@ -1545,7 +1584,7 @@ impl Ui {
             for &c in &n.children {
                 let cn = ui.node(c);
                 if cn.layer.is_none() && n.scroll.is_none() && !cn.sub.is_empty() {
-                    let s = cn.sub.translate(cn.loc.0 + cn.placed_offset.0, cn.loc.1 + cn.placed_offset.1);
+                    let s = child_sub(cn);
                     let u = n.sub.union(&s);
                     assert!((u.x - n.sub.x).abs() < 1e-3 && (u.y - n.sub.y).abs() < 1e-3 && (u.w - n.sub.w).abs() < 1e-3 && (u.h - n.sub.h).abs() < 1e-3, "{c:?} is within {id:?}'s subtree bounds: {s:?} {:?}", n.sub);
                 }
@@ -1577,13 +1616,13 @@ impl Ui {
         };
         let d = &n.decor;
         if let Some(s) = &d.shadow {
-            push(out, shadow_quad(p.local, s, d.radius, scale));
+            push(out, shadow_quad(p.local, s, d.radius, scale, p.zoom));
         }
         if let Some(bg) = d.background {
-            push(out, Instance::quad(r, bg, d.radius * scale, 0.0));
+            push(out, Instance::quad(r, bg, d.radius * scale * p.zoom, 0.0));
         }
         if d.border > 0.0 {
-            push(out, Instance::quad(r, d.border_color, d.radius * scale, d.border * scale));
+            push(out, Instance::quad(r, d.border_color, d.radius * scale * p.zoom, d.border * scale * p.zoom));
         }
         match &n.kind {
             Kind::Box => {}
@@ -1606,7 +1645,7 @@ impl Ui {
                 if let Some(block) = &t.block {
                     let (ox, oy) = Self::text_origin(n, p, scale);
                     for g in &block.glyphs {
-                        push(out, g.offset(ox, oy));
+                        push(out, if p.zoom == 1.0 { g.offset(ox, oy) } else { g.scaled(p.zoom).offset_f(ox as f32, oy as f32) });
                     }
                 }
             }
@@ -1656,13 +1695,13 @@ impl Ui {
             return;
         }
         // Layers under it aren't in its subtree bounds: with any, it is always entered.
-        if !n.has_layers && !n.sub.translate(p.bounds.x, p.bounds.y).contains(x, y) {
+        if !n.has_layers && !n.sub.scaled(p.zoom).translate(p.bounds.x, p.bounds.y).contains(x, y) {
             return;
         }
         self.count(|v| v.hit += 1);
         let ctx = self.child_ctx(id, p);
         let range = match n.list {
-            Some(_) if !n.has_layers => self.list_range(id, y - p.bounds.y, y - p.bounds.y),
+            Some(_) if !n.has_layers => self.list_range(id, (y - p.bounds.y) / p.zoom, (y - p.bounds.y) / p.zoom),
             _ => 0..n.children.len(),
         };
         for &c in n.children[range].iter().rev() {
@@ -1789,7 +1828,7 @@ impl Ui {
         if !n.visible || p.alpha <= INVISIBLE {
             return;
         }
-        let mut reach = n.sub.translate(p.local.x, p.local.y).cover(self.scale);
+        let mut reach = n.sub.scaled(p.zoom).translate(p.local.x, p.local.y).cover(self.scale);
         if let Some(c) = p.clip {
             reach = reach.intersect(&c);
         }
@@ -1802,7 +1841,7 @@ impl Ui {
         let range = match n.list {
             Some(_) => {
                 let r = reach.intersect(scissor);
-                self.list_range(id, r.y0 as f32 / self.scale - p.local.y, r.y1 as f32 / self.scale - p.local.y)
+                self.list_range(id, (r.y0 as f32 / self.scale - p.local.y) / p.zoom, (r.y1 as f32 / self.scale - p.local.y) / p.zoom)
             }
             None => 0..n.children.len(),
         };
@@ -1852,9 +1891,24 @@ impl Ui {
 
 /// What `glyphs` cover, relative to their text origin.
 /// The quad of a shadow under a box at `local` (logical, in its surface) with corners `radius`.
-fn shadow_quad(local: LRect, s: &Shadow, radius: f32, scale: f32) -> Instance {
-    let shape = LRect::new(local.x + s.offset.0 - s.spread, local.y + s.offset.1 - s.spread, local.w + 2.0 * s.spread, local.h + 2.0 * s.spread);
-    Instance::shadow(shape.snap(scale), (radius + s.spread).max(0.0) * scale, s.blur * scale, s.color)
+fn shadow_quad(local: LRect, s: &Shadow, radius: f32, scale: f32, zoom: f32) -> Instance {
+    let (spread, dx, dy) = (s.spread * zoom, s.offset.0 * zoom, s.offset.1 * zoom);
+    let shape = LRect::new(local.x + dx - spread, local.y + dy - spread, local.w + 2.0 * spread, local.h + 2.0 * spread);
+    Instance::shadow(shape.snap(scale), (radius + s.spread).max(0.0) * scale * zoom, s.blur * scale * zoom, s.color)
+}
+
+/// What a child adds to its parent's subtree bounds, in the parent's content coordinates: its
+/// own, moved by its offset and scaled about its centre.
+fn child_sub(cn: &Node) -> LRect {
+    let s = cn.sub;
+    let k = cn.placed_scale;
+    let s = if k == 1.0 || cn.layer.is_some() {
+        s
+    } else {
+        let (cx, cy) = (cn.size.0 / 2.0, cn.size.1 / 2.0);
+        LRect::new(cx + (s.x - cx) * k, cy + (s.y - cy) * k, s.w * k, s.h * k)
+    };
+    s.translate(cn.loc.0 + cn.placed_offset.0, cn.loc.1 + cn.placed_offset.1)
 }
 
 /// What a shadow under a box `b` may touch, logical, in the box's coordinates: a pixel more than
@@ -2024,6 +2078,143 @@ mod tests {
         assert!(!ui.needs_layout());
         ui.layout();
         assert_eq!(ui.take_visits().placed, 0);
+    }
+
+    /// A 100×100 box at (100, 100) holding a 50×50 box at (10, 10) in it.
+    fn boxed(ui: &mut Ui) -> (NodeId, NodeId) {
+        let child = sized_box(ui, 50.0, 50.0, 0x00ff00);
+        let ten = LengthPercentage::length(10.0);
+        let outer = ui.new_box(
+            BoxStyle { background: Some(rgb(0xff0000)), ..BoxStyle::default() },
+            Style { size: taffy::Size { width: Dimension::length(100.0), height: Dimension::length(100.0) }, padding: taffy::Rect { left: ten, right: ten, top: ten, bottom: ten }, align_items: taffy::AlignItems::START, ..Style::default() },
+        );
+        ui.set_children(outer, &[child]);
+        let hundred = LengthPercentage::length(100.0);
+        let root = ui.new_box(BoxStyle::default(), Style { padding: taffy::Rect { left: hundred, right: hundred, top: hundred, bottom: hundred }, align_items: taffy::AlignItems::START, ..Style::default() });
+        ui.set_children(root, &[outer]);
+        ui.set_root(root);
+        ui.layout();
+        ui.take_damage();
+        (outer, child)
+    }
+
+    #[test]
+    fn scaling_repaints_old_and_new_extent_without_layout() {
+        let mut ui = ui();
+        let (outer, child) = boxed(&mut ui);
+        let old = ui.extent(outer);
+        ui.take_visits();
+        ui.set_scale(outer, 0.5);
+        ui.layout();
+        let v = ui.take_visits();
+        assert_eq!(v.moved, 1, "moved whole: {v:?}");
+        assert!(v.placed <= 1, "only the root is placed again: {v:?}");
+        assert_eq!(ui.bounds(outer), LRect::new(125.0, 125.0, 50.0, 50.0));
+        assert_eq!(ui.bounds(child), LRect::new(130.0, 130.0, 25.0, 25.0));
+        let d = ui.take_damage();
+        let new = ui.extent(outer);
+        assert_eq!(new, LRect::new(125.0, 125.0, 50.0, 50.0).snap(1.25));
+        for (x, y) in [(old.x0, old.y0), (old.x1 - 1, old.y1 - 1), (new.x0, new.y0)] {
+            assert!(d.rects().iter().any(|r| r.contains(x, y)), "({x}, {y}) is damaged: {:?}", d.rects());
+        }
+    }
+
+    #[test]
+    fn the_pointer_reaches_a_scaled_view_by_its_scaled_box() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let (outer, child) = boxed(&mut ui);
+            ui.set_hover_signal(outer, reactive::signal(false));
+            ui.set_hover_signal(child, reactive::signal(false));
+            assert_eq!(ui.hit(112.0, 112.0), Some(child));
+            ui.set_scale(outer, 0.5);
+            ui.layout();
+            assert_eq!(ui.hit(112.0, 112.0), None, "in the old box, outside the new");
+            assert_eq!(ui.hit(140.0, 140.0), Some(child));
+            assert_eq!(ui.hit(127.0, 127.0), Some(outer));
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_view_scaled_past_its_parent_is_painted_there() {
+        let mut ui = ui();
+        let child = sized_box(&mut ui, 50.0, 50.0, 0x00ff00);
+        let holder = column(&mut ui, 0.0, &[child]);
+        let root = column(&mut ui, 0.0, &[holder]);
+        ui.update_style(root, |s| s.padding = taffy::Rect { left: LengthPercentage::length(100.0), right: LengthPercentage::length(0.0), top: LengthPercentage::length(100.0), bottom: LengthPercentage::length(0.0) });
+        ui.set_root(root);
+        ui.layout();
+        ui.set_scale(child, 2.0);
+        ui.layout();
+        assert_eq!(ui.bounds(child), LRect::new(75.0, 75.0, 100.0, 100.0));
+        // At (80, 80): inside the child as scaled, outside its parent's box.
+        let inst = painted(&ui, LRect::new(80.0, 80.0, 4.0, 4.0).snap(1.25));
+        assert!(inst.iter().any(|i| i.color == rgb(0x00ff00)), "the scaled child is painted past its parent");
+    }
+
+    fn glyph_span(inst: &[Instance]) -> f32 {
+        let gl: Vec<&Instance> = inst.iter().filter(|i| i.params[2] == 1.0).collect();
+        gl.iter().map(|i| i.rect[2]).fold(f32::MIN, f32::max) - gl.iter().map(|i| i.rect[0]).fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn scaled_text_draws_scaled_glyphs() {
+        let mut ui = ui();
+        let t = ui.new_text("Scaled", 16.0, rgb(0xffffff));
+        let col = column(&mut ui, 0.0, &[t]);
+        let root = column(&mut ui, 0.0, &[col]);
+        ui.update_style(root, |s| s.padding = taffy::Rect { left: LengthPercentage::length(200.0), right: LengthPercentage::length(0.0), top: LengthPercentage::length(200.0), bottom: LengthPercentage::length(0.0) });
+        ui.set_root(root);
+        ui.layout();
+        let window = Rect::new(0, 0, 1000, 800);
+        let before = glyph_span(&painted(&ui, window));
+        ui.set_scale(col, 2.0);
+        ui.layout();
+        let inst = painted(&ui, window);
+        let after = glyph_span(&inst);
+        assert!((after - 2.0 * before).abs() <= 2.0, "{before} → {after}");
+        let e = ui.extent(t);
+        for i in inst.iter().filter(|i| i.params[2] == 1.0) {
+            assert_eq!(e.union(&i.bounds()), e, "the extent {e:?} holds {:?}", i.bounds());
+        }
+    }
+
+    #[test]
+    fn a_list_inside_a_scaled_view_paints_and_hits_its_rows() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = Ui::new(1.0, (400, 400));
+            let rows: Vec<NodeId> = (0..50).map(|i| sized_box(&mut ui, 200.0, 20.0, 0x010101 * i)).collect();
+            for &r in &rows {
+                ui.set_hover_signal(r, reactive::signal(false));
+            }
+            let list = ui.new_list(Style::default());
+            ui.set_children(list, &rows);
+            let area = ui.new_scroll(sized(200.0, 200.0), Axes::VERTICAL);
+            ui.set_children(area, &[list]);
+            let holder = column(&mut ui, 0.0, &[area]);
+            let root = column(&mut ui, 0.0, &[holder]);
+            ui.set_root(root);
+            ui.layout();
+            ui.scroll_by(area, 100.0);
+            ui.set_scale(holder, 0.5);
+            ui.layout();
+            // The area now shows 200 of content in 100×100 at (50, 50).
+            assert_eq!(ui.bounds(area), LRect::new(50.0, 50.0, 100.0, 100.0));
+            let center = Rect::new(60, 98, 80, 4);
+            let inst = painted(&ui, center);
+            let painted_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| inst.iter().any(|i| i.color == ui.node(**r).decor.background.unwrap() && i.params[2] == 0.0)).map(|(i, _)| i).collect();
+            let expected: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| { let b = ui.bounds(**r); b.y < 102.0 && b.y + b.h > 98.0 }).map(|(i, _)| i).collect();
+            assert_eq!(painted_rows, expected);
+            assert!(!expected.is_empty());
+            let target = expected[0];
+            let b = ui.bounds(rows[target]);
+            assert_eq!(b.h, 10.0, "half height");
+            assert_eq!(ui.hit(b.x + 5.0, b.y + b.h / 2.0), Some(rows[target]));
+        });
+        s.dispose();
     }
 
     #[test]

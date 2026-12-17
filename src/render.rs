@@ -63,6 +63,33 @@ impl Instance {
         self
     }
 
+    /// Moved by fractions of a pixel.
+    pub fn offset_f(mut self, dx: f32, dy: f32) -> Instance {
+        self.rect[0] += dx;
+        self.rect[1] += dy;
+        self.rect[2] += dx;
+        self.rect[3] += dy;
+        self
+    }
+
+    /// Scaled by `k` about the origin: its rectangle, corners and border (a shadow's shape and
+    /// blur too). A glyph is sampled stretched.
+    pub fn scaled(mut self, k: f32) -> Instance {
+        for v in &mut self.rect {
+            *v *= k;
+        }
+        if self.params[2] > 1.5 {
+            for v in &mut self.uv {
+                *v *= k;
+            }
+        }
+        if self.params[2] < 0.5 || self.params[2] > 1.5 {
+            self.params[0] *= k;
+            self.params[1] *= k;
+        }
+        self
+    }
+
     /// The pixels it can touch: its rectangle within its clip.
     pub fn bounds(&self) -> Rect {
         let r = Rect { x0: self.rect[0].floor() as i32, y0: self.rect[1].floor() as i32, x1: self.rect[2].ceil() as i32, y1: self.rect[3].ceil() as i32 };

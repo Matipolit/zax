@@ -63,6 +63,14 @@ impl Rect {
     pub fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
     }
+
+    /// Scaled by `k` about the origin, every edge rounded outward.
+    pub fn scaled(&self, k: f32) -> Rect {
+        if k == 1.0 || self.is_empty() {
+            return *self;
+        }
+        Rect { x0: (self.x0 as f32 * k).floor() as i32, y0: (self.y0 as f32 * k).floor() as i32, x1: (self.x1 as f32 * k).ceil() as i32, y1: (self.y1 as f32 * k).ceil() as i32 }
+    }
 }
 
 /// A rectangle in logical pixels, as the app lays things out.
@@ -114,6 +122,11 @@ impl LRect {
         let (x0, y0) = (self.x.max(o.x), self.y.max(o.y));
         let (x1, y1) = ((self.x + self.w).min(o.x + o.w), (self.y + self.h).min(o.y + o.h));
         LRect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+
+    /// Scaled by `k` about the origin.
+    pub fn scaled(&self, k: f32) -> LRect {
+        LRect::new(self.x * k, self.y * k, self.w * k, self.h * k)
     }
 
     pub fn translate(&self, dx: f32, dy: f32) -> LRect {
