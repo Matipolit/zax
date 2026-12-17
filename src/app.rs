@@ -58,6 +58,8 @@ pub struct Driver {
     repeat_rate: (u32, Duration),
     /// The last press: when, where, and which click in a row it was.
     last_press: Option<(Instant, (f32, f32), u8)>,
+    /// The type scale's sizes and line heights, for the design lint.
+    type_sizes: Vec<(f32, f32)>,
 }
 
 /// Presses this close in time make a double (or triple) click.
@@ -74,8 +76,15 @@ struct Repeat {
 impl Driver {
     /// Builds the view, then flushes and lays it out.
     pub fn new<V: View>(scale: f32, size: (u32, u32), theme: Theme, build: impl FnOnce(&mut Cx) -> V) -> Driver {
+        let ts = theme.type_scale;
+        let type_sizes = [ts.caption, ts.small, ts.body, ts.title, ts.heading].iter().map(|t| (t.size, t.line)).collect();
         let ui = Rc::new(RefCell::new(Ui::new(scale, size)));
-        ui.borrow_mut().background = theme.canvas;
+        {
+            let mut ui = ui.borrow_mut();
+            ui.background = theme.canvas;
+            let thumb = |a: f32| [theme.text[0], theme.text[1], theme.text[2], a];
+            ui.thumb_colors = (thumb(0.28), thumb(0.5));
+        }
         let scope = reactive::root().child();
         let mut cx = Cx::new(ui.clone(), Rc::new(theme));
         scope.run(|| {
@@ -85,7 +94,7 @@ impl Driver {
             let root = view.build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
-        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None };
+        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None, type_sizes };
         driver.update();
         driver.ui.borrow_mut().damage_all();
         driver
@@ -287,6 +296,11 @@ impl Driver {
         }
     }
 
+    /// What breaks the design's rules in the window and its popups (see `ui::lint`).
+    pub fn design_lint(&self) -> Vec<String> {
+        self.ui.borrow().design_lint(&self.type_sizes)
+    }
+
     /// Text copied since the last call, for the clipboard.
     pub fn take_copy(&mut self) -> Option<String> {
         self.ui.borrow_mut().take_copy()
@@ -456,6 +470,9 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     // Whether the window has shown a frame: before, the compositor doesn't know where it is, and
     // places popups against nothing (KWin flips them for no reason).
     let mut window_shown = false;
+    // ZAX_LINT=1: the design lint's findings, each once.
+    let lint = std::env::var_os("ZAX_LINT").is_some();
+    let mut linted: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let debug_damage = std::env::var_os("ZAX_DEBUG_DAMAGE").is_some();
     // For measuring what partial redraw saves: every frame drawn whole, its damage still told.
@@ -589,6 +606,13 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         }
 
         driver.update();
+        if lint {
+            for line in driver.design_lint() {
+                if linted.insert(line.clone()) {
+                    eprintln!("zax lint: {line}");
+                }
+            }
+        }
         let mut ui = driver.ui.borrow_mut();
         // Layer surfaces follow the tree.
         for id in ui.take_removed_layers() {

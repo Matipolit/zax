@@ -243,7 +243,8 @@ fn menu_row(theme: &Theme, glyph: Icon, label: &str, open: Signal<bool>) -> impl
         .gap(space::S)
         .padding_xy(space::M, space::S)
         .min_width(200.0)
-        .radius(radius::SMALL)
+        // Concentric with the menu's card: its radius less the card's padding.
+        .radius(radius::inside(radius::LARGE, space::XS))
         .align_center()
         .hovered(hovered)
         .background(move || if hovered.get() { hover } else { clear })
@@ -270,7 +271,7 @@ fn keyboard(cx: &mut Cx) -> impl View + use<> {
     let open = cx.signal(std::env::var_os("GALLERY_POPUP").is_some());
     let t = theme.clone();
     let menu = button("Open a menu").on_click(move || open.update(|o| *o = !*o)).popup(open, Popup::below().grab(), move || {
-        column((menu_row(&t, Icon::Copy, "Copy", open), menu_row(&t, Icon::FilePen, "Rename", open), menu_row(&t, Icon::Settings, "Settings", open))).padding(space::XS).gap(2.0)
+        column((menu_row(&t, Icon::Copy, "Copy", open), menu_row(&t, Icon::FilePen, "Rename", open), menu_row(&t, Icon::Settings, "Settings", open))).padding(space::XS)
     });
     // A tooltip: after the pointer rests 600 ms; it takes no input.
     let over = cx.signal(false);

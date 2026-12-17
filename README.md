@@ -187,6 +187,10 @@ fn main() {
   radii, two shadows and three motion presets. `Theme::plasma()` (the default) reads the accent,
   light or dark, and the fonts from Plasma's `kdeglobals` once at start; `.light()` and `.dark()`
   give the other mode. Tests hold the text and status colours to WCAG contrast in both modes.
+- **The design lint** (`src/ui/lint.rs`, `ZAX_LINT=1`): a box inside a rounded box has the
+  concentric radius (`radius::inside(outer, inset)`), padding, gaps and sizes sit on the 4 px grid,
+  borders are hairlines, and text takes the type scale's sizes and line heights. A test holds the
+  widgets to it.
 - **Shadows:** a blurred rounded rectangle worked out in closed form in the one shader, counted
   in damage and in subtree bounds, so a shadow reaching into view from something scrolled out
   still paints.

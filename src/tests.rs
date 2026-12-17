@@ -2121,3 +2121,38 @@ fn a_popup_whose_anchor_scrolls_out_of_view_closes() {
     d.update();
     assert!(!open.get_untracked(), "its anchor went out of view");
 }
+
+#[test]
+fn the_widgets_keep_the_design_rules() {
+    use crate::{radius, space, span};
+    let mut open = None;
+    let mut d = Driver::new(1.25, (1000, 800), Theme::default(), |cx| {
+        let o = cx.signal(true);
+        open = Some(o);
+        let draft = cx.signal("# Heading\n## Title\n**bold** and `code`".to_owned());
+        let theme = cx.theme().clone();
+        column((
+            text_field().placeholder("Type"),
+            button("Menu").popup(o, crate::Popup::below().grab(), move || {
+                column((row((text("Copy"),)).padding_xy(space::M, space::S).radius(radius::inside(radius::LARGE, space::XS)).background(theme.hover),)).padding(space::XS)
+            }),
+            editor(draft).multiline().styling(|t| {
+                use crate::style::*;
+                let mut runs = vec![StyleRun { range: 0..2, flags: SYMBOL | 1 << HEADING_SHIFT }, StyleRun { range: 2..9, flags: 1 << HEADING_SHIFT }];
+                runs.push(StyleRun { range: 10..13, flags: SYMBOL | 2 << HEADING_SHIFT });
+                runs.push(StyleRun { range: 13..18, flags: 2 << HEADING_SHIFT });
+                let _ = t;
+                runs
+            }),
+            crate::rich(vec![span("Rich "), span("code").code()]),
+            text("Selectable").selectable(),
+        ))
+        .padding(space::L)
+        .gap(space::M)
+        .align_start()
+    });
+    run_for(&mut d, Instant::now(), 800);
+    assert_eq!(d.ui.borrow().popups().len(), 1);
+    let lint = d.design_lint();
+    assert!(lint.is_empty(), "{lint:#?}");
+}

@@ -30,6 +30,12 @@ pub mod radius {
     pub const LARGE: f32 = 14.0;
     /// Pills and toggles: as round as the box allows.
     pub const FULL: f32 = 9999.0;
+
+    /// The radius of a box inset by `inset` in a box of radius `outer`, their corners
+    /// concentric: a menu's row in its card, a field's highlight in the field.
+    pub const fn inside(outer: f32, inset: f32) -> f32 {
+        if outer > inset { outer - inset } else { 0.0 }
+    }
 }
 
 /// A font size and the line height it sits on, logical pixels.
@@ -46,6 +52,28 @@ pub struct TypeScale {
     pub body: TypeSize,
     pub title: TypeSize,
     pub heading: TypeSize,
+}
+
+impl TypeScale {
+    fn steps(&self) -> [TypeSize; 5] {
+        [self.caption, self.small, self.body, self.title, self.heading]
+    }
+
+    /// The line height of a size on the scale; `None` off it.
+    pub fn line_for(&self, size: f32) -> Option<f32> {
+        self.steps().iter().find(|t| t.size == size).map(|t| t.line)
+    }
+
+    /// A Markdown heading's step in text of size `base`: level 1 two steps up, level 2 one;
+    /// deeper levels stay at `base` (and are only bolder).
+    pub fn heading_step(&self, base: f32, level: u16) -> Option<TypeSize> {
+        let above: Vec<TypeSize> = self.steps().into_iter().filter(|t| t.size > base).take(2).collect();
+        match level {
+            1 => above.last().copied(),
+            2 => above.first().copied(),
+            _ => None,
+        }
+    }
 }
 
 /// A shadow under a box: moved by `offset`, grown by `spread`, blurred by a Gaussian of `blur`
@@ -453,6 +481,11 @@ font=Ubuntu Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
         }
         // The spec fixes the radii off the grid: corners, not spacing.
         assert_eq!((radius::SMALL, radius::MEDIUM, radius::LARGE), (6.0, 10.0, 14.0));
+        let ts = Theme::default().type_scale;
+        assert_eq!(ts.heading_step(15.0, 1), Some(ts.heading));
+        assert_eq!(ts.heading_step(15.0, 2), Some(ts.title));
+        assert_eq!(ts.heading_step(15.0, 3), None);
+        assert_eq!(ts.line_for(13.0), Some(20.0));
         let ts = Theme::default().type_scale;
         let sizes: Vec<(f32, f32)> = [ts.caption, ts.small, ts.body, ts.title, ts.heading].iter().map(|t| (t.size, t.line)).collect();
         assert_eq!(sizes, [(12.0, 16.0), (13.0, 20.0), (15.0, 24.0), (18.0, 24.0), (22.0, 28.0)]);

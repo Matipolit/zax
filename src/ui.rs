@@ -26,6 +26,7 @@ use crate::render::{Batch, Instance};
 
 mod editing;
 mod layers;
+mod lint;
 mod lists;
 mod popups;
 mod scrolling;
@@ -298,6 +299,8 @@ pub struct Ui {
     /// Physical pixels.
     size: (u32, u32),
     pub background: Color,
+    /// Scrollbar thumbs, at rest and hot: the theme's text, translucent.
+    pub thumb_colors: (Color, Color),
     damage: Region,
     pub text: TextSystem,
     layout_dirty: bool,
@@ -366,6 +369,7 @@ impl Ui {
             scale,
             size,
             background: rgb(0),
+            thumb_colors: ([1.0, 1.0, 1.0, 0.28], [1.0, 1.0, 1.0, 0.5]),
             damage: Region::new(),
             text: TextSystem::new(),
             layout_dirty: true,
@@ -923,7 +927,7 @@ impl Ui {
             e = e.union(&Rect { x0: ink.x0 + ox, y0: ink.y0 + oy, x1: ink.x1 + ox, y1: ink.y1 + oy });
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, p.zoom, scale).iter().flatten() {
+            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors).iter().flatten() {
                 e = e.union(&t.bounds());
             }
         }
@@ -1947,7 +1951,7 @@ impl Ui {
             }
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, p.zoom, scale).into_iter().flatten() {
+            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors).into_iter().flatten() {
                 push(thumbs, t);
             }
         }
@@ -2569,6 +2573,43 @@ mod tests {
         ui.batches(&region).into_iter().flat_map(|b| b.instances).collect()
     }
 
+    const SIZES: &[(f32, f32)] = &[(12.0, 16.0), (13.0, 20.0), (15.0, 24.0), (18.0, 24.0), (22.0, 28.0)];
+
+    /// A card of radius 14 holding, inset by 4, a row of radius `inner`.
+    fn card_with_row(inner: f32) -> Ui {
+        let mut ui = ui();
+        let four = LengthPercentage::length(4.0);
+        let row = ui.new_box(BoxStyle { background: Some(rgb(0x333333)), radius: inner, ..BoxStyle::default() }, Style { size: taffy::Size { width: Dimension::length(200.0), height: Dimension::length(36.0) }, ..Style::default() });
+        let card = ui.new_box(BoxStyle { background: Some(rgb(0x222222)), radius: 14.0, ..BoxStyle::default() }, Style { padding: taffy::Rect { left: four, right: four, top: four, bottom: four }, flex_direction: FlexDirection::Column, ..Style::default() });
+        ui.set_children(card, &[row]);
+        let root = column(&mut ui, 0.0, &[card]);
+        ui.set_root(root);
+        ui.layout();
+        ui
+    }
+
+    #[test]
+    fn a_box_in_a_rounded_box_wants_the_concentric_radius() {
+        let lint = card_with_row(6.0).design_lint(SIZES);
+        assert_eq!(lint.len(), 1, "{lint:?}");
+        assert!(lint[0].contains("wants 10"), "{lint:?}");
+        assert!(card_with_row(10.0).design_lint(SIZES).is_empty());
+    }
+
+    #[test]
+    fn spacing_off_the_grid_and_thick_borders_are_named() {
+        let mut ui = ui();
+        let a = sized_box(&mut ui, 40.0, 40.0, 0x111111);
+        let b = sized_box(&mut ui, 40.0, 40.0, 0x111111);
+        let root = column(&mut ui, 2.0, &[a, b]);
+        ui.set_border(a, 1.5, rgb(0xffffff));
+        ui.set_root(root);
+        ui.layout();
+        let lint = ui.design_lint(SIZES);
+        assert!(lint.iter().any(|l| l.contains("gap 2 is off the 4 px grid")), "{lint:?}");
+        assert!(lint.iter().any(|l| l.contains("border 1.5")), "{lint:?}");
+    }
+
     #[test]
     fn a_shadow_paints_past_the_box_and_is_damaged_whole() {
         let mut ui = ui();
@@ -2956,7 +2997,7 @@ mod tests {
         }
         let (ui, area) = scaled_area(150.0, 0.5);
         let p = ui.placed_of(area).unwrap();
-        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0).iter().all(|t| t.is_none()), "content that fits has no scrollbar");
+        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0, ui.thumb_colors).iter().all(|t| t.is_none()), "content that fits has no scrollbar");
     }
 
     #[test]

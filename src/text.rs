@@ -52,6 +52,8 @@ pub struct SpanStyle {
     pub weight: Option<u16>,
     pub italic: bool,
     pub size: Option<f32>,
+    /// Its line height, logical, with its size (else the text's, in proportion).
+    pub line: Option<f32>,
     pub color: Option<[f32; 4]>,
     pub mono: bool,
     /// Inline code: monospace, a size smaller, on the theme's code colour.
@@ -403,9 +405,11 @@ impl TextSystem {
             let size = s.size.unwrap_or(style.size) * if s.code { 0.9 } else { 1.0 };
             if size != style.size {
                 builder.push(StyleProperty::FontSize(size), r.clone());
-                // Its line grows with it, in the text's proportion.
-                if let Some(line) = style.line {
-                    builder.push(StyleProperty::LineHeight(LineHeight::FontSizeRelative(line / style.size)), r.clone());
+                // Its own line height, or the text's grown in proportion.
+                match (s.line, style.line) {
+                    (Some(line), _) => builder.push(StyleProperty::LineHeight(LineHeight::Absolute(line)), r.clone()),
+                    (None, Some(line)) => builder.push(StyleProperty::LineHeight(LineHeight::FontSizeRelative(line / style.size)), r.clone()),
+                    (None, None) => {}
                 }
             }
             if s.mono {
@@ -487,7 +491,7 @@ impl TextSystem {
                 if let Some(bg) = background {
                     let pad = (2.0 * scale).round() as i32;
                     let r = Rect { x0: line_box.x0 - pad, x1: line_box.x1 + pad, ..line_box };
-                    decor.push(Instance::quad(r, bg, 3.0 * scale, 0.0));
+                    decor.push(Instance::quad(r, bg, crate::theme::radius::SMALL * scale, 0.0));
                     ink = ink.union(&r);
                 }
                 if link {

@@ -134,10 +134,11 @@ impl ScrollState {
 
     /// Its scrollbars' thumbs for its box `b` (in its surface), physical: horizontal, vertical.
     /// Its scrollbars' thumbs, for an area at `b` (logical, in its surface) scaled by `zoom`.
-    pub(super) fn thumbs(&self, b: LRect, zoom: f32, scale: f32) -> [Option<Instance>; 2] {
+    /// Its scrollbars' thumbs, in `colors` (at rest, and hovered or dragged).
+    pub(super) fn thumbs(&self, b: LRect, zoom: f32, scale: f32, colors: (Color, Color)) -> [Option<Instance>; 2] {
         Axis::BOTH.map(|axis| {
             bar(b, zoom, self, axis).map(|(_, t)| {
-                let color = if self.hot[axis.index()] { THUMB_HOT } else { THUMB_COLOR };
+                let color = if self.hot[axis.index()] { colors.1 } else { colors.0 };
                 Instance::quad(t.snap(scale), color, t.w.min(t.h) * scale / 2.0, 0.0)
             })
         })
@@ -151,8 +152,6 @@ const THUMB_WIDE: f32 = 8.0;
 const THUMB_INSET: f32 = 2.0;
 const THUMB_MIN: f32 = 24.0;
 const BAR_ZONE: f32 = 12.0;
-const THUMB_COLOR: Color = [1.0, 1.0, 1.0, 0.28];
-const THUMB_HOT: Color = [1.0, 1.0, 1.0, 0.5];
 /// A click on the track glides this much of the viewport toward it.
 const PAGE: f32 = 0.875;
 

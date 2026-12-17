@@ -31,13 +31,3 @@ pub struct StyleRun {
     pub range: Range<usize>,
     pub flags: u16,
 }
-
-/// How much larger a heading of each level is (Kapelle's composer).
-pub(crate) fn heading_scale(level: u16) -> f32 {
-    match level {
-        1 => 1.5,
-        2 => 1.3,
-        3 => 1.15,
-        _ => 1.0,
-    }
-}

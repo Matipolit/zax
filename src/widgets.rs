@@ -143,17 +143,11 @@ fn make_selectable(cx: &Cx, id: NodeId) {
     cx.ui.borrow_mut().set_editing(id, EditMode::Select, theme.accent, theme.accent_soft);
 }
 
-/// How the theme sets text: its families, and the body size on its line height unless `size`
-/// says otherwise (then the font's own line height).
+/// How the theme sets text: its families, and the body size unless `size` says otherwise, on
+/// the type scale's line height for that size (a size off the scale: the font's own).
 fn text_style(theme: &Theme, size: Option<f32>, color: Color) -> TextStyle {
-    let body = theme.type_scale.body;
-    TextStyle {
-        family: theme.ui_font.clone(),
-        mono_family: theme.mono_font.clone(),
-        size: size.unwrap_or(body.size),
-        line: if size.is_none() { Some(body.line) } else { None },
-        color,
-    }
+    let size = size.unwrap_or(theme.type_scale.body.size);
+    TextStyle { family: theme.ui_font.clone(), mono_family: theme.mono_font.clone(), size, line: theme.type_scale.line_for(size), color }
 }
 
 impl View for Text {
@@ -323,7 +317,8 @@ impl View for Button {
         let theme = cx.theme.clone();
         let style = Style {
             min_size: taffy::Size { width: taffy::LengthPercentageAuto::length(120.0), height: taffy::LengthPercentageAuto::length(36.0) },
-            padding: taffy::Rect { left: LengthPercentage::length(16.0), right: LengthPercentage::length(16.0), top: LengthPercentage::length(6.0), bottom: LengthPercentage::length(6.0) },
+            // Its height is the field's (36): the label centred in it, no padding off the grid.
+            padding: taffy::Rect { left: LengthPercentage::length(16.0), right: LengthPercentage::length(16.0), top: LengthPercentage::length(0.0), bottom: LengthPercentage::length(0.0) },
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::CENTER,
             ..Style::default()
@@ -425,7 +420,7 @@ impl View for TextField {
             align_items: AlignItems::CENTER,
             ..Style::default()
         };
-        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.sunken), border: 1.5, border_color: theme.border_strong, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
+        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.sunken), border: 1.0, border_color: theme.border_strong, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
         let value = self.value.unwrap_or_else(|| reactive::signal(String::new()));
         let editor = Editor { value, multiline: false, placeholder: self.placeholder, size: None, styling: None };
         let (holder, text, focus) = editor.build_parts(cx);
@@ -441,7 +436,7 @@ impl View for TextField {
         let (accent, dim) = (theme.accent, theme.border_strong);
         reactive::effect(move || {
             let color = if focus.get() { accent } else { dim };
-            ui.borrow_mut().set_border(id, 1.5, color);
+            ui.borrow_mut().set_border(id, 1.0, color);
         });
         let ui = cx.ui.clone();
         self.autofocus.bind(move |on| {
@@ -550,9 +545,13 @@ fn style_spans(theme: &Theme, base: f32, hook: &dyn Fn(&str) -> Vec<StyleRun>, c
             if f & CODE_BLOCK != 0 {
                 s.mono = true;
             }
+            // Headings take the type scale's larger steps, with their line heights.
             let level = (f & HEADING_MASK) >> HEADING_SHIFT;
             if level > 0 {
-                s.size = Some(base * heading_scale(level));
+                if let Some(step) = theme.type_scale.heading_step(base, level) {
+                    s.size = Some(step.size);
+                    s.line = Some(step.line);
+                }
                 s.weight = Some(600);
             }
             if f & BLOCK_SYMBOL != 0 {
@@ -813,7 +812,7 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
     reactive::effect(move || {
         let g = grow.get();
         let mut ui = u.borrow_mut();
-        ui.set_scale(card, 0.97 + 0.03 * g);
+        ui.set_scale(card, 1.0 - 0.03 * (1.0 - g));
         ui.set_offset(card, (toward.0 * (1.0 - g), toward.1 * (1.0 - g)));
     });
     reactive::on_cleanup(move || ui.borrow_mut().remove(root));
