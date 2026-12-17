@@ -33,6 +33,7 @@ use lists::ListState;
 pub use scrolling::{Axes, Axis};
 use scrolling::{BarDrag, Gesture, ScrollState};
 use crate::text::{TextBlock, TextSystem};
+use crate::theme::Shadow;
 
 pub use taffy::Style;
 
@@ -60,6 +61,8 @@ pub struct BoxStyle {
     pub border: f32,
     pub border_color: Color,
     pub radius: f32,
+    /// Painted under it, past its box.
+    pub shadow: Option<Shadow>,
 }
 
 struct TextNode {
@@ -754,6 +757,9 @@ impl Ui {
         let r = p.local.snap(scale);
         let d = &n.decor;
         let mut e = if d.background.is_some() || d.border > 0.0 || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
+        if let Some(s) = &d.shadow {
+            e = e.union(&shadow_quad(p.local, s, d.radius, scale).bounds());
+        }
         let ink = ink.outset(AA);
         if !ink.is_empty() {
             let (ox, oy) = Self::text_origin(n, p, scale);
@@ -854,6 +860,31 @@ impl Ui {
     pub fn set_radius(&mut self, id: NodeId, radius: f32) {
         if self.node(id).decor.radius != radius {
             self.repaint(id, |ui| ui.node_mut(id).decor.radius = radius);
+        }
+    }
+
+    /// A shadow under it, or none. It paints past the box: the subtree bounds up the tree grow
+    /// with it, and nothing is laid out.
+    pub fn set_shadow(&mut self, id: NodeId, shadow: Option<Shadow>) {
+        if self.node(id).decor.shadow != shadow {
+            self.repaint(id, |ui| ui.node_mut(id).decor.shadow = shadow);
+            if self.node(id).placed {
+                self.refresh_sub_up(id);
+            }
+        }
+    }
+
+    /// Works out the subtree bounds of it and its ancestors again: what it paints itself grew or
+    /// shrank without a layout pass.
+    fn refresh_sub_up(&mut self, id: NodeId) {
+        let mut at = Some(id);
+        while let Some(a) = at {
+            let before = self.node(a).sub;
+            self.update_sub(a);
+            if a != id && self.node(a).sub == before {
+                break;
+            }
+            at = self.node(a).parent;
         }
     }
 
@@ -1436,6 +1467,9 @@ impl Ui {
         let scale = self.scale;
         let n = self.node(id);
         let mut sub = LRect::new(0.0, 0.0, n.size.0, n.size.1);
+        if let Some(s) = &n.decor.shadow {
+            sub = sub.union(&shadow_reach(sub, s, scale));
+        }
         if let Kind::Text(t) = &n.kind
             && let ink = text_ink(t, scale)
             && !ink.is_empty()
@@ -1542,6 +1576,9 @@ impl Ui {
             }
         };
         let d = &n.decor;
+        if let Some(s) = &d.shadow {
+            push(out, shadow_quad(p.local, s, d.radius, scale));
+        }
         if let Some(bg) = d.background {
             push(out, Instance::quad(r, bg, d.radius * scale, 0.0));
         }
@@ -1814,6 +1851,19 @@ impl Ui {
 }
 
 /// What `glyphs` cover, relative to their text origin.
+/// The quad of a shadow under a box at `local` (logical, in its surface) with corners `radius`.
+fn shadow_quad(local: LRect, s: &Shadow, radius: f32, scale: f32) -> Instance {
+    let shape = LRect::new(local.x + s.offset.0 - s.spread, local.y + s.offset.1 - s.spread, local.w + 2.0 * s.spread, local.h + 2.0 * s.spread);
+    Instance::shadow(shape.snap(scale), (radius + s.spread).max(0.0) * scale, s.blur * scale, s.color)
+}
+
+/// What a shadow under a box `b` may touch, logical, in the box's coordinates: a pixel more than
+/// its quad, for the snapping.
+fn shadow_reach(b: LRect, s: &Shadow, scale: f32) -> LRect {
+    let out = s.spread + (3.0 * s.blur * scale).ceil() / scale + 1.0 / scale;
+    LRect::new(b.x + s.offset.0 - out, b.y + s.offset.1 - out, b.w + 2.0 * out, b.h + 2.0 * out)
+}
+
 fn glyph_bounds(glyphs: &[Instance]) -> Rect {
     glyphs.iter().fold(Rect::EMPTY, |acc, g| acc.union(&g.bounds()))
 }
@@ -1899,6 +1949,81 @@ mod tests {
     /// Whether `region` touches what `id` painted, before or after.
     fn touches(region: &Region, extent: Rect) -> bool {
         region.rects().iter().any(|r| r.intersects(&extent))
+    }
+
+    fn shadow() -> Shadow {
+        Shadow { offset: (0.0, 8.0), blur: 12.0, spread: 0.0, color: [0.0, 0.0, 0.0, 0.4] }
+    }
+
+    fn painted(ui: &Ui, r: Rect) -> Vec<Instance> {
+        let mut region = Region::new();
+        region.add(r);
+        ui.batches(&region).into_iter().flat_map(|b| b.instances).collect()
+    }
+
+    #[test]
+    fn a_shadow_paints_past_the_box_and_is_damaged_whole() {
+        let mut ui = ui();
+        let b = sized_box(&mut ui, 100.0, 40.0, 0xff0000);
+        let pad = LengthPercentage::length(50.0);
+        let root = ui.new_box(BoxStyle::default(), Style { padding: taffy::Rect { left: pad, right: pad, top: pad, bottom: pad }, align_items: taffy::AlignItems::START, ..Style::default() });
+        ui.set_children(root, &[b]);
+        ui.set_root(root);
+        ui.layout();
+        ui.take_damage();
+        ui.set_shadow(b, Some(shadow()));
+        let boxr = ui.bounds(b).snap(1.25);
+        let reach = (3.0f32 * 12.0 * 1.25).ceil() as i32;
+        let shape = Rect { x0: boxr.x0, y0: boxr.y0 + 10, x1: boxr.x1, y1: boxr.y1 + 10 }.outset(reach);
+        let e = ui.extent(b);
+        assert_eq!(e.union(&shape), e, "the extent {e:?} holds the shadow {shape:?}");
+        let d = ui.take_damage();
+        assert!(d.rects().iter().any(|r| r.contains(shape.x0, shape.y1 - 1)), "the new shadow's tail is damaged: {:?}", d.rects());
+        let inst = painted(&ui, e);
+        let shadow_at = inst.iter().position(|i| i.params[2] == 2.0).expect("a shadow instance");
+        let bg_at = inst.iter().position(|i| i.params[2] == 0.0 && i.color == rgb(0xff0000)).expect("the background");
+        assert!(shadow_at < bg_at, "the shadow goes under the background");
+        ui.set_shadow(b, None);
+        let d = ui.take_damage();
+        assert!(d.rects().iter().any(|r| r.contains(shape.x0, shape.y1 - 1)), "the old shadow's tail is damaged: {:?}", d.rects());
+        assert!(painted(&ui, e).iter().all(|i| i.params[2] != 2.0));
+    }
+
+    #[test]
+    fn a_shadow_counts_in_its_parents_subtree_bounds() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let shadowed = sized_box(&mut ui, 200.0, 40.0, 0xffffff);
+        let filler = sized_box(&mut ui, 200.0, 400.0, 0x101010);
+        ui.set_background(filler, None);
+        let content = column(&mut ui, 0.0, &[shadowed, filler]);
+        let style = Style { size: taffy::Size { width: Dimension::length(200.0), height: Dimension::length(100.0) }, ..Style::default() };
+        let area = ui.new_scroll(style, Axes::VERTICAL);
+        ui.set_children(area, &[content]);
+        let root = column(&mut ui, 0.0, &[area]);
+        ui.set_root(root);
+        ui.set_shadow(shadowed, Some(shadow()));
+        ui.layout();
+        ui.scroll_by(area, 60.0);
+        ui.layout();
+        assert!(ui.bounds(shadowed).y + ui.bounds(shadowed).h < 0.0, "scrolled out: {:?}", ui.bounds(shadowed));
+        // Its tail (8 down, 36 of blur) still shows at the top of the area.
+        let inst = painted(&ui, Rect::new(0, 0, 200, 10));
+        assert!(inst.iter().any(|i| i.params[2] == 2.0), "the shadow's tail is painted");
+    }
+
+    #[test]
+    fn changing_a_shadow_repaints_without_layout() {
+        let mut ui = ui();
+        let b = sized_box(&mut ui, 100.0, 40.0, 0xff0000);
+        let col = column(&mut ui, 0.0, &[b]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        ui.take_visits();
+        ui.set_shadow(b, Some(shadow()));
+        assert!(!ui.needs_layout());
+        ui.layout();
+        assert_eq!(ui.take_visits().placed, 0);
     }
 
     #[test]

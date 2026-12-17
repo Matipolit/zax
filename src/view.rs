@@ -10,7 +10,7 @@ use taffy::{AlignItems, Dimension, JustifyContent, LengthPercentage, Style};
 
 use crate::motion::{self, Animatable, Transition};
 use crate::reactive::{self, Scope, Signal, Timer};
-use crate::theme::Theme;
+use crate::theme::{Shadow, Theme};
 use crate::ui::{Color, Handler, NodeId, Ui};
 
 /// What views build with: the tree, the theme, and the reactive runtime.
@@ -193,6 +193,18 @@ impl IntoProp<(f32, f32)> for (f32, f32) {
     }
 }
 
+impl IntoProp<Option<Shadow>> for Shadow {
+    fn into_prop(self) -> Prop<Option<Shadow>> {
+        Prop::Const(Some(self))
+    }
+}
+
+impl IntoProp<Option<Shadow>> for Option<Shadow> {
+    fn into_prop(self) -> Prop<Option<Shadow>> {
+        Prop::Const(self)
+    }
+}
+
 impl IntoProp<Color> for Color {
     fn into_prop(self) -> Prop<Color> {
         Prop::Const(self)
@@ -207,6 +219,7 @@ pub(crate) enum Modifier {
     Background(Prop<Color>),
     Border(f32, Prop<Color>),
     Radius(f32),
+    Shadow(Prop<Option<Shadow>>),
     Visible(Prop<bool>),
     Offset(Prop<(f32, f32)>),
     Opacity(Prop<f32>),
@@ -229,6 +242,7 @@ impl<V: View> View for Styled<V> {
             Modifier::Background(p) => p.bind(move |c| ui.borrow_mut().set_background(id, Some(c))),
             Modifier::Border(width, p) => p.bind(move |c| ui.borrow_mut().set_border(id, width, c)),
             Modifier::Radius(r) => ui.borrow_mut().set_radius(id, r),
+            Modifier::Shadow(p) => p.bind(move |s| ui.borrow_mut().set_shadow(id, s)),
             Modifier::Visible(p) => p.bind(move |v| ui.borrow_mut().set_visible(id, v)),
             Modifier::Offset(p) => p.bind(move |o| ui.borrow_mut().set_offset(id, o)),
             Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
@@ -319,6 +333,12 @@ pub trait ViewExt: View + Sized {
 
     fn radius(self, radius: f32) -> Styled<Self> {
         styled(self, Modifier::Radius(radius))
+    }
+
+    /// A shadow under it (the theme has `shadow_rest` and `shadow_float`), following its
+    /// corners. It paints past the box and takes no space.
+    fn shadow(self, shadow: impl IntoProp<Option<Shadow>>) -> Styled<Self> {
+        styled(self, Modifier::Shadow(shadow.into_prop()))
     }
 
     /// Hidden, it keeps its space and paints nothing, nor does anything under it.

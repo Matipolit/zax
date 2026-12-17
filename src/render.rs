@@ -43,6 +43,13 @@ impl Instance {
         Instance { rect: rect_f(rect), color, uv: rect_f(uv), params: [0.0, 0.0, 1.0, 0.0], clip: UNCLIPPED }
     }
 
+    /// A rounded rectangle `shape` blurred by a Gaussian of `sigma` (physical pixels): the quad
+    /// reaches three sigmas past it, where the blur has faded out.
+    pub fn shadow(shape: Rect, radius: f32, sigma: f32, color: [f32; 4]) -> Instance {
+        let reach = (3.0 * sigma).ceil() as i32;
+        Instance { rect: rect_f(shape.outset(reach)), color, uv: rect_f(shape), params: [radius, sigma, 2.0, 0.0], clip: UNCLIPPED }
+    }
+
     pub fn clipped(mut self, clip: Rect) -> Instance {
         self.clip = rect_f(clip);
         self
@@ -427,7 +434,7 @@ impl Gpu {
         unsafe {
             let d = &self.device;
             // Glyph quads sit on whole pixels, so their texels map one to one: nearest is exact.
-            self.sampler = d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST).min_filter(vk::Filter::NEAREST), None)?;
+            self.sampler = d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR), None)?;
             let bindings = [
                 vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
                 vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),

@@ -1,5 +1,6 @@
 // One pipeline for everything zax draws: each instance is a quad, either a rounded rectangle
-// (filled or a border) worked out by its signed distance, or a glyph sampled from the atlas.
+// (filled or a border) worked out by its signed distance, a glyph sampled from the atlas, or a
+// shadow: a rounded rectangle blurred by a Gaussian, worked out in closed form.
 // Positions are physical pixels; colors are straight RGBA, premultiplied here.
 
 struct Push {
@@ -15,8 +16,8 @@ var<immediate> pc: Push;
 struct Inst {
     @location(0) rect: vec4<f32>,   // x0, y0, x1, y1
     @location(1) color: vec4<f32>,
-    @location(2) uv: vec4<f32>,     // atlas pixels: x0, y0, x1, y1
-    @location(3) params: vec4<f32>, // radius, border width (0: filled), kind (0 rect, 1 glyph), unused
+    @location(2) uv: vec4<f32>,     // atlas pixels: x0, y0, x1, y1; a shadow's shape
+    @location(3) params: vec4<f32>, // radius, border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow), unused
     @location(4) clip: vec4<f32>,   // x0, y0, x1, y1: only this part is drawn
 }
 
@@ -27,6 +28,7 @@ struct VOut {
     @location(2) @interpolate(flat) color: vec4<f32>,
     @location(3) uv: vec2<f32>,
     @location(4) @interpolate(flat) params: vec4<f32>,
+    @location(5) @interpolate(flat) shape: vec4<f32>,
 }
 
 @vertex
@@ -45,13 +47,59 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     out.color = inst.color;
     out.uv = mix(inst.uv.xy, inst.uv.zw, t) / pc.atlas_size;
     out.params = inst.params;
+    out.shape = inst.uv;
     return out;
+}
+
+fn gaussian(x: f32, sigma: f32) -> f32 {
+    return exp(-(x * x) / (2.0 * sigma * sigma)) / (2.5066283 * sigma);
+}
+
+// erf, to about 5e-4 (Abramowitz and Stegun 7.1.27).
+fn erf2(x: vec2<f32>) -> vec2<f32> {
+    let s = sign(x);
+    let a = abs(x);
+    var r = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    r = r * r;
+    return s - s / (r * r);
+}
+
+// A row of the blurred box at height `y`: the Gaussian along x integrated over the row's span,
+// which the corners narrow.
+fn shadow_row(x: f32, y: f32, sigma: f32, corner: f32, half: vec2<f32>) -> f32 {
+    let delta = min(half.y - corner - abs(y), 0.0);
+    let curved = half.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+    let integral = 0.5 + 0.5 * erf2((x + vec2<f32>(-curved, curved)) * (0.70710678 / sigma));
+    return integral.y - integral.x;
+}
+
+// Evan Wallace's rounded-box shadow: the rows above, weighted by the Gaussian along y, sampled
+// four times over the three sigmas around the pixel.
+fn box_shadow(lo: vec2<f32>, hi: vec2<f32>, p: vec2<f32>, sigma: f32, radius: f32) -> f32 {
+    let center = (lo + hi) * 0.5;
+    let half = (hi - lo) * 0.5;
+    let q = p - center;
+    let corner = min(radius, min(half.x, half.y));
+    let low = q.y - half.y;
+    let high = q.y + half.y;
+    let start = clamp(-3.0 * sigma, low, high);
+    let end = clamp(3.0 * sigma, low, high);
+    let step = (end - start) / 4.0;
+    var y = start + step * 0.5;
+    var value = 0.0;
+    for (var i = 0; i < 4; i++) {
+        value += shadow_row(q.x, q.y - y, sigma, corner, half) * gaussian(y, sigma) * step;
+        y += step;
+    }
+    return value;
 }
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     var coverage: f32;
-    if in.params.z > 0.5 {
+    if in.params.z > 1.5 {
+        coverage = clamp(box_shadow(in.shape.xy, in.shape.zw, in.px, max(in.params.y, 0.5), in.params.x), 0.0, 1.0);
+    } else if in.params.z > 0.5 {
         coverage = textureSampleLevel(atlas_tex, atlas_smp, in.uv, 0.0).r;
     } else {
         let half = (in.rect.zw - in.rect.xy) * 0.5;
