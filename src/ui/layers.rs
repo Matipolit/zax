@@ -24,6 +24,8 @@ pub(super) struct LayerState {
     pub(super) damage: Region,
     /// The rect, alpha, crop or visibility changed since the run loop last looked.
     pub(super) changed: bool,
+    /// Set when it is a popup's root: its surface is the compositor's to place.
+    pub(super) popup: Option<Box<super::popups::PopupState>>,
 }
 
 /// What the run loop needs to show a layer.
@@ -114,7 +116,7 @@ impl Ui {
                     // A new size: a new buffer, drawn whole.
                     state.damage.add(Rect::new(0, 0, (rect[2] as f32 * scale).ceil() as i32, (rect[3] as f32 * scale).ceil() as i32));
                 }
-                *state = LayerState { rect, alpha, visible, shown, damage: std::mem::take(&mut state.damage), changed: true };
+                *state = LayerState { rect, alpha, visible, shown, damage: std::mem::take(&mut state.damage), changed: true, popup: None };
                 // Moved or shown, it may bring text into view that was never drawn.
                 self.raster_pending = true;
             }

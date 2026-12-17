@@ -17,9 +17,10 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{zwp_pointer_gesture_h
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::keys::{KeyEvent, Mods};
+use crate::ui::{Align, NodeId, PopupInfo, Side};
 use crate::xkb::Keyboard;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -27,6 +28,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Pointer input, logical pixels.
 #[derive(Clone, Debug)]
 pub enum Input {
+    /// The pointer came into one of our surfaces, at a position in it.
+    Enter { surface: wayland_client::backend::ObjectId, x: f32, y: f32 },
+    /// A position in the surface the pointer is in.
     Motion(f32, f32),
     Leave,
     Press(u32),
@@ -104,6 +108,19 @@ pub struct State {
     selection_offer: Option<wl_data_offer::WlDataOffer>,
     /// What we put on the clipboard, until another client replaces it.
     copy_source: Option<wl_data_source::WlDataSource>,
+    /// What the compositor said of popups since the loop last looked.
+    pub popup_events: Vec<(NodeId, PopupEvent)>,
+}
+
+/// What the compositor says of a popup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PopupEvent {
+    /// Its card is at `x`, `y` (the window's logical pixels).
+    Configure(i32, i32),
+    /// Configured and acknowledged: it may be drawn.
+    Ready,
+    /// Dismissed: a click outside it, while it held the grab.
+    Done,
 }
 
 /// The types of text we offer and take, best first.
@@ -126,6 +143,8 @@ pub struct Window {
     data_device: Option<wl_data_device::WlDataDevice>,
     /// A paste being read: the pipe's read end, and what came so far.
     paste: Option<(OwnedFd, Vec<u8>)>,
+    wm_base: xdg_wm_base::XdgWmBase,
+    seat: Option<wl_seat::WlSeat>,
     _toplevel: xdg_toplevel::XdgToplevel,
     _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     _decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
@@ -139,6 +158,7 @@ impl Window {
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
         let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ())?;
+        let wm = wm_base.clone();
         let surface = compositor.create_surface(&qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
@@ -169,6 +189,7 @@ impl Window {
             (Some(m), Some(seat)) => Some(m.get_data_device(seat, &qh, ())),
             _ => None,
         };
+        let seat_for_grab = seat.clone();
         let cursor_shape = globals.bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ()).ok();
         // Version 3 for the hold gesture: fingers resting on the touchpad, which stop a fling.
         let gestures = globals.bind::<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, _, _>(&qh, 3..=3, ()).ok();
@@ -202,12 +223,13 @@ impl Window {
             keyboard: None,
             selection_offer: None,
             copy_source: None,
+            popup_events: Vec::new(),
         };
         surface.commit();
         while !state.configured {
             queue.blocking_dispatch(&mut state)?;
         }
-        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, paste: None, _toplevel: toplevel, _fractional: fractional, _decoration: decoration })
+        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, paste: None, wm_base: wm, seat: seat_for_grab, _toplevel: toplevel, _fractional: fractional, _decoration: decoration })
     }
 
     pub fn display_ptr(&self) -> *mut std::ffi::c_void {
@@ -247,6 +269,69 @@ impl Window {
         let viewport = viewporter.get_viewport(&surface, &self.qh, ());
         let alpha = self.alpha_modifier.as_ref().map(|m| m.get_surface(&surface, &self.qh, ()));
         Some(LayerSurface { surface, subsurface, viewport, alpha, applied: None })
+    }
+
+    /// A popup's surface, placed by the compositor as `info` asks: committed without a buffer, to
+    /// be drawn once it is configured (`PopupEvent::Ready`). `None` without a viewporter.
+    pub fn new_popup(&self, info: &PopupInfo) -> Option<PopupSurface> {
+        let viewporter = self.viewporter.as_ref()?;
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm_base.get_xdg_surface(&surface, &self.qh, info.id);
+        let positioner = self.positioner(info);
+        let popup = xdg.get_popup(Some(&self.xdg_surface), &positioner, &self.qh, info.id);
+        positioner.destroy();
+        let viewport = viewporter.get_viewport(&surface, &self.qh, ());
+        let alpha = self.alpha_modifier.as_ref().map(|m| m.get_surface(&surface, &self.qh, ()));
+        let mut p = PopupSurface { surface, xdg, popup, viewport, alpha, info: *info, alpha_set: None };
+        p.shape(self, info);
+        if info.spec.grab
+            && let Some(seat) = &self.seat
+        {
+            p.popup.grab(seat, self.state.serial);
+        }
+        p.surface.commit();
+        Some(p)
+    }
+
+    /// Where a popup goes: beside its anchor, flipped to the other side or slid along if it
+    /// doesn't fit.
+    fn positioner(&self, info: &PopupInfo) -> xdg_positioner::XdgPositioner {
+        use xdg_positioner::{Anchor as A, ConstraintAdjustment as C, Gravity as G};
+        let p = self.wm_base.create_positioner(&self.qh, ());
+        let [x, y, w, h] = info.anchor;
+        p.set_anchor_rect(x, y, w.max(1), h.max(1));
+        p.set_size(info.size.0.max(1), info.size.1.max(1));
+        let gap = info.spec.gap.round() as i32;
+        let (anchor, gravity, offset, adjust) = match (info.spec.side, info.spec.align) {
+            (Side::Below, Align::Start) => (A::BottomLeft, G::BottomRight, (0, gap), C::FlipY | C::SlideX | C::SlideY),
+            (Side::Below, Align::Center) => (A::Bottom, G::Bottom, (0, gap), C::FlipY | C::SlideX | C::SlideY),
+            (Side::Below, Align::End) => (A::BottomRight, G::BottomLeft, (0, gap), C::FlipY | C::SlideX | C::SlideY),
+            (Side::Above, Align::Start) => (A::TopLeft, G::TopRight, (0, -gap), C::FlipY | C::SlideX | C::SlideY),
+            (Side::Above, Align::Center) => (A::Top, G::Top, (0, -gap), C::FlipY | C::SlideX | C::SlideY),
+            (Side::Above, Align::End) => (A::TopRight, G::TopLeft, (0, -gap), C::FlipY | C::SlideX | C::SlideY),
+            (Side::Right, Align::Start) => (A::TopRight, G::BottomRight, (gap, 0), C::FlipX | C::SlideX | C::SlideY),
+            (Side::Right, Align::Center) => (A::Right, G::Right, (gap, 0), C::FlipX | C::SlideX | C::SlideY),
+            (Side::Right, Align::End) => (A::BottomRight, G::TopRight, (gap, 0), C::FlipX | C::SlideX | C::SlideY),
+            (Side::Left, Align::Start) => (A::TopLeft, G::BottomLeft, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
+            (Side::Left, Align::Center) => (A::Left, G::Left, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
+            (Side::Left, Align::End) => (A::BottomLeft, G::TopLeft, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
+        };
+        p.set_anchor(anchor);
+        p.set_gravity(gravity);
+        p.set_offset(offset.0, offset.1);
+        p.set_constraint_adjustment(adjust);
+        p
+    }
+
+    /// Asks the compositor to place a popup again (its size or its anchor's box changed).
+    pub fn reposition_popup(&self, p: &mut PopupSurface, info: &PopupInfo) {
+        if p.popup.version() >= 3 {
+            let positioner = self.positioner(info);
+            p.popup.reposition(&positioner, 0);
+            positioner.destroy();
+        }
+        p.shape(self, info);
+        p.surface.commit();
     }
 
     /// Sets the pointer's shape over the window, if the compositor lets apps choose it.
@@ -408,6 +493,65 @@ impl State {
     }
 }
 
+/// A popup's surface: its card and the margin around it, the card being its window geometry.
+pub struct PopupSurface {
+    pub surface: wl_surface::WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    popup: xdg_popup::XdgPopup,
+    viewport: wp_viewport::WpViewport,
+    alpha: Option<wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1>,
+    /// What it was made or last placed for.
+    pub info: PopupInfo,
+    alpha_set: Option<f32>,
+}
+
+impl PopupSurface {
+    pub fn ptr(&self) -> *mut std::ffi::c_void {
+        self.surface.id().as_ptr().cast()
+    }
+
+    /// Its geometry (the card within the margin), input region (the card, or nothing for a
+    /// tooltip) and size, as `info` says.
+    fn shape(&mut self, win: &Window, info: &PopupInfo) {
+        let (m, (w, h)) = (info.margin, info.size);
+        self.xdg.set_window_geometry(m, m, w.max(1), h.max(1));
+        let region = win.compositor.create_region(&win.qh, ());
+        if info.spec.input {
+            region.add(m, m, w, h);
+        }
+        self.surface.set_input_region(Some(&region));
+        region.destroy();
+        self.viewport.set_destination((w + 2 * m).max(1), (h + 2 * m).max(1));
+        self.info = *info;
+    }
+
+    /// Its opacity, if it changed; returns whether it did (then it needs a commit).
+    pub fn set_alpha(&mut self, alpha: f32) -> bool {
+        if self.alpha_set == Some(alpha) {
+            return false;
+        }
+        self.alpha_set = Some(alpha);
+        if let Some(a) = &self.alpha {
+            a.set_multiplier((alpha.clamp(0.0, 1.0) as f64 * u32::MAX as f64) as u32);
+        }
+        true
+    }
+
+    pub fn commit(&self) {
+        self.surface.commit();
+    }
+
+    pub fn destroy(self) {
+        if let Some(a) = self.alpha {
+            a.destroy();
+        }
+        self.viewport.destroy();
+        self.popup.destroy();
+        self.xdg.destroy();
+        self.surface.destroy();
+    }
+}
+
 /// A layer's surface.
 pub struct LayerSurface {
     pub surface: wl_surface::WlSurface,
@@ -488,6 +632,25 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
             s.ack_configure(serial);
             state.configured = true;
             state.reconfigured = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, NodeId> for State {
+    fn event(state: &mut Self, s: &xdg_surface::XdgSurface, event: xdg_surface::Event, id: &NodeId, _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            s.ack_configure(serial);
+            state.popup_events.push((*id, PopupEvent::Ready));
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, NodeId> for State {
+    fn event(state: &mut Self, _: &xdg_popup::XdgPopup, event: xdg_popup::Event, id: &NodeId, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            xdg_popup::Event::Configure { x, y, .. } => state.popup_events.push((*id, PopupEvent::Configure(x, y))),
+            xdg_popup::Event::PopupDone => state.popup_events.push((*id, PopupEvent::Done)),
+            _ => {}
         }
     }
 }
@@ -585,7 +748,7 @@ impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for Stat
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(state: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         match event {
-            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 if state.cursor_device.is_none()
                     && let Some(m) = &state.cursor_shape
                 {
@@ -596,7 +759,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 }
                 state.enter_serial = serial;
                 state.cursor_reset = true;
-                state.input.push(Input::Motion(surface_x as f32, surface_y as f32));
+                state.input.push(Input::Enter { surface: surface.id(), x: surface_x as f32, y: surface_y as f32 });
             }
             wl_pointer::Event::Leave { .. } => state.input.push(Input::Leave),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.input.push(Input::Motion(surface_x as f32, surface_y as f32)),
@@ -711,6 +874,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<str>> for State {
 
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore wl_region::WlRegion);

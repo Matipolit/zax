@@ -250,6 +250,7 @@ pub(crate) enum Modifier {
     Pressed(Signal<bool>),
     Cursor(CursorShape),
     Measure(Signal<(f32, f32)>),
+    Popup(Rc<dyn Fn(&mut Cx) -> NodeId>, Signal<bool>, crate::widgets::Popup),
     /// A size along one axis that may change: layout class.
     Width(Prop<f32>),
     Height(Prop<f32>),
@@ -283,6 +284,7 @@ impl<V: View> View for Styled<V> {
             Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
             Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
             Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
+            Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
             Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
             Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
         }
@@ -446,6 +448,15 @@ pub trait ViewExt: View + Sized {
     /// Runs `f` on a click: pressed and released over it.
     fn on_click(self, f: impl FnMut() + 'static) -> Styled<Self> {
         styled(self, Modifier::OnClick(Rc::new(RefCell::new(f))))
+    }
+
+    /// While `open` holds, shows what `content` builds in a popup beside it: a raised card with
+    /// the theme's floating shadow, in a surface of its own above the window, placed where `spec`
+    /// says (the compositor moves it to stay on screen). It fades and slides in, and fades out
+    /// before it goes; what `content` built goes with it. Dismissed (a click outside a `grab`
+    /// popup, Escape, this view gone), it sets `open` false.
+    fn popup<V: View + 'static>(self, open: Signal<bool>, spec: crate::widgets::Popup, content: impl Fn() -> V + 'static) -> Styled<Self> {
+        styled(self, Modifier::Popup(Rc::new(move |cx: &mut Cx| content().build(cx)), open, spec))
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's

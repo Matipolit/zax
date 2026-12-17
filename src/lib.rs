@@ -72,12 +72,12 @@ pub use geom::{LRect, Rect};
 pub use icons::Icon;
 pub use keys::{Key, KeyEvent, Mods};
 pub use reactive::Signal;
-pub use ui::{Color, CursorShape, EditMode, NodeId, rgb};
+pub use ui::{Align, Color, CursorShape, EditMode, NodeId, PopupInfo, PopupSpec, Side, rgb};
 pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space};
 pub use view::{AnyView, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq};
 pub use motion::{Ease, Transition};
 pub use text::{Span, SpanStyle, span};
-pub use widgets::{Editor, Rows, button, column, editor, for_each, for_rows, icon, rich, row, scroll, spinner, text, text_field};
+pub use widgets::{Editor, Popup, Rows, button, column, editor, for_each, for_rows, icon, rich, row, scroll, spinner, text, text_field};
 
 #[cfg(test)]
 mod tests;

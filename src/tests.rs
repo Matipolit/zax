@@ -1766,3 +1766,191 @@ fn pasting_into_a_single_line_editor_keeps_one_line() {
     d.update();
     assert_eq!(value.get_untracked(), "a b");
 }
+
+// Popups.
+
+fn popup_driver(spec: crate::Popup) -> (Driver, Signal<bool>, Log) {
+    let log: Log = Default::default();
+    let l = log.clone();
+    let mut open = None;
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
+        let o = cx.signal(false);
+        open = Some(o);
+        column((
+            button("Menu").popup(o, spec, move || {
+                let l = l.clone();
+                column((button("First").on_click(move || l.borrow_mut().push("First".into())), text("Second")))
+            }),
+            text("elsewhere"),
+        ))
+        .padding(20.0)
+        .gap(20.0)
+        .align_start()
+    });
+    d.update();
+    d.ui.borrow_mut().take_damage();
+    (d, open.unwrap(), log)
+}
+
+/// Runs frames and timers from `from` for `ms` milliseconds.
+fn run_for(d: &mut Driver, from: Instant, ms: u64) {
+    for i in 0..=ms / 8 {
+        let at = from + Duration::from_millis(i * 8);
+        d.run_timers(at);
+        d.animate(at);
+        d.update();
+    }
+}
+
+fn open_popup(d: &mut Driver, open: Signal<bool>) -> NodeId {
+    open.set(true);
+    d.update();
+    let popups = d.ui.borrow().popups();
+    assert_eq!(popups.len(), 1);
+    popups[0]
+}
+
+/// The popup's root: its card's place and size, unscaled by its animation.
+fn card_of(d: &Driver, text: &str) -> NodeId {
+    let ui = d.ui.borrow();
+    let mut at = node(d, text);
+    while let Some(p) = ui.parent(at) {
+        at = p;
+    }
+    at
+}
+
+fn anchor_box(d: &Driver) -> crate::LRect {
+    let ui = d.ui.borrow();
+    ui.bounds(ui.parent(node(d, "Menu")).unwrap())
+}
+
+#[test]
+fn opening_a_popup_builds_its_content_below_its_anchor() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below().gap(4.0));
+    assert!(d.ui.borrow().popups().is_empty());
+    open_popup(&mut d, open);
+    let anchor = anchor_box(&d);
+    let card = d.ui.borrow().bounds(card_of(&d, "Second"));
+    assert_eq!(card.x, anchor.x);
+    assert_eq!(card.y, anchor.y + anchor.h + 4.0);
+    assert!(d.ui.borrow_mut().take_damage().is_empty(), "the window repaints nothing");
+}
+
+#[test]
+fn a_popup_paints_into_its_own_surface_only() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    let p = open_popup(&mut d, open);
+    let damage = d.ui.borrow_mut().take_layer_damage(p);
+    assert!(!damage.is_empty());
+    let info = d.ui.borrow().layer_info(p).unwrap();
+    let whole = crate::damage::Region::from_rect(Rect::new(0, 0, info.buffer.0 as i32, info.buffer.1 as i32));
+    let batches = d.ui.borrow().batches_for(Some(p), &whole);
+    assert!(batches.iter().any(|b| !b.instances.is_empty()));
+}
+
+#[test]
+fn a_popup_is_as_large_as_its_content_with_room_for_its_shadow() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    let p = open_popup(&mut d, open);
+    let info = d.ui.borrow().popup_info(p).unwrap();
+    let card = d.ui.borrow().bounds(card_of(&d, "Second"));
+    assert_eq!(info.size, (card.w.ceil() as i32, card.h.ceil() as i32));
+    let first = d.ui.borrow().bounds(d.ui.borrow().parent(node(&d, "First")).unwrap());
+    assert!(card.w >= first.w);
+    let float = Theme::default().shadow_float;
+    assert!(info.margin as f32 >= 3.0 * float.blur + float.offset.1.abs(), "{info:?}");
+}
+
+#[test]
+fn the_pointer_in_a_popup_reaches_its_views() {
+    let (mut d, open, log) = popup_driver(crate::Popup::below());
+    let p = open_popup(&mut d, open);
+    d.pointer_surface(Some(p));
+    click(&mut d, "First");
+    assert_eq!(*log.borrow(), ["First"]);
+}
+
+#[test]
+fn closing_fades_then_removes_it_and_disposes_its_content() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    let before = reactive::counts();
+    let t0 = Instant::now();
+    let p = open_popup(&mut d, open);
+    run_for(&mut d, t0, 600);
+    open.set(false);
+    d.update();
+    assert_eq!(d.ui.borrow().popups(), [p], "fading out");
+    run_for(&mut d, Instant::now(), 300);
+    assert!(d.ui.borrow().popups().is_empty());
+    assert_eq!(d.ui.borrow_mut().take_removed_layers(), [p], "its surface is to go");
+    assert_eq!(d.ui.borrow().find_text("Second"), None);
+    assert_eq!(reactive::counts(), before, "everything it made is gone");
+}
+
+#[test]
+fn reopening_while_it_fades_keeps_it() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    let p = open_popup(&mut d, open);
+    run_for(&mut d, Instant::now(), 600);
+    open.set(false);
+    d.update();
+    open.set(true);
+    d.update();
+    run_for(&mut d, Instant::now(), 300);
+    assert_eq!(d.ui.borrow().popups(), [p]);
+}
+
+#[test]
+fn a_dismissed_popup_sets_open_false() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below().grab());
+    let p = open_popup(&mut d, open);
+    d.popup_dismissed(p);
+    assert!(!open.get_untracked());
+}
+
+#[test]
+fn escape_dismisses_a_grabbed_popup_only() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below().grab());
+    open_popup(&mut d, open);
+    assert!(d.key(&KeyEvent::key(Key::Escape)));
+    assert!(!open.get_untracked());
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    open_popup(&mut d, open);
+    assert!(!d.key(&KeyEvent::key(Key::Escape)));
+    assert!(open.get_untracked());
+}
+
+#[test]
+fn removing_the_anchor_closes_the_popup() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    open_popup(&mut d, open);
+    let anchor = d.ui.borrow().parent(node(&d, "Menu")).unwrap();
+    d.ui.borrow_mut().remove(anchor);
+    d.update();
+    assert!(!open.get_untracked());
+}
+
+#[test]
+fn a_configured_position_moves_the_card_and_repaints_nothing() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    let p = open_popup(&mut d, open);
+    run_for(&mut d, Instant::now(), 600);
+    d.ui.borrow_mut().take_layer_damage(p);
+    d.ui.borrow_mut().take_damage();
+    d.ui.borrow_mut().popup_configured(p, 300, 200);
+    d.update();
+    let card = d.ui.borrow().bounds(card_of(&d, "Second"));
+    assert_eq!((card.x, card.y), (300.0, 200.0));
+    assert!(d.ui.borrow_mut().take_layer_damage(p).is_empty());
+    assert!(d.ui.borrow_mut().take_damage().is_empty());
+}
+
+#[test]
+fn an_idle_open_popup_wants_no_frames() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below());
+    open_popup(&mut d, open);
+    run_for(&mut d, Instant::now(), 800);
+    assert!(!d.animating());
+    assert_eq!(d.next_deadline(), None);
+}

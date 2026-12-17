@@ -22,11 +22,11 @@ use crate::damage::{DamageHistory, Region};
 use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
-use crate::keys::{KeyEvent, KeyHandler, Mods};
+use crate::keys::{Key, KeyEvent, KeyHandler, Mods};
 use crate::ui::{CursorShape, NodeId, Ui};
 use crate::theme::Theme;
 use crate::view::{Cx, View};
-use crate::wayland::{Input, LayerPlacement, LayerSurface, Window};
+use crate::wayland::{Input, LayerPlacement, LayerSurface, PopupEvent, PopupSurface, Window};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -94,6 +94,16 @@ impl Driver {
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
         self.ui.borrow_mut().pointer_move(x, y);
+    }
+
+    /// The pointer is in a popup's surface (`None`: the window's); positions stay the window's.
+    pub fn pointer_surface(&mut self, surface: Option<NodeId>) {
+        self.ui.borrow_mut().set_pointer_surface(surface);
+    }
+
+    /// The compositor dismissed a popup (a click outside it): its view closes it.
+    pub fn popup_dismissed(&mut self, id: NodeId) {
+        self.ui.borrow_mut().popup_dismissed(id);
     }
 
     pub fn pointer_leave(&mut self) {
@@ -232,7 +242,11 @@ impl Driver {
         // The focused text's own keys (selecting, editing) come after its handlers, which may
         // take a key first (Enter to send).
         let edited = self.ui.borrow_mut().edit_key(ev);
-        edited || run(&up) || run(&window)
+        if edited || run(&up) || run(&window) {
+            return true;
+        }
+        // Escape closes a menu.
+        ev.is(Key::Escape, Mods::NONE) && self.ui.borrow_mut().dismiss_grabbing_popup()
     }
 
     /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,
@@ -412,6 +426,14 @@ struct Layer {
     buffer: (u32, u32),
 }
 
+/// A popup's surface, its swapchain once it is configured, and whether it is.
+struct PopupWin {
+    surface: PopupSurface,
+    painted: Option<Painted>,
+    buffer: (u32, u32),
+    ready: bool,
+}
+
 /// Opens a window showing what `build` makes, and runs until it's closed.
 pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Result<()> {
     let mut win = Window::new(&options.title, &options.app_id)?;
@@ -428,6 +450,9 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     // The keyboard comes with the compositor's enter.
     driver.keyboard_focus(false);
     let mut layers: HashMap<NodeId, Layer> = HashMap::new();
+    let mut popups: HashMap<NodeId, PopupWin> = HashMap::new();
+    // The popup the pointer is in (`None`: the window): positions come relative to its surface.
+    let mut pointer_in: Option<NodeId> = None;
 
     let debug_damage = std::env::var_os("ZAX_DEBUG_DAMAGE").is_some();
     // For measuring what partial redraw saves: every frame drawn whole, its damage still told.
@@ -453,7 +478,16 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     loop {
         for input in std::mem::take(&mut win.state.input) {
             match input {
-                Input::Motion(x, y) => driver.pointer_move(x, y),
+                Input::Enter { surface, x, y } => {
+                    pointer_in = popups.iter().find(|(_, p)| wayland_client::Proxy::id(&p.surface.surface) == surface).map(|(id, _)| *id);
+                    driver.pointer_surface(pointer_in);
+                    let o = pointer_in.map_or((0.0, 0.0), |p| driver.ui.borrow().popup_origin(p));
+                    driver.pointer_move(x + o.0, y + o.1);
+                }
+                Input::Motion(x, y) => {
+                    let o = pointer_in.map_or((0.0, 0.0), |p| driver.ui.borrow().popup_origin(p));
+                    driver.pointer_move(x + o.0, y + o.1);
+                }
                 Input::Leave => driver.pointer_leave(),
                 Input::Press(BTN_LEFT) => driver.press(),
                 Input::Release(BTN_LEFT) => driver.release(),
@@ -485,6 +519,17 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         }
         if driver.wants_paste() {
             win.request_paste();
+        }
+        for (id, event) in std::mem::take(&mut win.state.popup_events) {
+            match event {
+                PopupEvent::Configure(x, y) => driver.ui.borrow_mut().popup_configured(id, x, y),
+                PopupEvent::Ready => {
+                    if let Some(p) = popups.get_mut(&id) {
+                        p.ready = true;
+                    }
+                }
+                PopupEvent::Done => driver.popup_dismissed(id),
+            }
         }
         if win.state.close {
             break;
@@ -544,7 +589,31 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
                 }
                 layer.surface.destroy();
             }
+            if let Some(mut popup) = popups.remove(&id) {
+                if let Some(p) = popup.painted.as_mut() {
+                    p.target.destroy(&gpu);
+                }
+                popup.surface.destroy();
+                if pointer_in == Some(id) {
+                    pointer_in = None;
+                }
+            }
         }
+        // Popups: made when they open, placed again when their size or anchor changes.
+        let popup_ids = ui.popups();
+        for &id in &popup_ids {
+            let Some(info) = ui.popup_info(id) else { continue };
+            match popups.get_mut(&id) {
+                None => {
+                    if let Some(surface) = win.new_popup(&info) {
+                        popups.insert(id, PopupWin { surface, painted: None, buffer: (0, 0), ready: false });
+                    }
+                }
+                Some(p) if p.ready && p.surface.info != info => win.reposition_popup(&mut p.surface, &info),
+                Some(_) => {}
+            }
+        }
+        let popup_work = popup_ids.iter().any(|id| popups.get(id).is_some_and(|p| p.ready) && ui.layer_pending(*id));
         let ids = ui.layers();
         for &id in &ids {
             if !layers.contains_key(&id)
@@ -554,7 +623,7 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
             }
         }
         let layer_work = ids.iter().any(|&id| layers.contains_key(&id) && ui.layer_pending(id));
-        if !win.state.frame_pending && (ui.has_damage() || !erase.is_empty() || layer_work) {
+        if !win.state.frame_pending && (ui.has_damage() || !erase.is_empty() || layer_work || popup_work) {
             gpu.upload_atlas(&mut ui.text.atlas)?;
             // The frame callback and the presentation feedback ride on the window's commit.
             win.request_frame();
@@ -589,6 +658,35 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
                     }
                 } else if own_changed {
                     layer.surface.commit();
+                }
+            }
+
+            // Popups, once configured: each drawn into its own surface, which isn't synced to the
+            // window's.
+            for &id in &popup_ids {
+                let (Some(p), Some(info)) = (popups.get_mut(&id), ui.layer_info(id)) else { continue };
+                if !p.ready {
+                    continue;
+                }
+                ui.take_layer_changed(id);
+                let alpha_changed = p.surface.set_alpha(info.alpha);
+                if p.buffer != info.buffer {
+                    match p.painted.as_mut() {
+                        Some(painted) => painted.resize(&gpu, info.buffer)?,
+                        None => p.painted = Some(Painted::new(&gpu, unsafe { gpu.layer_target(p.surface.ptr())? }, info.buffer)?),
+                    }
+                    p.buffer = info.buffer;
+                    ui.damage_layer_all(id);
+                }
+                let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
+                let painted = p.painted.as_mut().unwrap();
+                if !damage.is_empty() {
+                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r))?;
+                    if !drawn.presented {
+                        ui.damage_layer_all(id);
+                    }
+                } else if alpha_changed {
+                    p.surface.commit();
                 }
             }
 
@@ -664,6 +762,12 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
             p.target.destroy(&gpu);
         }
         layer.surface.destroy();
+    }
+    for (_, mut popup) in popups.drain() {
+        if let Some(p) = popup.painted.as_mut() {
+            p.target.destroy(&gpu);
+        }
+        popup.surface.destroy();
     }
     main.target.destroy(&gpu);
     if stats.enabled && stats.frames > 0 {

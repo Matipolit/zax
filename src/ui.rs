@@ -27,7 +27,10 @@ use crate::render::{Batch, Instance};
 mod editing;
 mod layers;
 mod lists;
+mod popups;
 mod scrolling;
+
+pub use popups::{Align, PopupInfo, PopupSpec, Side};
 
 pub use editing::EditMode;
 use editing::EditState;
@@ -314,6 +317,9 @@ pub struct Ui {
     mods: Mods,
     /// Whether the window has the keyboard (made by the driver, in its scope).
     active: Option<Signal<bool>>,
+    /// The popups' roots, in the order they opened; and the one the pointer is in, if any.
+    popup_ids: Vec<NodeId>,
+    pointer_surface: Option<NodeId>,
     /// Text copied, for the clipboard; and a paste asked for (into the focused editor).
     copy_request: Option<String>,
     paste_request: bool,
@@ -372,6 +378,8 @@ impl Ui {
             window_keys: Vec::new(),
             mods: Mods::NONE,
             active: None,
+            popup_ids: Vec::new(),
+            pointer_surface: None,
             copy_request: None,
             paste_request: false,
             animating: Vec::new(),
@@ -446,6 +454,7 @@ impl Ui {
         self.damage.clear();
         self.damage.add(Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32));
         self.damage_all_layers();
+        self.damage_all_popups();
     }
 
     /// Damage in the surface `surface` (a layer's root, or the window's).
@@ -759,6 +768,10 @@ impl Ui {
         if layer {
             self.removed_layers.push(id);
             self.layer_ids.retain(|l| *l != id);
+            self.popup_ids.retain(|l| *l != id);
+            if self.pointer_surface == Some(id) {
+                self.pointer_surface = None;
+            }
         }
         self.taffy.remove(t).unwrap();
         self.forget_scroll_area(id);
@@ -792,6 +805,9 @@ impl Ui {
             let (w, h) = (n.size.0 * z, n.size.1 * z);
             LRect::new(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k)
         };
+        if n.layer.as_deref().is_some_and(|l| l.popup.is_some()) {
+            return self.placed_popup(id, bounds);
+        }
         if n.layer.is_some() {
             // A layer starts a surface of its own, at whole logical pixels: what's inside is
             // placed within it, at full opacity; where it is, how opaque and what of it shows
@@ -842,10 +858,13 @@ impl Ui {
             chain.push(p);
             top = p;
         }
-        if Some(top) != self.root {
+        let mut ctx = if Some(top) == self.root {
+            self.root_ctx()
+        } else if self.is_popup(top) {
+            self.popup_ctx(top)
+        } else {
             return None;
-        }
-        let mut ctx = self.root_ctx();
+        };
         for &a in chain.iter().rev() {
             let p = self.placed(a, &ctx);
             ctx = self.child_ctx(a, &p);
@@ -1316,6 +1335,7 @@ impl Ui {
         if !self.layout_dirty {
             if self.layers_dirty {
                 self.update_layers();
+                self.update_popups();
             }
             if self.views_dirty {
                 self.update_views();
@@ -1333,6 +1353,9 @@ impl Ui {
             self.place(root, ctx, ctx);
         }
         self.update_layers();
+        if !self.popup_ids.is_empty() {
+            self.lay_out_popups();
+        }
         if !self.watched.is_empty() {
             self.update_views();
         }
@@ -1679,7 +1702,7 @@ impl Ui {
             let window = Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32);
             self.raster_walk(root, &p, window);
         }
-        for l in self.layer_ids.clone() {
+        for l in self.layer_ids.clone().into_iter().chain(self.popup_ids.clone()) {
             if let Some(info) = self.layer_info(l).filter(|i| i.alpha > 0.0)
                 && let Some(p) = self.placed_of(l)
             {
@@ -1974,6 +1997,13 @@ impl Ui {
     /// layer's crop), topmost first, with its box in the window.
     fn hits(&self, x: f32, y: f32) -> Vec<(NodeId, LRect)> {
         let mut out = Vec::new();
+        // In a popup's surface, only what the popup holds.
+        if let Some(popup) = self.pointer_popup() {
+            if let Some(p) = self.placed_of(popup) {
+                self.hit_walk(popup, &p, x, y, &mut out);
+            }
+            return out;
+        }
         if let Some(root) = self.root
             && self.node(root).placed
         {
@@ -2367,7 +2397,7 @@ impl Ui {
             }
             n.children.iter().find_map(|&c| walk(ui, c, text))
         }
-        walk(self, self.root?, text)
+        self.root.into_iter().chain(self.popup_ids.iter().copied()).find_map(|r| walk(self, r, text))
     }
 
     pub fn node_count(&self) -> usize {

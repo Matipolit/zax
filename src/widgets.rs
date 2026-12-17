@@ -13,7 +13,8 @@ use crate::style::StyleRun;
 use crate::text::{Span, SpanStyle, TextStyle};
 use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
-use crate::ui::{Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId};
+use crate::motion;
+use crate::ui::{Align, Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId, PopupSpec, Side};
 use crate::theme::{over, radius};
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
@@ -656,6 +657,167 @@ impl View for Editor {
         });
         holder
     }
+}
+
+// Popups.
+
+/// Where and how a popup opens: `Popup::below()` (or `above`, `right`, `left`), aligned at the
+/// anchor's start unless told otherwise, 4 px from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Popup {
+    side: Side,
+    align: Align,
+    gap: f32,
+    grab: bool,
+    input: bool,
+    radius: Option<f32>,
+}
+
+impl Popup {
+    fn on(side: Side) -> Popup {
+        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None }
+    }
+
+    pub fn below() -> Popup {
+        Popup::on(Side::Below)
+    }
+
+    pub fn above() -> Popup {
+        Popup::on(Side::Above)
+    }
+
+    pub fn right() -> Popup {
+        Popup::on(Side::Right)
+    }
+
+    pub fn left() -> Popup {
+        Popup::on(Side::Left)
+    }
+
+    pub fn align_start(mut self) -> Popup {
+        self.align = Align::Start;
+        self
+    }
+
+    pub fn align_center(mut self) -> Popup {
+        self.align = Align::Center;
+        self
+    }
+
+    pub fn align_end(mut self) -> Popup {
+        self.align = Align::End;
+        self
+    }
+
+    /// Its distance from the anchor, logical pixels.
+    pub fn gap(mut self, gap: f32) -> Popup {
+        self.gap = gap;
+        self
+    }
+
+    /// A menu's: it takes the keyboard, and a click outside it or Escape closes it.
+    pub fn grab(mut self) -> Popup {
+        self.grab = true;
+        self
+    }
+
+    /// A tooltip's: the pointer passes through it.
+    pub fn no_input(mut self) -> Popup {
+        self.input = false;
+        self
+    }
+
+    /// Its card's corners (the theme's large radius otherwise).
+    pub fn radius(mut self, radius: f32) -> Popup {
+        self.radius = Some(radius);
+        self
+    }
+}
+
+/// How far a popup's card slides in from, toward its anchor.
+const SLIDE: f32 = 4.0;
+/// How long a closing popup fades before it goes: the theme's quick tween, and a frame.
+const CLOSE: Duration = Duration::from_millis(140);
+
+/// An open popup: the scope its content lives in, and whether it is to show (false while it fades
+/// out).
+type OpenPopup = (Scope, Signal<bool>);
+
+/// Opens `content` in a popup beside `anchor` while `open` holds; see `ViewExt::popup`.
+pub(crate) fn attach_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content: Rc<dyn Fn(&mut Cx) -> NodeId>) {
+    let owner = Scope::current();
+    let cx = cx.fork();
+    // The popup's scope (a child of the anchor's: the popup goes with its view), and whether it
+    // is to show (false while it fades out).
+    let current: Rc<std::cell::Cell<Option<OpenPopup>>> = Default::default();
+    reactive::effect(move || {
+        let want = open.get();
+        let now = current.get();
+        match (want, now) {
+            (true, Some((_, shown))) => shown.set(true),
+            (true, None) => {
+                let scope = owner.child();
+                let shown = scope.run(|| build_popup(&cx, anchor, open, spec, &*content));
+                current.set(Some((scope, shown)));
+            }
+            (false, Some((scope, shown))) => {
+                shown.set(false);
+                // Owned by this run: opening again before it fires stops it.
+                let current = current.clone();
+                reactive::timeout(CLOSE, move || {
+                    current.set(None);
+                    scope.dispose();
+                });
+            }
+            (false, None) => {}
+        }
+    });
+}
+
+/// Builds a popup's card around its content and opens it; returns whether it is to show, set
+/// true at once so that it animates in.
+fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content: &dyn Fn(&mut Cx) -> NodeId) -> Signal<bool> {
+    let mut cx = cx.fork();
+    let theme = cx.theme.clone();
+    let inner = content(&mut cx);
+    let ui = cx.ui.clone();
+    let shadow = theme.shadow_float;
+    let margin = (shadow.spread + 3.0 * shadow.blur + shadow.offset.0.abs().max(shadow.offset.1.abs()) + SLIDE + 1.0).ceil();
+    let (root, card) = {
+        let mut ui = ui.borrow_mut();
+        let card = ui.new_box(
+            BoxStyle { background: Some(theme.raised), border: 1.0, border_color: theme.border, radius: spec.radius.unwrap_or(radius::LARGE), shadow: Some(shadow) },
+            Style { flex_direction: FlexDirection::Column, ..Style::default() },
+        );
+        ui.set_children(card, &[inner]);
+        let root = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
+        ui.set_children(root, &[card]);
+        ui.set_opacity(root, 0.0);
+        ui.open_popup(root, anchor, PopupSpec { side: spec.side, align: spec.align, gap: spec.gap, grab: spec.grab, input: spec.input, margin }, Some(open));
+        (root, card)
+    };
+    let shown = reactive::signal(false);
+    let target = move || if shown.get() { 1.0 } else { 0.0 };
+    let fade = motion::animated(Prop::Dyn(Rc::new(target)), theme.motion.quick);
+    let grow = motion::animated(Prop::Dyn(Rc::new(target)), theme.motion.gentle);
+    let toward = match spec.side {
+        Side::Below => (0.0, -SLIDE),
+        Side::Above => (0.0, SLIDE),
+        Side::Right => (-SLIDE, 0.0),
+        Side::Left => (SLIDE, 0.0),
+    };
+    let u = ui.clone();
+    reactive::effect(move || u.borrow_mut().set_opacity(root, fade.get()));
+    let u = ui.clone();
+    reactive::effect(move || {
+        let g = grow.get();
+        let mut ui = u.borrow_mut();
+        ui.set_scale(card, 0.97 + 0.03 * g);
+        ui.set_offset(card, (toward.0 * (1.0 - g), toward.1 * (1.0 - g)));
+    });
+    reactive::on_cleanup(move || ui.borrow_mut().remove(root));
+    shown.set(true);
+    shown
 }
 
 // Keyed lists.
