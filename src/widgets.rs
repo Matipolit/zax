@@ -12,7 +12,7 @@ use crate::icons::Icon;
 use crate::text::{Span, TextStyle};
 use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
-use crate::ui::{Axes, BoxStyle, Color, LinkHandler, NodeId};
+use crate::ui::{Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId};
 use crate::theme::{over, radius};
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
@@ -102,11 +102,12 @@ pub struct Text {
     size: Option<f32>,
     color: Option<Prop<Color>>,
     dim: bool,
+    selectable: bool,
 }
 
 /// Text: a string, or a signal or closure that gives one.
 pub fn text(content: impl IntoProp<String>) -> Text {
-    Text { content: content.into_prop(), size: None, color: None, dim: false }
+    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false }
 }
 
 impl Text {
@@ -126,6 +127,18 @@ impl Text {
         self.dim = true;
         self
     }
+
+    /// The user can select it (drag, double or triple click, Ctrl+A) and copy it.
+    pub fn selectable(mut self) -> Text {
+        self.selectable = true;
+        self
+    }
+}
+
+/// Makes a text node selectable, in the theme's colours.
+fn make_selectable(cx: &Cx, id: NodeId) {
+    let theme = &cx.theme;
+    cx.ui.borrow_mut().set_editing(id, EditMode::Select, theme.accent, theme.accent_soft);
 }
 
 /// How the theme sets text: its families, and the body size on its line height unless `size`
@@ -155,6 +168,9 @@ impl View for Text {
             let ui = cx.ui.clone();
             c.bind(move |c| ui.borrow_mut().set_text_color(id, c));
         }
+        if self.selectable {
+            make_selectable(cx, id);
+        }
         id
     }
 }
@@ -166,13 +182,14 @@ pub struct Rich {
     size: Option<TypeSize>,
     color: Option<Prop<Color>>,
     on_link: Option<LinkHandler>,
+    selectable: bool,
 }
 
 /// Text made of spans, each with its own weight, style, size, colour, code background or link:
 /// `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`. A link shows in
 /// the theme's link colour, underlines while hovered, and hands its target to `.on_link`.
 pub fn rich(spans: impl IntoProp<Vec<Span>>) -> Rich {
-    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None }
+    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false }
 }
 
 impl Rich {
@@ -190,6 +207,12 @@ impl Rich {
     /// Called with a link's target when it is clicked.
     pub fn on_link(mut self, f: impl FnMut(&str) + 'static) -> Rich {
         self.on_link = Some(Rc::new(RefCell::new(f)));
+        self
+    }
+
+    /// The user can select it and copy it.
+    pub fn selectable(mut self) -> Rich {
+        self.selectable = true;
         self
     }
 }
@@ -224,6 +247,9 @@ impl View for Rich {
         }
         if let Some(h) = self.on_link {
             cx.ui.borrow_mut().set_on_link(id, h, Scope::current());
+        }
+        if self.selectable {
+            make_selectable(cx, id);
         }
         id
     }
@@ -301,7 +327,7 @@ impl View for Button {
             ..Style::default()
         };
         let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.surface), radius: radius::MEDIUM, ..BoxStyle::default() }, style);
-        let label = Text { content: self.label, size: None, color: None, dim: false }.build(cx);
+        let label = Text { content: self.label, size: None, color: None, dim: false, selectable: false }.build(cx);
         cx.ui.borrow_mut().set_children(id, &[label]);
         let (hover, pressed) = (reactive::signal(false), reactive::signal(false));
         {
@@ -391,7 +417,7 @@ impl View for TextField {
             ..Style::default()
         };
         let id = cx.ui.borrow_mut().new_box(BoxStyle { border: 1.5, border_color: theme.border_strong, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
-        let placeholder = Text { content: self.placeholder, size: Some(14.0), color: None, dim: true }.build(cx);
+        let placeholder = Text { content: self.placeholder, size: Some(14.0), color: None, dim: true, selectable: false }.build(cx);
         let caret_style = Style {
             position: Position::Absolute,
             inset: taffy::Rect { left: LengthPercentage::length(11.0).into(), right: taffy::LengthPercentageAuto::auto(), top: LengthPercentage::length(8.0).into(), bottom: taffy::LengthPercentageAuto::auto() },

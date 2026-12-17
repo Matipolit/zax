@@ -1245,3 +1245,146 @@ fn a_key_that_doesnt_repeat_sets_no_timer() {
     assert_eq!(d.next_key_repeat(), None);
     assert_eq!(d.next_deadline(), None);
 }
+
+// Selecting text.
+
+const FOX: &str = "The quick brown fox jumps";
+
+fn select_driver(zoom: f32) -> Driver {
+    let d = Driver::new(1.0, (600, 400), Theme::default(), move |_| column((text(FOX).selectable().scale(zoom), text("elsewhere"))).padding(40.0).gap(40.0).align_start());
+    d.ui.borrow_mut().take_damage();
+    d
+}
+
+/// Where the caret would stand before byte `at` of `text`: the middle of its line there.
+fn at_byte(d: &Driver, text: &str, at: usize) -> (f32, f32) {
+    let r = d.ui.borrow().position_of(node(d, text), at).unwrap();
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn press_at(d: &mut Driver, (x, y): (f32, f32)) {
+    d.pointer_move(x, y);
+    d.press();
+    d.release();
+    d.update();
+}
+
+fn selection(d: &Driver, text: &str) -> Option<std::ops::Range<usize>> {
+    d.ui.borrow().selection(node(d, text))
+}
+
+/// The quads of the selection colour painted where `text` is.
+fn selection_quads(d: &Driver, text: &str) -> Vec<crate::render::Instance> {
+    let soft = Theme::default().accent_soft;
+    let e = extent(d, text).outset(8);
+    instances(d, e).into_iter().filter(|i| i.color == soft).collect()
+}
+
+#[test]
+fn dragging_across_selectable_text_selects_it() {
+    let mut d = select_driver(1.0);
+    let (a, b) = (at_byte(&d, FOX, 4), at_byte(&d, FOX, 15));
+    d.pointer_move(a.0, a.1);
+    d.press();
+    d.pointer_move(b.0, b.1);
+    d.release();
+    d.update();
+    assert_eq!(selection(&d, FOX), Some(4..15));
+    assert_eq!(d.ui.borrow().selected_text(node(&d, FOX)).as_deref(), Some("quick brown"));
+    assert_eq!(selection_quads(&d, FOX).len(), 1, "one line, one rectangle");
+}
+
+#[test]
+fn a_double_click_selects_a_word_and_a_triple_click_its_line() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 12);
+    press_at(&mut d, p);
+    press_at(&mut d, p);
+    assert_eq!(selection(&d, FOX), Some(10..15));
+    press_at(&mut d, p);
+    assert_eq!(selection(&d, FOX), Some(0..FOX.len()));
+    press_at(&mut d, p);
+    assert_eq!(selection(&d, FOX), Some(12..12), "a fourth starts again");
+}
+
+#[test]
+fn shift_click_extends_the_selection() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 4);
+    press_at(&mut d, p);
+    // Far enough in time not to be a double click.
+    d.press_at(Instant::now() + Duration::from_secs(1));
+    d.release();
+    d.modifiers(crate::Mods::SHIFT);
+    let b = at_byte(&d, FOX, 15);
+    d.pointer_move(b.0, b.1);
+    d.press_at(Instant::now() + Duration::from_secs(2));
+    d.release();
+    d.update();
+    assert_eq!(selection(&d, FOX), Some(4..15));
+}
+
+#[test]
+fn ctrl_a_selects_everything() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 4);
+    press_at(&mut d, p);
+    assert!(d.key(&KeyEvent::typed("a").ctrl()));
+    assert_eq!(selection(&d, FOX), Some(0..FOX.len()));
+}
+
+#[test]
+fn a_selection_damages_only_its_rectangles() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 4);
+    press_at(&mut d, p);
+    damage(&mut d);
+    let b = at_byte(&d, FOX, 9);
+    d.press();
+    d.pointer_move(b.0, b.1);
+    let region = damage(&mut d);
+    let word = d.ui.borrow().position_of(node(&d, FOX), 4).unwrap();
+    assert!(!region.is_empty());
+    assert!(!touches(&region, extent(&d, "elsewhere")));
+    let line = extent(&d, FOX);
+    assert!(region.area() < (line.width() * line.height()) as i64 / 2, "a word's width, not the line: {region:?} {word:?}");
+}
+
+#[test]
+fn a_selection_in_a_scaled_view_is_drawn_scaled() {
+    let width = |zoom: f32| {
+        let mut d = select_driver(zoom);
+        let p = at_byte(&d, FOX, 4);
+    press_at(&mut d, p);
+        d.key(&KeyEvent::typed("a").ctrl());
+        d.update();
+        d.ui.borrow_mut().damage_all();
+        let q = selection_quads(&d, FOX);
+        assert_eq!(q.len(), 1);
+        q[0].bounds().width()
+    };
+    let (one, two) = (width(1.0), width(1.5));
+    assert!((two as f32 - one as f32 * 1.5).abs() <= 2.0, "{one} at 1, {two} at 1.5");
+}
+
+#[test]
+fn losing_the_focus_hides_the_selection() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 4);
+    press_at(&mut d, p);
+    d.key(&KeyEvent::typed("a").ctrl());
+    d.update();
+    let sel = selection_quads(&d, FOX)[0].bounds();
+    damage(&mut d);
+    press_at(&mut d, (590.0, 390.0));
+    let region = damage(&mut d);
+    assert!(touches(&region, sel), "the selection is repainted away");
+    assert!(selection_quads(&d, FOX).is_empty());
+}
+
+#[test]
+fn selectable_text_shows_the_text_cursor() {
+    let mut d = select_driver(1.0);
+    point_at(&mut d, FOX);
+    assert_eq!(d.cursor(), crate::CursorShape::Text);
+}

@@ -24,9 +24,13 @@ use crate::geom::{LRect, Rect};
 use crate::reactive::{Scope, Signal};
 use crate::render::{Batch, Instance};
 
+mod editing;
 mod layers;
 mod lists;
 mod scrolling;
+
+pub use editing::EditMode;
+use editing::EditState;
 
 use layers::LayerState;
 use lists::ListState;
@@ -94,6 +98,8 @@ struct TextNode {
     /// The glyphs on screen (relative to its text origin) while its new text waits for the next
     /// layout pass: that pass damages only where the two differ.
     painted: Option<Painted>,
+    /// Set when it can be selected (and edited).
+    edit: Option<Box<EditState>>,
 }
 
 /// A text's glyph quads and decorations as they are on screen, waiting for a new text's layout.
@@ -113,7 +119,8 @@ impl Painted {
 /// marks stacked more than an em past their line, which can show a scroll step late at the edge
 /// of a view: a text whose estimate reaches into view gets its quads, and then its real ink.
 fn text_ink(t: &TextNode, scale: f32) -> Rect {
-    match &t.block {
+    let marks = t.edit.as_deref().map_or(Rect::EMPTY, |e| e.marks_bounds());
+    marks.union(&match &t.block {
         None => Rect::EMPTY,
         Some(b) if b.rasterized => b.ink,
         Some(b) => {
@@ -121,7 +128,7 @@ fn text_ink(t: &TextNode, scale: f32) -> Rect {
             let m = (size * scale).ceil() as i32;
             Rect::new(-m, -m, b.size.0.ceil() as i32 + 2 * m, b.size.1.ceil() as i32 + 2 * m)
         }
-    }
+    })
 }
 
 /// An icon: its image in the atlas once it was shown, and the size in physical pixels that
@@ -576,13 +583,13 @@ impl Ui {
 
     /// Text set as `style` says.
     pub fn new_styled_text(&mut self, text: &str, style: TextStyle) -> NodeId {
-        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, edit: None })), Style::default())
     }
 
     /// Text made of `spans`, each styled its own way over `style`.
     pub fn new_rich(&mut self, spans: &[Span], style: TextStyle) -> NodeId {
         let (text, spans) = join_spans(spans);
-        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, edit: None })), Style::default())
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
@@ -1456,6 +1463,10 @@ impl Ui {
             n.content_dirty = false;
             n.dirty = false;
         }
+        if (content || moved || !was_placed) && self.is_editing(id) {
+            // Its layout may have changed under its selection.
+            self.refresh_marks(id);
+        }
         let cctx = self.child_ctx(id, &new);
         let cold = if was_placed { self.child_ctx_at(id, &old, true) } else { cctx };
         if let Some(state) = self.node_mut(id).scroll.as_deref_mut() {
@@ -1869,6 +1880,10 @@ impl Ui {
                     for q in &block.decor {
                         push(out, place(q));
                     }
+                    let edit = t.edit.as_deref();
+                    for q in edit.map_or(&[][..], |e| &e.under) {
+                        push(out, place(q));
+                    }
                     if let Some((at, span)) = self.hovered_link
                         && at == id
                     {
@@ -1879,6 +1894,9 @@ impl Ui {
                     }
                     for g in &block.glyphs {
                         push(out, if p.zoom == 1.0 { g.offset(ox, oy) } else { g.scaled(p.zoom).offset_f(ox as f32, oy as f32) });
+                    }
+                    for q in edit.map_or(&[][..], |e| &e.over) {
+                        push(out, place(q));
                     }
                 }
             }
@@ -1984,7 +2002,7 @@ impl Ui {
     fn takes_pointer(&self, hits: &[(NodeId, LRect)]) -> Option<NodeId> {
         hits.iter().map(|&(id, _)| id).find(|&id| {
             let n = self.node(id);
-            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some()
+            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() || matches!(&n.kind, Kind::Text(t) if t.edit.is_some())
         })
     }
 
@@ -1996,6 +2014,7 @@ impl Ui {
             self.cursor = CursorShape::Default;
             return;
         }
+        self.edit_drag(x, y);
         let hits = self.hits(x, y);
         let over = self.takes_pointer(&hits);
         self.set_hovered(over);
@@ -2119,6 +2138,12 @@ impl Ui {
     /// A press: the node under it is pressed, and takes the focus if it can; a press anywhere
     /// else takes the focus away.
     pub fn press(&mut self, x: f32, y: f32) {
+        self.press_n(x, y, 1);
+    }
+
+    /// A press, the `clicks`th in a row at that place: on selectable text, 2 select a word and
+    /// 3 a line.
+    pub fn press_n(&mut self, x: f32, y: f32, clicks: u8) {
         if self.press_bar(x, y, Instant::now()) {
             return;
         }
@@ -2129,8 +2154,11 @@ impl Ui {
         for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);
         }
-        let focusable = node.filter(|n| self.node(*n).focus.is_some());
+        let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n));
         self.set_focus(focusable);
+        if let Some(n) = node.filter(|&n| self.is_editing(n)) {
+            self.edit_press(n, x, y, clicks);
+        }
     }
 
     /// A release: if over the node that was pressed, its click handler, to be run.
@@ -2141,6 +2169,9 @@ impl Ui {
         let pressed = self.pressed.take();
         for s in pressed.and_then(|n| self.get(n)).map_or(&[][..], |n| &n.pressed) {
             s.set(false);
+        }
+        if let Some(n) = pressed.filter(|&n| self.is_alive(n)) {
+            self.edit_release(n);
         }
         let hits = self.hits(x, y);
         if let Some(link) = self.pressed_link.take()
@@ -2224,7 +2255,13 @@ impl Ui {
                 s.set(on);
             }
         }
-        self.focused = node;
+        let old = std::mem::replace(&mut self.focused, node);
+        // A selection shows only while its text has the focus.
+        for id in [old, node].into_iter().flatten() {
+            if self.is_editing(id) {
+                self.refresh_marks(id);
+            }
+        }
     }
 
     // Painting.

@@ -56,7 +56,12 @@ pub struct Driver {
     /// The key held that repeats, and how keys repeat: per second (0: never), after what delay.
     repeat: Option<Repeat>,
     repeat_rate: (u32, Duration),
+    /// The last press: when, where, and which click in a row it was.
+    last_press: Option<(Instant, (f32, f32), u8)>,
 }
+
+/// Presses this close in time make a double (or triple) click.
+const MULTI_CLICK: Duration = Duration::from_millis(400);
 
 /// A held key, sent again every `period` from `next` on.
 struct Repeat {
@@ -80,7 +85,7 @@ impl Driver {
             let root = view.build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
-        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)) };
+        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None };
         driver.update();
         driver.ui.borrow_mut().damage_all();
         driver
@@ -96,8 +101,19 @@ impl Driver {
     }
 
     pub fn press(&mut self) {
+        self.press_at(Instant::now());
+    }
+
+    /// A press at `now`: one close in time and place to the last counts as its second click (or
+    /// third; a fourth starts again).
+    pub fn press_at(&mut self, now: Instant) {
         let (x, y) = self.pointer;
-        self.ui.borrow_mut().press(x, y);
+        let clicks = match self.last_press {
+            Some((at, (px, py), n)) if now.saturating_duration_since(at) <= MULTI_CLICK && (px - x).abs() <= 4.0 && (py - y).abs() <= 4.0 => n % 3 + 1,
+            _ => 1,
+        };
+        self.last_press = Some((now, (x, y), clicks));
+        self.ui.borrow_mut().press_n(x, y, clicks);
     }
 
     /// A release; a click runs its handler, in the scope that made it.
@@ -210,7 +226,13 @@ impl Driver {
     pub fn key(&mut self, ev: &KeyEvent) -> bool {
         let (own, up, window) = self.ui.borrow_mut().key_route();
         let run = |list: &[(KeyHandler, Scope)]| list.iter().any(|(h, s)| s.is_alive() && s.run(|| (h.borrow_mut())(ev)));
-        run(&own) || run(&up) || run(&window)
+        if run(&own) {
+            return true;
+        }
+        // The focused text's own keys (selecting, editing) come after its handlers, which may
+        // take a key first (Enter to send).
+        let edited = self.ui.borrow_mut().edit_key(ev);
+        edited || run(&up) || run(&window)
     }
 
     /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,
