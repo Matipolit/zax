@@ -495,8 +495,23 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         );
     }
 
+    // Input that a person waits to see (a key, a click, a paste): its frame is drawn at once, even
+    // with a frame callback pending; with mailbox presentation the compositor shows the newest
+    // buffer at its next refresh, so the wait for the callback would only add up to a refresh.
+    // ZAX_STATS=1 also says how long each such input took to reach the screen.
+    // ZAX_PACED_INPUT=1 waits for the callback as everything else does, for comparing.
+    let paced_input = std::env::var_os("ZAX_PACED_INPUT").is_some();
+    let mut in_flight: Vec<(Instant, Instant)> = Vec::new();
+    let mut waited_on: Option<Instant> = None;
     loop {
+        let mut urgent = false;
         for input in std::mem::take(&mut win.state.input) {
+            if matches!(input, Input::Key { .. } | Input::Press(_) | Input::Release(_) | Input::Paste(_)) {
+                urgent = true;
+                // When it happened, by the compositor's clock (CLOCK_MONOTONIC milliseconds).
+                let at = event_instant(win.state.input_time);
+                waited_on = Some(waited_on.map_or(at, |w: Instant| w.min(at)));
+            }
             match input {
                 Input::Enter { surface, x, y } => {
                     pointer_in = popups.iter().find(|(_, p)| wayland_client::Proxy::id(&p.surface.surface) == surface).map(|(id, _)| *id);
@@ -586,6 +601,16 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         }
 
         for (committed, shown, refresh) in std::mem::take(&mut win.state.presented) {
+            if let Some(k) = in_flight.iter().position(|(c, _)| *c == committed) {
+                let (_, input) = in_flight.swap_remove(k);
+                if stats.enabled {
+                    eprintln!(
+                        "zax: input to screen {:.1} ms (input to commit {:.1} ms)",
+                        shown.saturating_duration_since(input).as_secs_f64() * 1000.0,
+                        committed.saturating_duration_since(input).as_secs_f64() * 1000.0
+                    );
+                }
+            }
             clock.presented(committed, shown, refresh);
         }
         let now = Instant::now();
@@ -657,11 +682,17 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
             }
         }
         let layer_work = ids.iter().any(|&id| layers.contains_key(&id) && ui.layer_pending(id));
-        if !win.state.frame_pending && (ui.has_damage() || !erase.is_empty() || layer_work || popup_work) {
+        let work = ui.has_damage() || !erase.is_empty() || layer_work || popup_work;
+        if (!win.state.frame_pending || (urgent && !paced_input)) && work {
             gpu.upload_atlas(&mut ui.text.atlas)?;
             // The frame callback and the presentation feedback ride on the window's commit.
             win.request_frame();
-            win.request_presentation(Instant::now());
+            let committed = Instant::now();
+            win.request_presentation(committed);
+            if let Some(input) = waited_on.take() {
+                in_flight.push((committed, input));
+                in_flight.retain(|(c, _)| committed.duration_since(*c) < Duration::from_secs(2));
+            }
 
             // Layers first, bottom up: each is placed, then drawn if its content changed.
             let mut below = win.surface.clone();
@@ -825,6 +856,16 @@ fn add_overlays(batches: &mut [Batch], overlays: &[(Rect, Instant)]) {
             }
         }
     }
+}
+
+/// An input event's time (the compositor's, CLOCK_MONOTONIC milliseconds) as an `Instant`; now
+/// if it can't be (no time, another clock).
+fn event_instant(ms: u32) -> Instant {
+    let now = Instant::now();
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let now_ms = (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32;
+    let age = now_ms.wrapping_sub(ms);
+    if ms == 0 || age > 10_000 { now } else { now.checked_sub(Duration::from_millis(age as u64)).unwrap_or(now) }
 }
 
 /// The shape to set, if it differs from the one set last (`last`, which it updates).

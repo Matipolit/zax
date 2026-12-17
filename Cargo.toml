@@ -15,3 +15,6 @@ xkbcommon = "0.9"
 
 [build-dependencies]
 naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
+
+[dev-dependencies]
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }

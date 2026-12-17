@@ -209,3 +209,22 @@ result (E-core p50): 2 KB 2.20 → 0.98 ms at the end, 2.39 → 1.09 ms at the s
 next: a layout per paragraph would make a key cost its paragraph, whatever the draft's size
 idle (headless KWin, `tools/sample.py` 10 s): the gallery's keyboard section with the menu open,
   0 wake-ups, 0% CPU; with the field focused, the caret's blink: 6.1 wake-ups/s, 0.1% CPU
+
+## 19. A layout per paragraph; input drawn at once (2026-12-17, step 2)
+
+change: a text is its paragraphs, each shaped, broken, rasterized, painted and damaged on its own;
+  a new text keeps the paragraphs before and after what changed (`TextSystem::reshape`), painting
+  goes only through the paragraphs in the damage
+typing (`typing_cost`, E-core p50): 2 KB 0.98 → 0.078 ms a key at the end (1.09 → 0.13 at the
+  start); 20 KB 9.4 → 0.24 ms (10.0 → 0.30)
+the chat scene (`heavy --bench`, interleaved against the commit before): opening, streaming,
+  appending and scrolling unchanged (scroll 3 px 0.050–0.052 both, once painting stopped allocating
+  a list of the paragraphs in view)
+change: a key, a click or a paste is drawn and committed at once, even with a frame callback
+  pending; timers and animations still wait for it
+latency (headless KWin at 60 Hz, `tools/latency.sh`: keys through KWin's fake input, from the key
+  event's time to the frame's presentation): zax's part, key to commit, 0.4–1.6 ms; keys 30 ms apart,
+  median 11.9 ms to the screen (11.6 waiting for callbacks: the same, the callback has come);
+  keys 8 ms apart, median 14–19 ms against 38–39 ms waiting for callbacks
+idle: unchanged, 0 wake-ups still with a menu open; a focused field's blink 5.7 wake-ups/s
+

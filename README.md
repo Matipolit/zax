@@ -210,8 +210,13 @@ fn main() {
   A held key repeats at the compositor's rate: a deadline exists only while it is held, and
   losing the keyboard drops it. `cx.window_active()` says whether the window has the keyboard:
   the caret blinks only then.
-- **Selecting and editing** (`src/ui/editing.rs`): an edit state on a text node, moving through
-  its own Parley layout. `text(…).selectable()` and `rich(…).selectable()`: drag, double click
+- **Text is its paragraphs** (`src/text.rs`): each shaped, broken, rasterized, painted (only those
+  in the damage) and damaged on its own. A new text keeps the paragraphs before and after what
+  changed, so a key typed into a 20 KB draft shapes one paragraph: 0.24 ms on an E-core, 0.08 ms
+  in 2 KB.
+- **Selecting and editing** (`src/ui/editing.rs`, `src/ui/caret.rs`): an edit state on a text
+  node, moving through its paragraphs' Parley layouts and stepping over the line break between
+  two. `text(…).selectable()` and `rich(…).selectable()`: drag, double click
   for a word, triple for the line, Shift+click, Ctrl+A, Ctrl+C. `editor(value)` edits too (two-way
   with `value`; `.multiline()`, `.placeholder()`): typing, Backspace and Delete (Ctrl: a word),
   arrows by character, word (Ctrl) and line, Home and End, Shift to select, Ctrl+X and Ctrl+V. The
@@ -219,6 +224,13 @@ fn main() {
   pixels only. `.styling(hook)` takes Kapelle's composer runs (`zax::style`): bold, italic, struck,
   code, links, code blocks and headings draw as typed; Markdown's symbols show dimmed on the
   caret's line and take no space off it.
+- **Input reaches the screen at once:** a key, a click or a paste is drawn and committed when it
+  arrives, even with a frame callback pending (mailbox: the compositor shows the newest buffer at
+  its next refresh); timers and animations still wait for the callback. Measured on a headless
+  KWin (`tools/latency.sh`, keys through `examples/poke.rs` and KWin's fake input): zax takes
+  0.4–1.6 ms from the key to the commit; to the screen, 12 ms median typing at 30 ms a key, which
+  is KWin's next 60 Hz refresh; typing 8 ms apart, 14–19 ms against 38–39 ms when waiting for the
+  callback (`ZAX_PACED_INPUT=1`). `ZAX_STATS=1` prints each input's time to the screen.
 - **Clipboard:** copying offers the text through a `wl_data_source` (written from a thread, so a
   slow reader never holds the loop); pasting reads the offer through a pipe the event loop polls,
   never waiting on it.
@@ -402,9 +414,6 @@ In rough order:
 - **Step 3 of the components** (`docs/superpowers/specs/2026-12-17-zax-components-design.md`):
   buttons in their kinds, toggle, segmented control, chips, badges, state marks, elapsed time,
   menus and selects on the popups, the text input and area.
-- **Editing large drafts.** The editor is one text layout: a key reshapes all of it, 1.0 ms for
-  a 2 KB draft and 9.4 ms for 20 KB on an E-core. A layout per paragraph would make a key cost
-  its paragraph.
 - **Undo** in the editor, and keeping the caret in view inside a scroll area.
 - **Scrolling by moving kept pixels.** A scroll repaints its whole view, and with 4 swapchain
   images each such repaint is drawn into each of them. Following a stream, that is 98.6% of the

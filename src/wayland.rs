@@ -100,6 +100,8 @@ pub struct State {
     pub cursor_reset: bool,
     /// The serial of the latest key or button press: what the clipboard and a popup's grab ask.
     pub serial: u32,
+    /// When the latest key or button event happened, the compositor's milliseconds.
+    pub input_time: u32,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard_device: Option<wl_keyboard::WlKeyboard>,
     /// The keymap, once the compositor sent it.
@@ -218,6 +220,7 @@ impl Window {
             enter_serial: 0,
             cursor_reset: false,
             serial: 0,
+            input_time: 0,
             pointer: None,
             keyboard_device: None,
             keyboard: None,
@@ -763,7 +766,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             wl_pointer::Event::Leave { .. } => state.input.push(Input::Leave),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.input.push(Input::Motion(surface_x as f32, surface_y as f32)),
-            wl_pointer::Event::Button { button, state: WEnum::Value(s), serial, .. } => {
+            wl_pointer::Event::Button { button, state: WEnum::Value(s), serial, time } => {
+                state.input_time = time;
                 if s == wl_pointer::ButtonState::Pressed {
                     state.serial = serial;
                 }
@@ -802,7 +806,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Enter { .. } => state.input.push(Input::KeyboardFocus(true)),
             wl_keyboard::Event::Leave { .. } => state.input.push(Input::KeyboardFocus(false)),
-            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(s), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(s), time } => {
+                state.input_time = time;
                 if s == wl_keyboard::KeyState::Pressed {
                     state.serial = serial;
                     if let Some((event, repeats)) = state.keyboard.as_mut().and_then(|k| k.press(key)) {
