@@ -4,12 +4,13 @@
 //! replaces and the ones it draws, nothing else. Marks show only while the text has the focus.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use parley::{Affinity, Cursor, Selection};
 
 use super::{Color, CursorShape, Kind, NodeId, Placed, Ui, INVISIBLE};
 use crate::reactive::Signal;
-use crate::text::TextSystem;
+use crate::text::{SpanStyle, TextSystem};
 use crate::geom::{LRect, Rect};
 use crate::keys::{Key, KeyEvent, Mods};
 use crate::render::Instance;
@@ -38,6 +39,21 @@ pub(super) struct EditState {
     value: Option<Signal<String>>,
     /// Bumped on each edit or caret move: the blink starts again from shown.
     activity: Option<Signal<u32>>,
+    /// Gives its spans, from its text and the caret's hard line; and the line it last gave
+    /// them for.
+    styler: Option<Styler>,
+    pub(super) styled_line: Option<Range<usize>>,
+}
+
+/// An editor's styling: its text and the caret's hard line (bytes) in, styled spans out.
+pub(crate) type Styler = Rc<dyn Fn(&str, Range<usize>) -> Vec<(Range<usize>, SpanStyle)>>;
+
+/// The hard line (between line breaks) holding byte `at` of `text`.
+fn hard_line(text: &str, at: usize) -> Range<usize> {
+    let at = at.min(text.len());
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    start..end
 }
 
 impl EditState {
@@ -53,7 +69,7 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Selection::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, value: None, activity: None }));
+        t.edit = Some(Box::new(EditState { mode, selection: Selection::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, value: None, activity: None, styler: None, styled_line: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -66,7 +82,7 @@ impl Ui {
         }
     }
 
-    fn edit_state_mut(&mut self, id: NodeId) -> Option<&mut EditState> {
+    pub(super) fn edit_state_mut(&mut self, id: NodeId) -> Option<&mut EditState> {
         match &mut self.node_mut(id).kind {
             Kind::Text(t) => t.edit.as_deref_mut(),
             _ => None,
@@ -250,11 +266,9 @@ impl Ui {
             }
             _ => return,
         };
-        let spans = match &self.node(id).kind {
-            Kind::Text(t) => t.spans.clone(),
-            _ => Vec::new(),
-        };
-        self.change_text(id, text, spans, Some(range.start + insert.len()));
+        let caret = range.start + insert.len();
+        let spans = self.spans_for(id, &text, caret);
+        self.change_text(id, text, spans, Some(caret));
         let value = self.edit_state(id).and_then(|e| e.value);
         let now = match &self.node(id).kind {
             Kind::Text(t) => t.text.clone(),
@@ -354,12 +368,65 @@ impl Ui {
         self.position_of(id, at)
     }
 
-    /// Makes `selection` its own, and redraws its marks.
+    /// Makes `selection` its own, and redraws its marks; with a styler, the caret's new line
+    /// restyles the text.
     fn select(&mut self, id: NodeId, selection: Selection) {
         if let Some(e) = self.edit_state_mut(id) {
             e.selection = selection;
         }
+        let line = match &self.node(id).kind {
+            Kind::Text(t) => t.edit.as_deref().filter(|e| e.styler.is_some()).map(|e| (hard_line(&t.text, e.selection.focus().index()), e.styled_line.clone())),
+            _ => None,
+        };
+        if let Some((now, before)) = line
+            && Some(&now) != before.as_ref()
+        {
+            self.restyle(id);
+        }
         self.refresh_marks(id);
+    }
+
+    /// Its spans for `text` with the caret at `caret`: the styler's, or none.
+    fn spans_for(&mut self, id: NodeId, text: &str, caret: usize) -> Vec<(Range<usize>, SpanStyle)> {
+        let Some(styler) = self.edit_state(id).and_then(|e| e.styler.clone()) else { return Vec::new() };
+        let line = hard_line(text, caret);
+        let spans = styler(text, line.clone());
+        if let Some(e) = self.edit_state_mut(id) {
+            e.styled_line = Some(line);
+        }
+        spans
+    }
+
+    /// Styles its text again for where the caret is (its selection kept).
+    pub(super) fn restyle(&mut self, id: NodeId) {
+        let (text, caret, old) = match &self.node(id).kind {
+            Kind::Text(t) => match t.edit.as_deref() {
+                Some(e) if e.styler.is_some() => (t.text.clone(), e.selection.focus().index(), t.spans.clone()),
+                _ => return,
+            },
+            _ => return,
+        };
+        let spans = self.spans_for(id, &text, caret);
+        if spans != old {
+            self.change_text(id, text, spans, None);
+        }
+    }
+
+    /// Styles its text with `styler`, now and after each change.
+    pub fn set_styler(&mut self, id: NodeId, styler: Styler) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.styler = Some(styler);
+            e.styled_line = None;
+        }
+        self.restyle(id);
+    }
+
+    /// Its glyph quads as made (relative to its text's origin), for tests and tools.
+    pub fn text_glyphs(&self, id: NodeId) -> Vec<Instance> {
+        match &self.node(id).kind {
+            Kind::Text(t) => t.block.as_ref().map_or(Vec::new(), |b| b.glyphs.clone()),
+            _ => Vec::new(),
+        }
     }
 
     /// Works its marks out again from its selection and layout, damaging the old and the new.

@@ -23,6 +23,8 @@ use crate::render::Instance;
 pub struct Brush {
     pub color: [f32; 4],
     pub span: u16,
+    /// Shaped at no size and drawn not at all (a Markdown symbol off the caret's line).
+    pub hidden: bool,
 }
 
 pub const NO_SPAN: u16 = u16::MAX;
@@ -60,6 +62,8 @@ pub struct SpanStyle {
     pub strike: bool,
     /// Where it leads: hovering underlines it, clicking hands this to the text's link handler.
     pub link: Option<String>,
+    /// Takes no width and draws nothing; its line keeps its height.
+    pub hidden: bool,
 }
 
 /// A piece of styled text.
@@ -369,7 +373,7 @@ impl TextSystem {
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, scale, true);
         builder.push_default(StyleProperty::FontFamily(family(&style.family, GenericFamily::SansSerif)));
         builder.push_default(StyleProperty::FontSize(style.size));
-        builder.push_default(StyleProperty::Brush(Brush { color: style.color, span: NO_SPAN }));
+        builder.push_default(StyleProperty::Brush(Brush { color: style.color, span: NO_SPAN, hidden: false }));
         if let Some(line) = style.line {
             builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(line)));
         }
@@ -379,7 +383,15 @@ impl TextSystem {
             if *s == SpanStyle::default() || r.is_empty() {
                 continue;
             }
-            builder.push(StyleProperty::Brush(Brush { color: s.color.unwrap_or(style.color), span: i as u16 }), r.clone());
+            builder.push(StyleProperty::Brush(Brush { color: s.color.unwrap_or(style.color), span: i as u16, hidden: s.hidden }), r.clone());
+            if s.hidden {
+                // No size and no advance, and no height in its line (an absolute line height
+                // would centre a zero-size run on the baseline and grow the line): a line of
+                // hidden runs alone takes no height, so a caller hides symbols only beside text.
+                builder.push(StyleProperty::FontSize(0.0), r.clone());
+                builder.push(StyleProperty::LineHeight(LineHeight::FontSizeRelative(0.0)), r.clone());
+                continue;
+            }
             if let Some(w) = s.weight {
                 builder.push(StyleProperty::FontWeight(FontWeight::new(w as f32)), r.clone());
             }
@@ -454,6 +466,10 @@ impl TextSystem {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else { continue };
                 let brush = run.style().brush;
+                // Shaped at size 0, which swash would render unscaled: nothing of it is drawn.
+                if brush.hidden {
+                    continue;
+                }
                 let color = brush.color;
                 // What its span draws besides glyphs: a background, a link's place, decorations.
                 let (x0, x1) = (run.offset(), run.offset() + run.advance());
@@ -581,6 +597,21 @@ mod tests {
         let bold = first_glyph_uv(&mut ts, "o", 700);
         assert_ne!(regular, bold, "the bold o isn't the regular one's image");
         assert_eq!(first_glyph_uv(&mut ts, "o", 700), bold, "and is made once");
+    }
+
+    #[test]
+    fn a_hidden_span_takes_no_width_and_draws_nothing() {
+        let mut ts = TextSystem::new();
+        let style = TextStyle { line: Some(20.0), ..TextStyle::plain(15.0, [1.0; 4]) };
+        let hidden = SpanStyle { hidden: true, ..SpanStyle::default() };
+        let mut shown = ts.shape("ab", &style, &[], 1.0);
+        let mut with = ts.shape("**ab**", &style, &[(0..2, hidden.clone()), (4..6, hidden)], 1.0);
+        ts.rasterize(&mut shown);
+        ts.rasterize(&mut with);
+        assert!((with.size.0 - shown.size.0).abs() < 0.01, "{:?} and {:?}", with.size, shown.size);
+        assert_eq!(with.size.1, shown.size.1, "the line keeps its height");
+        assert_eq!(with.glyphs.len(), 2, "only a and b are drawn");
+        assert_eq!(with.ink, shown.ink);
     }
 
     #[test]

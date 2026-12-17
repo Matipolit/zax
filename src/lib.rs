@@ -58,6 +58,7 @@ pub mod motion;
 pub mod reactive;
 mod render;
 mod scroll;
+pub mod style;
 mod text;
 pub mod theme;
 mod ui;

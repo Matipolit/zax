@@ -1219,8 +1219,12 @@ impl Ui {
             && (t.text != text || !t.spans.is_empty())
         {
             if self.is_editing(id) {
-                // Its selection stays within the new text.
+                // Its selection stays within the new text, which is styled anew.
                 self.change_text(id, text.to_owned(), Vec::new(), None);
+                if let Some(e) = self.edit_state_mut(id) {
+                    e.styled_line = None;
+                }
+                self.restyle(id);
                 self.refresh_marks(id);
             } else {
                 self.replace_text(id, text.to_owned(), Vec::new());

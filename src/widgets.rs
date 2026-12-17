@@ -9,7 +9,8 @@ use std::time::Duration;
 use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Position, Style};
 
 use crate::icons::Icon;
-use crate::text::{Span, TextStyle};
+use crate::style::StyleRun;
+use crate::text::{Span, SpanStyle, TextStyle};
 use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
 use crate::ui::{Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId};
@@ -467,11 +468,15 @@ impl View for TextField {
 
 // Editor.
 
+/// An editor's styling hook: a text in, its runs out.
+type StyleHook = Rc<dyn Fn(&str) -> Vec<StyleRun>>;
+
 pub struct Editor {
     value: Signal<String>,
     multiline: bool,
     placeholder: Prop<String>,
     size: Option<TypeSize>,
+    styling: Option<StyleHook>,
 }
 
 /// Text the user edits, two-way with `value`: typing sets it, setting it replaces the text. One
@@ -479,7 +484,7 @@ pub struct Editor {
 /// (a form's submit). The caret is the accent, the selection `accent_soft`; the caret blinks
 /// only while it has the focus and the window has the keyboard.
 pub fn editor(value: Signal<String>) -> Editor {
-    Editor { value, multiline: false, placeholder: Prop::Const(String::new()), size: None }
+    Editor { value, multiline: false, placeholder: Prop::Const(String::new()), size: None, styling: None }
 }
 
 impl Editor {
@@ -499,6 +504,90 @@ impl Editor {
         self.size = Some(size);
         self
     }
+
+    /// Styles the text as it is typed: `hook` gives runs of `style` flags for a text (Kapelle's
+    /// `composer_style::runs`), called once per change of the text. Bold, italic, struck, code,
+    /// links, code blocks and headings are drawn as such; a `SYMBOL` run shows dimmed on the
+    /// caret's line and takes no space elsewhere (unless its line holds nothing else);
+    /// `BLOCK_SYMBOL`s always show, dimmed.
+    pub fn styling(mut self, hook: impl Fn(&str) -> Vec<StyleRun> + 'static) -> Editor {
+        self.styling = Some(Rc::new(hook));
+        self
+    }
+}
+
+/// The spans an editor's runs make, the caret on `line`: from the hook's runs for `text`, kept
+/// in `cache` while the text stays the same.
+fn style_spans(theme: &Theme, base: f32, hook: &dyn Fn(&str) -> Vec<StyleRun>, cache: &RefCell<Option<(String, Vec<StyleRun>)>>, text: &str, line: std::ops::Range<usize>) -> Vec<(std::ops::Range<usize>, SpanStyle)> {
+    use crate::style::*;
+    let mut cache = cache.borrow_mut();
+    if cache.as_ref().is_none_or(|(t, _)| t != text) {
+        *cache = Some((text.to_owned(), hook(text)));
+    }
+    let runs = &cache.as_ref().unwrap().1;
+    // Symbols alone on their line stay: hidden, the line would take no height.
+    let mut symbol = vec![false; text.len()];
+    for r in runs.iter().filter(|r| r.flags & SYMBOL != 0) {
+        if let Some(s) = symbol.get_mut(r.range.clone()) {
+            s.fill(true);
+        }
+    }
+    let bare = |at: usize| {
+        let l = hard_line(text, at);
+        text[l.clone()].char_indices().all(|(i, c)| c.is_whitespace() || symbol[l.start + i])
+    };
+    runs.iter()
+        .filter(|r| r.range.end <= text.len() && !r.range.is_empty())
+        .map(|r| {
+            let f = r.flags;
+            let mut s = SpanStyle::default();
+            if f & STRONG != 0 {
+                s.weight = Some(600);
+            }
+            if f & EMPHASIS != 0 {
+                s.italic = true;
+            }
+            if f & STRIKE != 0 {
+                s.strike = true;
+            }
+            if f & CODE != 0 {
+                s.code = true;
+                s.mono = true;
+                s.background = Some(theme.code);
+            }
+            if f & LINK != 0 {
+                s.color = Some(theme.link);
+                s.underline = true;
+            }
+            if f & CODE_BLOCK != 0 {
+                s.mono = true;
+            }
+            let level = (f & HEADING_MASK) >> HEADING_SHIFT;
+            if level > 0 {
+                s.size = Some(base * heading_scale(level));
+                s.weight = Some(600);
+            }
+            if f & BLOCK_SYMBOL != 0 {
+                s.color = Some(theme.text_faint);
+            }
+            if f & SYMBOL != 0 {
+                let revealed = r.range.start >= line.start && r.range.start <= line.end;
+                if revealed || bare(r.range.start) {
+                    s.color = Some(theme.text_faint);
+                } else {
+                    s.hidden = true;
+                }
+            }
+            (r.range.clone(), s)
+        })
+        .collect()
+}
+
+/// The hard line (between line breaks) holding byte `at` of `text`.
+fn hard_line(text: &str, at: usize) -> std::ops::Range<usize> {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    start..end
 }
 
 impl View for Editor {
@@ -514,6 +603,12 @@ impl View for Editor {
             ui.update_style(id, |s| s.min_size.height = taffy::LengthPercentageAuto::length(size.line));
             ui.set_editing(id, EditMode::Edit { multiline: self.multiline }, theme.accent, theme.accent_soft);
             ui.set_edit_value(id, value);
+            if let Some(hook) = self.styling {
+                let theme = theme.clone();
+                let cache = RefCell::new(None);
+                let base = size.size;
+                ui.set_styler(id, Rc::new(move |text: &str, line| style_spans(&theme, base, &*hook, &cache, text, line)));
+            }
             let holder = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
             (id, holder)
         };

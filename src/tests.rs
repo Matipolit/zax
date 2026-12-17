@@ -1617,3 +1617,86 @@ fn the_caret_is_drawn_while_focused() {
     let at3 = d.ui.borrow().position_of(node(&d, "hello world"), 3).unwrap();
     assert!((r.x - at3.x).abs() < 1.0);
 }
+
+// The styling hook.
+
+/// Bold between pairs of `**`, the stars themselves symbols, as Kapelle's runs mark them.
+fn bold_runs(text: &str) -> Vec<crate::style::StyleRun> {
+    use crate::style::{STRONG, SYMBOL, StyleRun};
+    let stars: Vec<usize> = text.match_indices("**").map(|(i, _)| i).collect();
+    let mut runs = Vec::new();
+    for pair in stars.chunks(2) {
+        if let [a, b] = *pair {
+            runs.push(StyleRun { range: a..a + 2, flags: STRONG | SYMBOL });
+            runs.push(StyleRun { range: a + 2..b, flags: STRONG });
+            runs.push(StyleRun { range: b..b + 2, flags: STRONG | SYMBOL });
+        } else if let [a] = *pair {
+            runs.push(StyleRun { range: a..a + 2, flags: SYMBOL });
+        }
+    }
+    runs
+}
+
+fn styled_driver(initial: &str) -> (Driver, Signal<String>, std::rc::Rc<std::cell::Cell<usize>>) {
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let c = calls.clone();
+    let mut value = None;
+    let initial = initial.to_owned();
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
+        let v = cx.signal(initial);
+        value = Some(v);
+        let e = editor(v).multiline().styling(move |t| {
+            c.set(c.get() + 1);
+            bold_runs(t)
+        });
+        column((e.width(300.0),)).padding(40.0).align_start()
+    });
+    d.update();
+    (d, value.unwrap(), calls)
+}
+
+fn glyph_colors(d: &Driver, id: NodeId) -> Vec<crate::Color> {
+    d.ui.borrow().text_glyphs(id).iter().map(|g| g.color).collect()
+}
+
+#[test]
+fn symbols_off_the_caret_line_are_hidden_and_shown_dimmed_on_it() {
+    let (mut d, _, _) = styled_driver("**a**\nb");
+    let id = edit_at(&mut d, "**a**\nb", 7..7);
+    assert_eq!(glyph_colors(&d, id).len(), 2, "a and b; the stars hidden");
+    press_key(&mut d, KeyEvent::key(Key::Home).ctrl());
+    let theme = Theme::default();
+    let colors = glyph_colors(&d, id);
+    assert_eq!(colors.len(), 6, "the stars show on the caret's line");
+    assert_eq!(colors.iter().filter(|c| **c == theme.text_faint).count(), 4, "dimmed");
+}
+
+#[test]
+fn a_line_of_symbols_alone_shows_them_dimmed() {
+    let (mut d, _, _) = styled_driver("**\nb");
+    let id = edit_at(&mut d, "**\nb", 4..4);
+    assert_eq!(glyph_colors(&d, id).len(), 3, "the stars aren't hidden: their line would vanish");
+}
+
+#[test]
+fn the_hook_runs_once_per_text_change_not_per_caret_move() {
+    let (mut d, _, calls) = styled_driver("**a**\nb");
+    let id = edit_at(&mut d, "**a**\nb", 7..7);
+    let after_build = calls.get();
+    assert_eq!(after_build, 1);
+    press_key(&mut d, KeyEvent::key(Key::Home).ctrl());
+    press_key(&mut d, KeyEvent::key(Key::End).ctrl());
+    assert_eq!(calls.get(), 1, "moving restyles from the runs it has");
+    typed(&mut d, "c");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(sel(&d, id), 8..8);
+}
+
+#[test]
+fn moving_within_a_line_restyles_nothing() {
+    let (mut d, _, _) = styled_driver("**a** x\nb");
+    edit_at(&mut d, "**a** x\nb", 1..1);
+    d.ui.borrow().take_visits();
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    assert_eq!(d.ui.borrow().take_visits().passes, 0, "no layout: only the caret moved");
+}
