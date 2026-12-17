@@ -53,6 +53,7 @@ mod geom;
 mod icons;
 mod icons_data;
 mod keys;
+mod xkb;
 pub mod motion;
 pub mod reactive;
 mod render;

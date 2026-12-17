@@ -50,6 +50,7 @@ pub fn rgb(hex: u32) -> Color {
 
 pub(crate) type Handler = Rc<RefCell<dyn FnMut()>>;
 pub(crate) type LinkHandler = Rc<RefCell<dyn FnMut(&str)>>;
+pub(crate) type KeyHandlers = Vec<(KeyHandler, Scope)>;
 
 /// The pointer's look over a view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2199,7 +2200,7 @@ impl Ui {
 
     /// Who a key goes to, in order: the focused node's handlers, then its ancestors' from the
     /// nearest out; and apart, the window's. Handlers of scopes gone are dropped.
-    pub(crate) fn key_route(&mut self) -> (Vec<(KeyHandler, Scope)>, Vec<(KeyHandler, Scope)>, Vec<(KeyHandler, Scope)>) {
+    pub(crate) fn key_route(&mut self) -> (KeyHandlers, KeyHandlers, KeyHandlers) {
         self.window_keys.retain(|(_, s)| s.is_alive());
         let (mut own, mut up) = (Vec::new(), Vec::new());
         let mut at = self.focused.filter(|&f| self.is_alive(f));

@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_callback, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::protocol::{wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor, wl_subsurface, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1, wp_alpha_modifier_v1};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
@@ -16,10 +16,13 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+use crate::keys::{KeyEvent, Mods};
+use crate::xkb::Keyboard;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Pointer input, logical pixels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Input {
     Motion(f32, f32),
     Leave,
@@ -37,6 +40,14 @@ pub enum Input {
     /// Fingers touched the touchpad, or lifted from it (`cancelled`: they went on to scroll).
     HoldBegin,
     HoldEnd { cancelled: bool },
+    /// A key pressed (`code`: the keyboard's), as the keymap reads it, and whether it repeats.
+    Key { code: u32, event: KeyEvent, repeats: bool },
+    KeyRelease(u32),
+    Modifiers(Mods),
+    /// The window gained or lost the keyboard.
+    KeyboardFocus(bool),
+    /// How held keys repeat: per second (0: never), after how many ms.
+    RepeatInfo { rate: u32, delay: u32 },
 }
 
 /// How far one wheel notch scrolls: three lines.
@@ -78,6 +89,12 @@ pub struct State {
     enter_serial: u32,
     /// The pointer entered, and its shape was set to the default.
     pub cursor_reset: bool,
+    /// The serial of the latest key or button press: what the clipboard and a popup's grab ask.
+    pub serial: u32,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard_device: Option<wl_keyboard::WlKeyboard>,
+    /// The keymap, once the compositor sent it.
+    keyboard: Option<Keyboard>,
 }
 
 pub struct Window {
@@ -157,6 +174,10 @@ impl Window {
             cursor_device: None,
             enter_serial: 0,
             cursor_reset: false,
+            serial: 0,
+            pointer: None,
+            keyboard_device: None,
+            keyboard: None,
         };
         surface.commit();
         while !state.configured {
@@ -416,12 +437,16 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(state: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event
-            && caps.contains(wl_seat::Capability::Pointer)
-        {
-            let pointer = seat.get_pointer(qh, ());
-            if let Some(g) = &state.gestures {
-                g.get_hold_gesture(&pointer, qh, ());
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                let pointer = seat.get_pointer(qh, ());
+                if let Some(g) = &state.gestures {
+                    g.get_hold_gesture(&pointer, qh, ());
+                }
+                state.pointer = Some(pointer);
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard_device.is_none() {
+                state.keyboard_device = Some(seat.get_keyboard(qh, ()));
             }
         }
     }
@@ -487,7 +512,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             wl_pointer::Event::Leave { .. } => state.input.push(Input::Leave),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.input.push(Input::Motion(surface_x as f32, surface_y as f32)),
-            wl_pointer::Event::Button { button, state: WEnum::Value(s), .. } => {
+            wl_pointer::Event::Button { button, state: WEnum::Value(s), serial, .. } => {
+                if s == wl_pointer::ButtonState::Pressed {
+                    state.serial = serial;
+                }
                 state.input.push(if s == wl_pointer::ButtonState::Pressed { Input::Press(button) } else { Input::Release(button) });
             }
             wl_pointer::Event::AxisSource { axis_source: WEnum::Value(source) } => state.axis_source = Some(source),
@@ -510,6 +538,36 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.axis120[axis_index(axis)] += value120;
             }
             wl_pointer::Event::Frame => state.flush_axis(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(state: &mut Self, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
+                state.keyboard = Keyboard::from_fd(fd, size);
+            }
+            wl_keyboard::Event::Enter { .. } => state.input.push(Input::KeyboardFocus(true)),
+            wl_keyboard::Event::Leave { .. } => state.input.push(Input::KeyboardFocus(false)),
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(s), .. } => {
+                if s == wl_keyboard::KeyState::Pressed {
+                    state.serial = serial;
+                    if let Some((event, repeats)) = state.keyboard.as_mut().and_then(|k| k.press(key)) {
+                        state.input.push(Input::Key { code: key, event, repeats });
+                    }
+                } else {
+                    state.input.push(Input::KeyRelease(key));
+                }
+            }
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                if let Some(k) = state.keyboard.as_mut() {
+                    let mods = k.modifiers(mods_depressed, mods_latched, mods_locked, group);
+                    state.input.push(Input::Modifiers(mods));
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.input.push(Input::RepeatInfo { rate: rate.max(0) as u32, delay: delay.max(0) as u32 }),
             _ => {}
         }
     }

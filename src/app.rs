@@ -387,6 +387,8 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     win.set_logical_size(logical.0, logical.1);
     let extent = main.target.extent;
     let mut driver = Driver::new(scale, (extent.width, extent.height), options.theme, build);
+    // The keyboard comes with the compositor's enter.
+    driver.keyboard_focus(false);
     let mut layers: HashMap<NodeId, Layer> = HashMap::new();
 
     let debug_damage = std::env::var_os("ZAX_DEBUG_DAMAGE").is_some();
@@ -429,6 +431,13 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
                 // Cancelled: the fingers went on to scroll, and the scroll's own lift ends it.
                 Input::HoldEnd { cancelled: false } => driver.hold_end(Instant::now()),
                 Input::HoldEnd { cancelled: true } => {}
+                Input::Key { code, event, repeats } => {
+                    driver.key_down(code, event, repeats, Instant::now());
+                }
+                Input::KeyRelease(code) => driver.key_up(code),
+                Input::Modifiers(mods) => driver.modifiers(mods),
+                Input::KeyboardFocus(on) => driver.keyboard_focus(on),
+                Input::RepeatInfo { rate, delay } => driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
                 _ => {}
             }
         }
