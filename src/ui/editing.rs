@@ -447,6 +447,14 @@ impl Ui {
         }
     }
 
+    /// Its text replaced from outside: styled, shaped once, its selection kept within it.
+    pub(super) fn set_edit_text(&mut self, id: NodeId, text: &str) {
+        let caret = self.edit_state(id).map_or(0, |e| e.selection.focus().index()).min(text.len());
+        let spans = self.spans_for(id, text, caret);
+        self.change_text(id, text.to_owned(), spans, None);
+        self.refresh_marks(id);
+    }
+
     /// Styles its text with `styler`, now and after each change.
     pub fn set_styler(&mut self, id: NodeId, styler: Styler) {
         if let Some(e) = self.edit_state_mut(id) {

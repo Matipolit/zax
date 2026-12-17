@@ -225,6 +225,8 @@ struct Node {
     hover: Vec<Signal<bool>>,
     pressed: Vec<Signal<bool>>,
     focus: Option<Signal<bool>>,
+    /// A press on it focuses this instead (a field's text, pressed in the field's padding).
+    focus_to: Option<NodeId>,
     scroll: Option<Box<ScrollState>>,
 }
 
@@ -578,6 +580,7 @@ impl Ui {
             hover: Vec::new(),
             pressed: Vec::new(),
             focus: None,
+            focus_to: None,
             scroll: None,
         };
         self.nodes[id.index as usize] = (id.generation, Some(node));
@@ -1239,20 +1242,20 @@ impl Ui {
     // Layout-class changes: the next layout pass finds out what moved.
 
     pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if self.is_editing(id) {
+            // An editor's own spans are its styler's: only another text changes it (its own
+            // edits come back here through its value, the same).
+            if let Kind::Text(t) = &self.node(id).kind
+                && t.text != text
+            {
+                self.set_edit_text(id, text);
+            }
+            return;
+        }
         if let Kind::Text(t) = &self.node(id).kind
             && (t.text != text || !t.spans.is_empty())
         {
-            if self.is_editing(id) {
-                // Its selection stays within the new text, which is styled anew.
-                self.change_text(id, text.to_owned(), Vec::new(), None);
-                if let Some(e) = self.edit_state_mut(id) {
-                    e.styled_line = None;
-                }
-                self.restyle(id);
-                self.refresh_marks(id);
-            } else {
-                self.replace_text(id, text.to_owned(), Vec::new());
-            }
+            self.replace_text(id, text.to_owned(), Vec::new());
         }
     }
 
@@ -1988,6 +1991,11 @@ impl Ui {
         self.node(id).parent
     }
 
+    /// A press on it focuses `target` instead, as if pressed there.
+    pub fn set_focus_target(&mut self, id: NodeId, target: NodeId) {
+        self.node_mut(id).focus_to = Some(target);
+    }
+
     /// Makes it focusable; `s` follows whether it has the focus.
     pub fn set_focus_signal(&mut self, id: NodeId, s: Signal<bool>) {
         self.node_mut(id).focus = Some(s);
@@ -2047,7 +2055,7 @@ impl Ui {
     fn takes_pointer(&self, hits: &[(NodeId, LRect)]) -> Option<NodeId> {
         hits.iter().map(|&(id, _)| id).find(|&id| {
             let n = self.node(id);
-            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() || matches!(&n.kind, Kind::Text(t) if t.edit.is_some())
+            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() || n.focus_to.is_some() || matches!(&n.kind, Kind::Text(t) if t.edit.is_some())
         })
     }
 
@@ -2094,7 +2102,7 @@ impl Ui {
             let n = self.node(id);
             match &n.kind {
                 Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized && !b.links.is_empty()).map(|b| Some((id, &b.links))),
-                _ if n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() => Some(None),
+                _ if n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() || n.focus_to.is_some() => Some(None),
                 _ => None,
             }
         })??;
@@ -2199,10 +2207,13 @@ impl Ui {
         for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);
         }
-        let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n));
-        self.set_focus(focusable);
-        if let Some(n) = node.filter(|&n| self.is_editing(n)) {
+        let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
+        let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));
+        self.set_focus(target);
+        if let Some(n) = target.filter(|&n| self.is_editing(n)) {
             self.edit_press(n, x, y, clicks);
+            // A drag that started in the field's padding selects in its text.
+            self.pressed = Some(n);
         }
     }
 
@@ -2279,14 +2290,19 @@ impl Ui {
     pub(crate) fn key_route(&mut self) -> (KeyHandlers, KeyHandlers, KeyHandlers) {
         self.window_keys.retain(|(_, s)| s.is_alive());
         let (mut own, mut up) = (Vec::new(), Vec::new());
-        let mut at = self.focused.filter(|&f| self.is_alive(f));
-        let mut first = true;
+        let focused = self.focused.filter(|&f| self.is_alive(f));
+        let mut chain = Vec::new();
+        let mut at = focused;
         while let Some(id) = at {
-            let n = self.node(id);
-            let into = if first { &mut own } else { &mut up };
-            into.extend(n.on_key.iter().filter(|(_, s)| s.is_alive()).cloned());
-            first = false;
-            at = n.parent;
+            chain.push(id);
+            at = self.node(id).parent;
+        }
+        // A view that hands its focus to the focused one (a field to its text) is the focused
+        // view too: its handlers come first.
+        let own_to = chain.iter().rposition(|&id| self.node(id).focus_to == focused && focused.is_some()).unwrap_or(0);
+        for (i, &id) in chain.iter().enumerate() {
+            let into = if i <= own_to { &mut own } else { &mut up };
+            into.extend(self.node(id).on_key.iter().filter(|(_, s)| s.is_alive()).cloned());
         }
         (own, up, self.window_keys.clone())
     }

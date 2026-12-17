@@ -1954,3 +1954,85 @@ fn an_idle_open_popup_wants_no_frames() {
     assert!(!d.animating());
     assert_eq!(d.next_deadline(), None);
 }
+
+// The text field.
+
+#[test]
+fn the_text_field_types_and_hides_its_placeholder() {
+    let mut value = None;
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        value = Some(v);
+        column((text_field().value(v).placeholder("Say something"),)).padding(20.0).align_start()
+    });
+    d.update();
+    let value = value.unwrap();
+    // Its padding, left of the text: the click still lands in the field.
+    let b = d.ui.borrow().bounds(node(&d, "Say something"));
+    d.pointer_move(b.x - 6.0, b.y + b.h / 2.0);
+    d.press();
+    d.release();
+    d.update();
+    typed(&mut d, "hi");
+    assert_eq!(value.get_untracked(), "hi");
+    assert!(!d.ui.borrow().is_shown(node(&d, "Say something")), "the placeholder hides");
+    assert_eq!(d.cursor(), crate::CursorShape::Text);
+}
+
+/// The CPU cost of a typed key in a Markdown draft: the key, the layout pass and the frame's paint
+/// list, at the draft's end and at its start (where every glyph after it moves).
+///
+///   taskset -c 9 cargo test --release --lib typing_cost -- --ignored --nocapture
+#[test]
+#[ignore]
+fn typing_cost() {
+    let para = "The agent **read** the file and found what the test expected; then it ran the **whole** suite again.\n";
+    for kb in [2usize, 20] {
+        let draft = para.repeat(kb * 1024 / para.len());
+        let mut value = None;
+        let initial = draft.clone();
+        let mut d = Driver::new(1.25, (1250, 1000), Theme::default(), |cx| {
+            let v = cx.signal(initial);
+            value = Some(v);
+            column((editor(v).multiline().styling(bold_runs).width(900.0),)).padding(20.0).align_start()
+        });
+        d.update();
+        d.paint();
+        let id = node(&d, &draft);
+        d.ui.borrow_mut().set_focus(Some(id));
+        for (place, at) in [("end", draft.len()), ("start", 0)] {
+            d.ui.borrow_mut().set_selection(id, at..at);
+            d.update();
+            d.paint();
+            let mut times = Vec::new();
+            let mut parts = [Duration::ZERO; 3];
+            for i in 0..220 {
+                let t = Instant::now();
+                d.key(&KeyEvent::typed(if i % 2 == 0 { "a" } else { "b" }));
+                let t1 = Instant::now();
+                d.update();
+                let t2 = Instant::now();
+                d.paint();
+                if i >= 20 {
+                    times.push(t.elapsed());
+                    parts[0] += t1 - t;
+                    parts[1] += t2 - t1;
+                    parts[2] += t2.elapsed();
+                }
+            }
+            eprintln!("  key {:.3} ms, update {:.3} ms, paint {:.3} ms (mean)", parts[0].as_secs_f64() * 5.0, parts[1].as_secs_f64() * 5.0, parts[2].as_secs_f64() * 5.0);
+            times.sort();
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            eprintln!("typing into {kb} KB at its {place}: median {:.3} ms, p90 {:.3} ms, max {:.3} ms", ms(times[times.len() / 2]), ms(times[times.len() * 9 / 10]), ms(times[times.len() - 1]));
+        }
+    }
+}
+
+#[test]
+fn a_typed_key_shapes_the_text_once() {
+    let (mut d, _, _) = styled_driver("**a** b\nc");
+    edit_at(&mut d, "**a** b\nc", 7..7);
+    let before = d.ui.borrow().text.shaped;
+    typed(&mut d, "x");
+    assert_eq!(d.ui.borrow().text.shaped - before, 1);
+}

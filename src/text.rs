@@ -351,6 +351,8 @@ pub struct TextSystem {
     layout_cx: LayoutContext<Brush>,
     scale_cx: ScaleContext,
     pub atlas: Atlas,
+    /// Texts shaped so far: for measuring and tests.
+    pub shaped: usize,
 }
 
 impl Default for TextSystem {
@@ -361,7 +363,7 @@ impl Default for TextSystem {
 
 impl TextSystem {
     pub fn new() -> TextSystem {
-        TextSystem { font_cx: FontContext::new(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new() }
+        TextSystem { font_cx: FontContext::new(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0 }
     }
 
     /// Shapes `text` once, set as `style` says with `spans` (byte ranges of it) styled their own
@@ -421,6 +423,7 @@ impl TextSystem {
             }
         }
         let layout = builder.build(text);
+        self.shaped += 1;
         let mut block = TextBlock { layout, glyphs: Vec::new(), decor: Vec::new(), links: Vec::new(), marks, scale, size: (0.0, 0.0), ink: Rect::EMPTY, broken_at: Some(-1.0), rasterized: false, measured: Vec::new() };
         Self::break_lines(&mut block, None);
         block
