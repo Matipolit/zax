@@ -6,7 +6,7 @@ use crate::damage::Region;
 use crate::geom::Rect;
 use crate::reactive;
 use crate::ui::NodeId;
-use crate::{AnyView, Cx, Driver, Key, KeyEvent, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
+use crate::{AnyView, Cx, Driver, Key, KeyEvent, editor, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
 
 /// The demo's window, as the design's target code writes it.
 fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
@@ -1387,4 +1387,233 @@ fn selectable_text_shows_the_text_cursor() {
     let mut d = select_driver(1.0);
     point_at(&mut d, FOX);
     assert_eq!(d.cursor(), crate::CursorShape::Text);
+}
+
+// Editing.
+
+fn edit_driver(initial: &str, multiline: bool) -> (Driver, Signal<String>, Log) {
+    let log: Log = Default::default();
+    let l = log.clone();
+    let mut value = None;
+    let initial = initial.to_owned();
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
+        let v = cx.signal(initial);
+        value = Some(v);
+        cx.on_key(move |k| {
+            l.borrow_mut().push(format!("{:?}", k.key));
+            true
+        });
+        let e = if multiline { editor(v).multiline() } else { editor(v) };
+        column((e.width(300.0), text("elsewhere"))).padding(40.0).gap(40.0).align_start()
+    });
+    d.update();
+    d.ui.borrow_mut().take_damage();
+    (d, value.unwrap(), log)
+}
+
+/// Focuses the editor showing `text` and puts its selection at `range`.
+fn edit_at(d: &mut Driver, text: &str, range: std::ops::Range<usize>) -> NodeId {
+    let id = node(d, text);
+    click(d, text);
+    d.ui.borrow_mut().set_selection(id, range);
+    d.update();
+    id
+}
+
+fn sel(d: &Driver, id: NodeId) -> std::ops::Range<usize> {
+    d.ui.borrow().selection(id).unwrap()
+}
+
+fn typed(d: &mut Driver, s: &str) {
+    for c in s.chars() {
+        d.key(&KeyEvent::typed(&c.to_string()));
+    }
+    d.update();
+}
+
+fn press_key(d: &mut Driver, ev: KeyEvent) {
+    d.key(&ev);
+    d.update();
+}
+
+#[test]
+fn typing_inserts_at_the_caret_and_sets_the_value() {
+    let (mut d, value, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 5..5);
+    typed(&mut d, ",");
+    assert_eq!(value.get_untracked(), "hello, world");
+    assert_eq!(sel(&d, id), 6..6);
+    assert_eq!(d.ui.borrow().find_text("hello, world"), Some(id));
+}
+
+#[test]
+fn typing_over_a_selection_replaces_it() {
+    let (mut d, value, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 0..5);
+    typed(&mut d, "J");
+    assert_eq!(value.get_untracked(), "J world");
+    assert_eq!(sel(&d, id), 1..1);
+}
+
+#[test]
+fn backspace_and_delete_remove_one_character_or_the_selection() {
+    let start = "hé👍🏽x";
+    let (mut d, value, _) = edit_driver(start, false);
+    let thumb = start.find('x').unwrap();
+    let id = edit_at(&mut d, start, thumb..thumb);
+    press_key(&mut d, KeyEvent::key(Key::Backspace));
+    assert_eq!(value.get_untracked(), "héx", "the emoji and its modifier as one");
+    press_key(&mut d, KeyEvent::key(Key::Backspace));
+    assert_eq!(value.get_untracked(), "hx");
+    assert_eq!(sel(&d, id), 1..1);
+    press_key(&mut d, KeyEvent::key(Key::Delete));
+    assert_eq!(value.get_untracked(), "h");
+    d.ui.borrow_mut().set_selection(id, 0..1);
+    press_key(&mut d, KeyEvent::key(Key::Delete));
+    assert_eq!(value.get_untracked(), "");
+}
+
+#[test]
+fn ctrl_backspace_removes_a_word() {
+    let (mut d, value, _) = edit_driver("hello brave world", false);
+    edit_at(&mut d, "hello brave world", 17..17);
+    press_key(&mut d, KeyEvent::key(Key::Backspace).ctrl());
+    assert_eq!(value.get_untracked(), "hello brave ");
+}
+
+#[test]
+fn arrows_move_by_character_and_ctrl_arrows_by_word() {
+    let (mut d, _, _) = edit_driver("hello brave world", false);
+    let id = edit_at(&mut d, "hello brave world", 0..0);
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    assert_eq!(sel(&d, id), 1..1);
+    press_key(&mut d, KeyEvent::key(Key::Right).ctrl());
+    let word_end = sel(&d, id).start;
+    assert!(word_end == 5 || word_end == 6, "past the first word: {word_end}");
+    press_key(&mut d, KeyEvent::key(Key::Left).ctrl());
+    assert_eq!(sel(&d, id), 0..0);
+    press_key(&mut d, KeyEvent::key(Key::Left));
+    assert_eq!(sel(&d, id), 0..0, "at the start it stays");
+}
+
+#[test]
+fn shift_arrows_extend_and_plain_arrows_collapse() {
+    let (mut d, _, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 0..0);
+    press_key(&mut d, KeyEvent::key(Key::Right).shift());
+    press_key(&mut d, KeyEvent::key(Key::Right).shift());
+    assert_eq!(sel(&d, id), 0..2);
+    press_key(&mut d, KeyEvent::key(Key::Left));
+    assert_eq!(sel(&d, id), 0..0);
+    press_key(&mut d, KeyEvent::key(Key::Right).shift());
+    press_key(&mut d, KeyEvent::key(Key::Right).shift());
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    assert_eq!(sel(&d, id), 2..2);
+}
+
+#[test]
+fn up_and_down_move_between_lines_of_a_multiline_editor() {
+    let (mut d, _, log) = edit_driver("ab\ncd", true);
+    let id = edit_at(&mut d, "ab\ncd", 1..1);
+    press_key(&mut d, KeyEvent::key(Key::Down));
+    assert_eq!(sel(&d, id), 4..4);
+    press_key(&mut d, KeyEvent::key(Key::Up));
+    assert_eq!(sel(&d, id), 1..1);
+    assert!(log.borrow().is_empty(), "the editor used them");
+}
+
+#[test]
+fn enter_breaks_the_line_only_when_multiline() {
+    let (mut d, value, log) = edit_driver("ab", false);
+    edit_at(&mut d, "ab", 1..1);
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(value.get_untracked(), "ab");
+    assert_eq!(*log.borrow(), ["Enter"], "the window's handler had it");
+    let (mut d, value, log) = edit_driver("ab", true);
+    edit_at(&mut d, "ab", 1..1);
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(value.get_untracked(), "a\nb");
+    assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn home_and_end_go_to_the_line_ends() {
+    let (mut d, _, _) = edit_driver("ab\ncd", true);
+    let id = edit_at(&mut d, "ab\ncd", 4..4);
+    press_key(&mut d, KeyEvent::key(Key::Home));
+    assert_eq!(sel(&d, id), 3..3);
+    press_key(&mut d, KeyEvent::key(Key::End));
+    assert_eq!(sel(&d, id), 5..5);
+    press_key(&mut d, KeyEvent::key(Key::Home).ctrl());
+    assert_eq!(sel(&d, id), 0..0);
+    press_key(&mut d, KeyEvent::key(Key::End).ctrl().shift());
+    assert_eq!(sel(&d, id), 0..5);
+}
+
+#[test]
+fn setting_the_value_from_outside_replaces_the_text_and_clamps_the_caret() {
+    let (mut d, value, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 11..11);
+    value.set("hi".to_owned());
+    d.update();
+    assert_eq!(d.ui.borrow().find_text("hi"), Some(id));
+    assert_eq!(sel(&d, id), 2..2);
+    typed(&mut d, "!");
+    assert_eq!(value.get_untracked(), "hi!");
+}
+
+#[test]
+fn a_typed_key_damages_the_changed_glyphs_and_the_caret_not_the_window() {
+    let (mut d, _, _) = edit_driver("hello world", false);
+    edit_at(&mut d, "hello world", 11..11);
+    damage(&mut d);
+    let before = extent(&d, "hello world");
+    typed(&mut d, "s");
+    let region = damage(&mut d);
+    assert!(!region.is_empty());
+    assert!(!touches(&region, extent(&d, "elsewhere")));
+    assert!(region.area() < before.area() / 3, "a letter and the caret: {region:?} of {before:?}");
+}
+
+#[test]
+fn a_blink_damages_only_the_caret() {
+    let (mut d, _, _) = edit_driver("hello world", false);
+    edit_at(&mut d, "hello world", 3..3);
+    damage(&mut d);
+    let at = d.next_deadline().expect("the caret blinks");
+    d.run_timers(at);
+    let region = damage(&mut d);
+    assert!(!region.is_empty(), "the caret went");
+    assert!(region.area() <= 3 * 30, "a caret's sliver: {region:?}");
+}
+
+#[test]
+fn an_unfocused_editor_runs_no_timer() {
+    let (d, _, _) = edit_driver("hello world", false);
+    assert_eq!(d.next_deadline(), None);
+}
+
+#[test]
+fn two_keys_in_one_batch_both_land() {
+    let (mut d, value, _) = edit_driver("x", false);
+    edit_at(&mut d, "x", 1..1);
+    d.key(&KeyEvent::typed("a"));
+    d.key(&KeyEvent::typed("b"));
+    d.key(&KeyEvent::key(Key::Left));
+    d.key(&KeyEvent::typed("c"));
+    d.update();
+    assert_eq!(value.get_untracked(), "xacb");
+}
+
+#[test]
+fn the_caret_is_drawn_while_focused() {
+    let (mut d, _, _) = edit_driver("hello world", false);
+    edit_at(&mut d, "hello world", 3..3);
+    let accent = Theme::default().accent;
+    let e = extent(&d, "hello world").outset(4);
+    let carets: Vec<_> = instances(&d, e).into_iter().filter(|i| i.color == accent).collect();
+    assert_eq!(carets.len(), 1);
+    let r = d.ui.borrow().caret_rect(node(&d, "hello world")).unwrap();
+    let at3 = d.ui.borrow().position_of(node(&d, "hello world"), 3).unwrap();
+    assert!((r.x - at3.x).abs() < 1.0);
 }

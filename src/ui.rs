@@ -1218,7 +1218,13 @@ impl Ui {
         if let Kind::Text(t) = &self.node(id).kind
             && (t.text != text || !t.spans.is_empty())
         {
-            self.replace_text(id, text.to_owned(), Vec::new());
+            if self.is_editing(id) {
+                // Its selection stays within the new text.
+                self.change_text(id, text.to_owned(), Vec::new(), None);
+                self.refresh_marks(id);
+            } else {
+                self.replace_text(id, text.to_owned(), Vec::new());
+            }
         }
     }
 

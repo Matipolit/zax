@@ -465,6 +465,104 @@ impl View for TextField {
     }
 }
 
+// Editor.
+
+pub struct Editor {
+    value: Signal<String>,
+    multiline: bool,
+    placeholder: Prop<String>,
+    size: Option<TypeSize>,
+}
+
+/// Text the user edits, two-way with `value`: typing sets it, setting it replaces the text. One
+/// line unless `.multiline()`; Enter then breaks the line, else it goes on to the views around
+/// (a form's submit). The caret is the accent, the selection `accent_soft`; the caret blinks
+/// only while it has the focus and the window has the keyboard.
+pub fn editor(value: Signal<String>) -> Editor {
+    Editor { value, multiline: false, placeholder: Prop::Const(String::new()), size: None }
+}
+
+impl Editor {
+    pub fn multiline(mut self) -> Editor {
+        self.multiline = true;
+        self
+    }
+
+    /// Shown dim while it is empty.
+    pub fn placeholder(mut self, text: impl IntoProp<String>) -> Editor {
+        self.placeholder = text.into_prop();
+        self
+    }
+
+    /// One of the theme's type sizes (body otherwise).
+    pub fn size(mut self, size: TypeSize) -> Editor {
+        self.size = Some(size);
+        self
+    }
+}
+
+impl View for Editor {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let size = self.size.unwrap_or(theme.type_scale.body);
+        let style = TextStyle { line: Some(size.line), ..text_style(&theme, Some(size.size), theme.text) };
+        let value = self.value;
+        let (id, holder) = {
+            let mut ui = cx.ui.borrow_mut();
+            let id = ui.new_styled_text(&value.get_untracked(), style);
+            // Empty, it is still a line tall, to click into.
+            ui.update_style(id, |s| s.min_size.height = taffy::LengthPercentageAuto::length(size.line));
+            ui.set_editing(id, EditMode::Edit { multiline: self.multiline }, theme.accent, theme.accent_soft);
+            ui.set_edit_value(id, value);
+            let holder = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
+            (id, holder)
+        };
+        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false }.build(cx);
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.update_style(placeholder, |s| {
+                s.position = Position::Absolute;
+                s.inset = taffy::Rect { left: LengthPercentage::length(0.0).into(), top: LengthPercentage::length(0.0).into(), right: taffy::LengthPercentageAuto::auto(), bottom: taffy::LengthPercentageAuto::auto() };
+            });
+            ui.set_children(holder, &[id, placeholder]);
+        }
+        let ui = cx.ui.clone();
+        reactive::effect(move || {
+            let empty = value.with(|v| v.is_empty());
+            ui.borrow_mut().set_visible(placeholder, empty);
+        });
+        // Set from outside: the text follows (an edit's own value is its text already).
+        let ui = cx.ui.clone();
+        reactive::effect(move || value.with(|v| ui.borrow_mut().set_text(id, v)));
+        let focus = reactive::signal(false);
+        let activity = reactive::signal(0u32);
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_focus_signal(id, focus);
+            ui.set_edit_activity(id, activity);
+        }
+        // The blink lives in the effect's run: losing the focus or the keyboard stops it, and
+        // each edit or move starts it again from shown.
+        let active = cx.window_active();
+        let ui = cx.ui.clone();
+        reactive::effect(move || {
+            activity.get();
+            let on = focus.get() && active.get();
+            ui.borrow_mut().set_caret_on(id, on);
+            if !on {
+                return;
+            }
+            let ui = ui.clone();
+            let mut shown = true;
+            reactive::interval(BLINK, move || {
+                shown = !shown;
+                ui.borrow_mut().set_caret_on(id, shown);
+            });
+        });
+        holder
+    }
+}
+
 // Keyed lists.
 
 pub struct ForEach<T, K, KF, VF> {

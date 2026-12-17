@@ -7,7 +7,9 @@ use std::ops::Range;
 
 use parley::{Affinity, Cursor, Selection};
 
-use super::{Color, Kind, NodeId, Placed, Ui, CursorShape, INVISIBLE};
+use super::{Color, CursorShape, Kind, NodeId, Placed, Ui, INVISIBLE};
+use crate::reactive::Signal;
+use crate::text::TextSystem;
 use crate::geom::{LRect, Rect};
 use crate::keys::{Key, KeyEvent, Mods};
 use crate::render::Instance;
@@ -32,6 +34,10 @@ pub(super) struct EditState {
     pub(super) over: Vec<Instance>,
     /// A press on it is held: moving the pointer extends the selection.
     dragging: bool,
+    /// Told its text after each edit.
+    value: Option<Signal<String>>,
+    /// Bumped on each edit or caret move: the blink starts again from shown.
+    activity: Option<Signal<u32>>,
 }
 
 impl EditState {
@@ -47,7 +53,7 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Selection::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false }));
+        t.edit = Some(Box::new(EditState { mode, selection: Selection::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, value: None, activity: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -159,17 +165,193 @@ impl Ui {
     /// A key, for the focused text if it is selectable or editable. Returns whether it used it.
     pub fn edit_key(&mut self, ev: &KeyEvent) -> bool {
         let Some(id) = self.focused.filter(|&f| self.is_editing(f)) else { return false };
-        let len = match &self.node(id).kind {
-            Kind::Text(t) => t.text.len(),
+        let (mode, len) = match &self.node(id).kind {
+            Kind::Text(t) => (t.edit.as_deref().unwrap().mode, t.text.len()),
             _ => return false,
         };
         let Some(layout) = self.layout_of(id) else { return false };
+        let sel = self.edit_state(id).unwrap().selection;
+        let m = ev.mods;
+        let shift = m.shift;
+        let to = |i: usize| {
+            let c = Cursor::from_byte_index(layout, i, if i == 0 { Affinity::Downstream } else { Affinity::Upstream });
+            if shift { sel.extend(c) } else { Selection::from(c) }
+        };
         if ev.is(Key::Char('a'), Mods::CTRL) {
             let all = Selection::new(Cursor::from_byte_index(layout, 0, Affinity::Downstream), Cursor::from_byte_index(layout, len, Affinity::Upstream));
             self.select(id, all);
             return true;
         }
-        false
+        let EditMode::Edit { multiline } = mode else { return false };
+        if m.alt || m.logo {
+            return false;
+        }
+        let moved = match ev.key {
+            Key::Left if m.ctrl => Some(sel.previous_visual_word(layout, shift)),
+            Key::Left => Some(sel.previous_visual(layout, shift)),
+            Key::Right if m.ctrl => Some(sel.next_visual_word(layout, shift)),
+            Key::Right => Some(sel.next_visual(layout, shift)),
+            Key::Up if multiline && !m.ctrl => Some(sel.previous_line(layout, shift)),
+            Key::Down if multiline && !m.ctrl => Some(sel.next_line(layout, shift)),
+            Key::Home if m.ctrl => Some(to(0)),
+            Key::Home => Some(sel.line_start(layout, shift)),
+            Key::End if m.ctrl => Some(to(len)),
+            Key::End => Some(sel.line_end(layout, shift)),
+            _ => None,
+        };
+        if let Some(s) = moved {
+            self.select(id, s);
+            self.edit_activity(id);
+            return true;
+        }
+        let range = sel.text_range();
+        let focus = sel.focus();
+        let text = match &self.node(id).kind {
+            Kind::Text(t) => t.text.as_str(),
+            _ => return false,
+        };
+        let change: Option<(Range<usize>, String)> = match ev.key {
+            Key::Backspace | Key::Delete if !range.is_empty() => Some((range, String::new())),
+            Key::Backspace if m.ctrl => Some((focus.previous_logical_word(layout).index().min(range.start)..range.start, String::new())),
+            Key::Delete if m.ctrl => Some((range.end..focus.next_logical_word(layout).index().max(range.end), String::new())),
+            Key::Backspace => focus.logical_clusters(layout)[0].map(|c| {
+                let r = c.text_range();
+                // A line break or an emoji goes whole; anything else a character at a time, so
+                // an accent typed after its letter goes alone.
+                let start = if c.is_hard_line_break() || c.is_emoji() { r.start } else { text[..r.end].char_indices().next_back().map_or(r.start, |(i, _)| i) };
+                (start..r.end, String::new())
+            }),
+            Key::Delete => focus.logical_clusters(layout)[1].map(|c| (c.text_range(), String::new())),
+            Key::Enter if multiline && !m.ctrl => Some((range, "\n".to_owned())),
+            _ if !m.ctrl => ev.text.as_ref().map(|t| (range, if multiline { t.clone() } else { t.replace(['\n', '\r'], " ") })),
+            _ => None,
+        };
+        match change {
+            Some((r, insert)) => {
+                self.apply_edit(id, r, &insert);
+                true
+            }
+            // Backspace at the start, Delete at the end: used, though nothing changes.
+            None => matches!(ev.key, Key::Backspace | Key::Delete),
+        }
+    }
+
+    /// Replaces `range` of its text with `insert`, the caret after it: the text is shaped at once
+    /// (so a next key in the same batch moves through it), laid out at the next pass, and told to
+    /// its value.
+    fn apply_edit(&mut self, id: NodeId, range: Range<usize>, insert: &str) {
+        let text = match &self.node(id).kind {
+            Kind::Text(t) => {
+                let mut s = String::with_capacity(t.text.len() + insert.len());
+                s.push_str(&t.text[..range.start]);
+                s.push_str(insert);
+                s.push_str(&t.text[range.end..]);
+                s
+            }
+            _ => return,
+        };
+        let spans = match &self.node(id).kind {
+            Kind::Text(t) => t.spans.clone(),
+            _ => Vec::new(),
+        };
+        self.change_text(id, text, spans, Some(range.start + insert.len()));
+        let value = self.edit_state(id).and_then(|e| e.value);
+        let now = match &self.node(id).kind {
+            Kind::Text(t) => t.text.clone(),
+            _ => return,
+        };
+        if let Some(v) = value {
+            v.set(now);
+        }
+        self.edit_activity(id);
+    }
+
+    /// Its text replaced: shaped at once at the width it was broken at, its selection kept
+    /// within it, or put at `caret`.
+    pub(super) fn change_text(&mut self, id: NodeId, text: String, spans: Vec<(Range<usize>, crate::text::SpanStyle)>, caret: Option<usize>) {
+        let wrap = match &self.node(id).kind {
+            Kind::Text(t) => t.block.as_ref().and_then(|b| b.broken_at),
+            _ => return,
+        };
+        self.replace_text(id, text, spans);
+        self.shape_now(id, wrap);
+        let Some(layout) = self.layout_of(id) else { return };
+        let len = match &self.node(id).kind {
+            Kind::Text(t) => t.text.len(),
+            _ => return,
+        };
+        let sel = self.edit_state(id).unwrap().selection;
+        let selection = match caret {
+            Some(at) => Selection::from_byte_index(layout, at.min(len), Affinity::Downstream),
+            None => {
+                let r = sel.text_range();
+                let clamp = |i: usize| i.min(len);
+                if r.end <= len {
+                    sel.refresh(layout)
+                } else {
+                    Selection::new(Cursor::from_byte_index(layout, clamp(r.start), Affinity::Downstream), Cursor::from_byte_index(layout, len, Affinity::Upstream))
+                }
+            }
+        };
+        if let Some(e) = self.edit_state_mut(id) {
+            e.selection = selection;
+        }
+    }
+
+    /// Shapes its text now (it was replaced), broken at `wrap` as before; the layout pass breaks
+    /// it again if its width changed.
+    fn shape_now(&mut self, id: NodeId, wrap: Option<f32>) {
+        let scale = self.scale;
+        let Some((_, Some(node))) = self.nodes.get_mut(id.index as usize) else { return };
+        let Kind::Text(t) = &mut node.kind else { return };
+        if t.block.is_none() {
+            let mut block = self.text.shape(&t.text, &t.style, &t.spans, scale);
+            t.natural = block.size.0;
+            TextSystem::break_lines(&mut block, wrap);
+            t.block = Some(block);
+        }
+    }
+
+    /// An edit or a caret move: the caret shows, and its blink starts again.
+    fn edit_activity(&mut self, id: NodeId) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.caret_on = true;
+            if let Some(a) = e.activity {
+                a.update(|n| *n = n.wrapping_add(1));
+            }
+        }
+        self.refresh_marks(id);
+    }
+
+    /// Tells `value` its text after each edit (and the edit state is told nothing back: setting
+    /// its text from outside goes through `set_text`).
+    pub fn set_edit_value(&mut self, id: NodeId, value: Signal<String>) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.value = Some(value);
+        }
+    }
+
+    /// Bumps `activity` on each edit or caret move (the caret's blink starts again).
+    pub fn set_edit_activity(&mut self, id: NodeId, activity: Signal<u32>) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.activity = Some(activity);
+        }
+    }
+
+    /// The caret's blink: shown or not (while focused).
+    pub fn set_caret_on(&mut self, id: NodeId, on: bool) {
+        if let Some(e) = self.edit_state_mut(id)
+            && e.caret_on != on
+        {
+            e.caret_on = on;
+            self.refresh_marks(id);
+        }
+    }
+
+    /// Where its caret is: logical, in the window.
+    pub fn caret_rect(&self, id: NodeId) -> Option<LRect> {
+        let at = self.edit_state(id)?.selection.focus().index();
+        self.position_of(id, at)
     }
 
     /// Makes `selection` its own, and redraws its marks.
