@@ -146,7 +146,7 @@ impl Ui {
     /// Where its card is to be, from its anchor's box and its size.
     fn ask_popup_place(&mut self, id: NodeId) {
         let anchor = self.popup(id).unwrap().anchor;
-        let Some(a) = self.get(anchor).filter(|n| n.placed).and_then(|_| self.placed_of(anchor)).map(|p| p.bounds) else { return };
+        let Some(a) = self.anchor_shown(anchor) else { return };
         let layout = *self.taffy.layout(self.node(id).taffy).unwrap();
         let (w, h) = (layout.size.width.ceil(), layout.size.height.ceil());
         let rect = [a.x.round() as i32, a.y.round() as i32, a.w.round() as i32, a.h.round() as i32];
@@ -169,15 +169,29 @@ impl Ui {
         p.anchor_rect = rect;
     }
 
+    /// What shows of an anchor (within its scroll areas and the window), logical, in the window;
+    /// `None` if nothing does.
+    fn anchor_shown(&self, anchor: NodeId) -> Option<LRect> {
+        let p = self.get(anchor).filter(|n| n.placed).and_then(|_| self.placed_of(anchor))?;
+        let (w, h) = self.logical_size();
+        let mut r = p.bounds.intersect(&LRect::new(0.0, 0.0, w, h));
+        if let Some(reach) = p.reach {
+            r = r.intersect(&reach);
+        }
+        (r.w > 0.0 && r.h > 0.0).then_some(r)
+    }
+
     /// Each popup's surface state: its rectangle (card and margin), opacity, and whether its
     /// anchor is gone (it is dismissed).
     pub(super) fn update_popups(&mut self) {
         let scale = self.scale;
         for id in self.popup_ids.clone() {
             let anchor = self.popup(id).unwrap().anchor;
-            if !self.get(anchor).is_some_and(|n| n.shown) {
+            let placed = self.get(anchor).is_some_and(|n| n.shown && n.placed);
+            if !self.get(anchor).is_some_and(|n| n.shown) || (placed && self.anchor_shown(anchor).is_none()) {
+                // Gone, hidden, or scrolled out of view.
                 self.popup_dismissed(id);
-            } else if self.node(anchor).placed {
+            } else if placed {
                 self.ask_popup_place(id);
             }
             let layout = *self.taffy.layout(self.node(id).taffy).unwrap();
@@ -229,6 +243,22 @@ impl Ui {
                 open.set(false);
             }
         }
+    }
+
+    /// Whether it was dismissed (and is closing, or to be made anew).
+    pub fn popup_is_dismissed(&self, id: NodeId) -> bool {
+        self.popup(id).is_none_or(|p| p.dismissed)
+    }
+
+    /// A press outside the menus open (in the window, or in another popup): they close, and the
+    /// press is theirs. Returns whether any did.
+    pub(super) fn press_outside_menus(&mut self) -> bool {
+        let inside = self.pointer_popup();
+        let menus: Vec<NodeId> = self.popup_ids.iter().copied().filter(|&id| Some(id) != inside && self.popup(id).is_some_and(|p| p.spec.grab && !p.dismissed)).collect();
+        for &id in &menus {
+            self.popup_dismissed(id);
+        }
+        !menus.is_empty()
     }
 
     /// Dismisses the last popup that took the keyboard, if any is open.

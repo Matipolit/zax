@@ -234,6 +234,10 @@ impl Driver {
     /// A key, to the focused view, then the views around it from the nearest out, then the
     /// window's handlers; the first that handles it ends it. Returns whether one did.
     pub fn key(&mut self, ev: &KeyEvent) -> bool {
+        // An open menu has the keyboard: Escape closes it before anything else hears it.
+        if ev.is(Key::Escape, Mods::NONE) && self.ui.borrow_mut().dismiss_grabbing_popup() {
+            return true;
+        }
         let (own, up, window) = self.ui.borrow_mut().key_route();
         let run = |list: &[(KeyHandler, Scope)]| list.iter().any(|(h, s)| s.is_alive() && s.run(|| (h.borrow_mut())(ev)));
         if run(&own) {
@@ -242,11 +246,7 @@ impl Driver {
         // The focused text's own keys (selecting, editing) come after its handlers, which may
         // take a key first (Enter to send).
         let edited = self.ui.borrow_mut().edit_key(ev);
-        if edited || run(&up) || run(&window) {
-            return true;
-        }
-        // Escape closes a menu.
-        ev.is(Key::Escape, Mods::NONE) && self.ui.borrow_mut().dismiss_grabbing_popup()
+        edited || run(&up) || run(&window)
     }
 
     /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,
@@ -531,7 +531,13 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
                         p.ready = true;
                     }
                 }
-                PopupEvent::Done => driver.popup_dismissed(id),
+                PopupEvent::Done => {
+                    // Unmapped by the compositor: nothing more is drawn into it until it goes.
+                    if let Some(p) = popups.get_mut(&id) {
+                        p.ready = false;
+                    }
+                    driver.popup_dismissed(id);
+                }
             }
         }
         if win.state.close {

@@ -524,7 +524,8 @@ fn style_spans(theme: &Theme, base: f32, hook: &dyn Fn(&str) -> Vec<StyleRun>, c
         text[l.clone()].char_indices().all(|(i, c)| c.is_whitespace() || symbol[l.start + i])
     };
     runs.iter()
-        .filter(|r| r.range.end <= text.len() && !r.range.is_empty())
+        // The hook's ranges come from outside: only those on characters of this text.
+        .filter(|r| r.range.end <= text.len() && !r.range.is_empty() && text.is_char_boundary(r.range.start) && text.is_char_boundary(r.range.end))
         .map(|r| {
             let f = r.flags;
             let mut s = SpanStyle::default();
@@ -572,6 +573,7 @@ fn style_spans(theme: &Theme, base: f32, hook: &dyn Fn(&str) -> Vec<StyleRun>, c
 
 /// The hard line (between line breaks) holding byte `at` of `text`.
 fn hard_line(text: &str, at: usize) -> std::ops::Range<usize> {
+    let at = text.floor_char_boundary(at);
     let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     start..end
@@ -735,7 +737,7 @@ const CLOSE: Duration = Duration::from_millis(140);
 
 /// An open popup: the scope its content lives in, and whether it is to show (false while it fades
 /// out).
-type OpenPopup = (Scope, Signal<bool>);
+type OpenPopup = (Scope, Signal<bool>, NodeId);
 
 /// Opens `content` in a popup beside `anchor` while `open` holds; see `ViewExt::popup`.
 pub(crate) fn attach_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content: Rc<dyn Fn(&mut Cx) -> NodeId>) {
@@ -747,14 +749,19 @@ pub(crate) fn attach_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Po
     reactive::effect(move || {
         let want = open.get();
         let now = current.get();
+        // Dismissed, its surface is the compositor's no longer: opened again, it is made anew.
+        let dismissed = now.is_some_and(|(_, _, root)| cx.ui.borrow().popup_is_dismissed(root));
         match (want, now) {
-            (true, Some((_, shown))) => shown.set(true),
-            (true, None) => {
+            (true, Some((_, shown, _))) if !dismissed => shown.set(true),
+            (true, old) => {
+                if let Some((scope, _, _)) = old {
+                    scope.dispose();
+                }
                 let scope = owner.child();
-                let shown = scope.run(|| build_popup(&cx, anchor, open, spec, &*content));
-                current.set(Some((scope, shown)));
+                let (shown, root) = scope.run(|| build_popup(&cx, anchor, open, spec, &*content));
+                current.set(Some((scope, shown, root)));
             }
-            (false, Some((scope, shown))) => {
+            (false, Some((scope, shown, _))) => {
                 shown.set(false);
                 // Owned by this run: opening again before it fires stops it.
                 let current = current.clone();
@@ -770,7 +777,7 @@ pub(crate) fn attach_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Po
 
 /// Builds a popup's card around its content and opens it; returns whether it is to show, set
 /// true at once so that it animates in.
-fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content: &dyn Fn(&mut Cx) -> NodeId) -> Signal<bool> {
+fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content: &dyn Fn(&mut Cx) -> NodeId) -> (Signal<bool>, NodeId) {
     let mut cx = cx.fork();
     let theme = cx.theme.clone();
     let inner = content(&mut cx);
@@ -811,7 +818,7 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
     });
     reactive::on_cleanup(move || ui.borrow_mut().remove(root));
     shown.set(true);
-    shown
+    (shown, root)
 }
 
 // Keyed lists.

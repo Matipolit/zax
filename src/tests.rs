@@ -1776,11 +1776,13 @@ fn popup_driver(spec: crate::Popup) -> (Driver, Signal<bool>, Log) {
     let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
         let o = cx.signal(false);
         open = Some(o);
+        let l2 = l.clone();
         column((
             button("Menu").popup(o, spec, move || {
                 let l = l.clone();
                 column((button("First").on_click(move || l.borrow_mut().push("First".into())), text("Second")))
             }),
+            button("Other").on_click(move || l2.borrow_mut().push("Other".into())),
             text("elsewhere"),
         ))
         .padding(20.0)
@@ -2035,4 +2037,87 @@ fn a_typed_key_shapes_the_text_once() {
     let before = d.ui.borrow().text.shaped;
     typed(&mut d, "x");
     assert_eq!(d.ui.borrow().text.shaped - before, 1);
+}
+
+// Fixes from the final review.
+
+#[test]
+fn a_styled_editors_text_set_from_outside_keeps_its_caret_on_a_character() {
+    let (mut d, value, _) = styled_driver("hello");
+    let id = edit_at(&mut d, "hello", 5..5);
+    value.set("你好".to_owned());
+    d.update();
+    assert_eq!(d.ui.borrow().find_text("你好"), Some(id));
+    let s = sel(&d, id);
+    assert!("你好".is_char_boundary(s.start) && "你好".is_char_boundary(s.end), "{s:?}");
+}
+
+#[test]
+fn a_popup_reopened_while_it_fades_after_a_dismissal_can_be_dismissed_again() {
+    let (mut d, open, _) = popup_driver(crate::Popup::below().grab());
+    open_popup(&mut d, open);
+    assert!(d.key(&KeyEvent::key(Key::Escape)));
+    d.update();
+    open.set(true);
+    d.update();
+    assert_eq!(d.ui.borrow().popups().len(), 1);
+    assert!(d.key(&KeyEvent::key(Key::Escape)), "it closes again");
+    assert!(!open.get_untracked());
+}
+
+#[test]
+fn a_press_in_the_window_closes_a_menu_and_goes_no_further() {
+    let (mut d, open, log) = popup_driver(crate::Popup::below().grab());
+    open_popup(&mut d, open);
+    d.pointer_surface(None);
+    click(&mut d, "Other");
+    assert!(!open.get_untracked(), "the menu closed");
+    assert!(log.borrow().is_empty(), "the press was the menu's");
+    let (mut d, open, log) = popup_driver(crate::Popup::below());
+    open_popup(&mut d, open);
+    click(&mut d, "Other");
+    assert!(open.get_untracked(), "a popup without a grab stays");
+    assert_eq!(*log.borrow(), ["Other"]);
+}
+
+#[test]
+fn escape_closes_a_menu_before_any_handler_sees_it() {
+    let log: Log = Default::default();
+    let l = log.clone();
+    let mut open = None;
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
+        let o = cx.signal(false);
+        open = Some(o);
+        cx.on_key(move |k| {
+            l.borrow_mut().push(format!("{:?}", k.key));
+            true
+        });
+        column((button("Menu").popup(o, crate::Popup::below().grab(), || text("Item")),)).padding(20.0).align_start()
+    });
+    d.update();
+    let open = open.unwrap();
+    open_popup(&mut d, open);
+    assert!(d.key(&KeyEvent::key(Key::Escape)));
+    assert!(!open.get_untracked());
+    assert!(log.borrow().is_empty(), "the window's handler never saw it");
+}
+
+#[test]
+fn a_popup_whose_anchor_scrolls_out_of_view_closes() {
+    let mut open = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let o = cx.signal(false);
+        open = Some(o);
+        column((scroll(column((button("Menu").popup(o, crate::Popup::below(), || text("Item")), column(Vec::<AnyView>::new()).height(3000.0)))).height(300.0),))
+    });
+    d.update();
+    let open = open.unwrap();
+    open_popup(&mut d, open);
+    d.pointer_move(200.0, 150.0);
+    d.scroll(20.0);
+    d.update();
+    assert!(open.get_untracked(), "still partly in view");
+    d.scroll(1000.0);
+    d.update();
+    assert!(!open.get_untracked(), "its anchor went out of view");
 }

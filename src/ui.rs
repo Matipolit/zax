@@ -1338,6 +1338,10 @@ impl Ui {
         if !self.layout_dirty {
             if self.layers_dirty {
                 self.update_layers();
+            }
+            // A scroll moves an anchor without a pass: its popup follows it, or closes when it
+            // goes out of view.
+            if !self.popup_ids.is_empty() {
                 self.update_popups();
             }
             if self.views_dirty {
@@ -2197,6 +2201,11 @@ impl Ui {
     /// A press, the `clicks`th in a row at that place: on selectable text, 2 select a word and
     /// 3 a line.
     pub fn press_n(&mut self, x: f32, y: f32, clicks: u8) {
+        // A menu closes on a press outside it; the compositor says so only for presses on other
+        // clients' windows.
+        if self.press_outside_menus() {
+            return;
+        }
         if self.press_bar(x, y, Instant::now()) {
             return;
         }

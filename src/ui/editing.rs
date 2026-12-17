@@ -50,7 +50,7 @@ pub(crate) type Styler = Rc<dyn Fn(&str, Range<usize>) -> Vec<(Range<usize>, Spa
 
 /// The hard line (between line breaks) holding byte `at` of `text`.
 fn hard_line(text: &str, at: usize) -> Range<usize> {
-    let at = at.min(text.len());
+    let at = text.floor_char_boundary(at);
     let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
     start..end
@@ -449,7 +449,8 @@ impl Ui {
 
     /// Its text replaced from outside: styled, shaped once, its selection kept within it.
     pub(super) fn set_edit_text(&mut self, id: NodeId, text: &str) {
-        let caret = self.edit_state(id).map_or(0, |e| e.selection.focus().index()).min(text.len());
+        // The old caret's byte, on a character of the new text.
+        let caret = text.floor_char_boundary(self.edit_state(id).map_or(0, |e| e.selection.focus().index()));
         let spans = self.spans_for(id, text, caret);
         self.change_text(id, text.to_owned(), spans, None);
         self.refresh_marks(id);
