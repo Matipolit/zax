@@ -1,6 +1,7 @@
 # zax components: a design language and the pieces Kapelle's window is made of
 
-Status: approved (2026-12-17). Step 0 (the heavy scene) is done; step 1 is under way.
+Status: approved (2026-12-17). Steps 0 (the heavy scene), 1 (values and foundations 1–6) and 2
+(foundations 7–10: keyboard, editing, clipboard, popups) are done; step 3 is next.
 
 ## Intent
 
@@ -270,6 +271,8 @@ Each step ends with tests, the gallery updated and screenshots taken, and is pla
 1. Values and Plasma input; foundations 1–6 (shadows, icons, transforms, clipping and measuring,
    styled text, cursors).
 2. Foundations 7–10 (keyboard, editing and selection with the styling hook, clipboard, popups).
+   Done; a key reshapes the whole draft (1 ms for 2 KB, 9.4 ms for 20 KB on an E-core), so a
+   layout per paragraph is left for large drafts.
 3. Basic components.
 4. Chat blocks.
 5. Composite components.

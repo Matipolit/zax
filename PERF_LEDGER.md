@@ -193,3 +193,19 @@ earlier list:
 2. follow the end while streaming, and scroll by shifting kept pixels: a line's wrap then repaints a strip,
    not the viewport (GPU and KWin); cost: medium (the damage history must learn moves)
 3. (done: change 14)
+
+## 18. Typing into the editor (2026-12-17, step 2)
+
+workload: `typing_cost` (`taskset -c 9 cargo test --release --lib typing_cost -- --ignored --nocapture`):
+  a multi-line editor styled by a Markdown hook, 200 keys at the end and at the start of a draft of
+  2 KB and 20 KB, each key timed through the key, the layout pass and the frame's paint list
+found: an edit's value came back through `set_text`, which took any styled text for a changed one:
+  every key shaped the whole draft three times (19 ms of shaping a key at 20 KB)
+change: an editing node changes only when its text does; a text set from outside is styled before
+  its one shape (test: `a_typed_key_shapes_the_text_once`)
+result (E-core p50): 2 KB 2.20 → 0.98 ms at the end, 2.39 → 1.09 ms at the start; 20 KB 22.3 →
+  9.4 ms and 23.1 → 10.0 ms. What is left is one shape of the whole draft (about 6 ms at 20 KB) and
+  its line breaks and glyph quads (about 2 ms).
+next: a layout per paragraph would make a key cost its paragraph, whatever the draft's size
+idle (headless KWin, `tools/sample.py` 10 s): the gallery's keyboard section with the menu open,
+  0 wake-ups, 0% CPU; with the field focused, the caret's blink: 6.1 wake-ups/s, 0.1% CPU

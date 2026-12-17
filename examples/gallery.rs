@@ -1,13 +1,21 @@
 //! The design values and the foundations the components stand on, on one page: colours, type,
-//! elevation, icons, motion (a turning chevron, a press, a disclosure), styled text and cursors.
+//! elevation, icons, motion (a turning chevron, a press, a disclosure), styled text, cursors, and
+//! the keyboard: a field, an editor styling its Markdown as it is typed, selectable text, a menu
+//! and a tooltip.
 //!
 //!   cargo run --release --example gallery
 //!   GALLERY_LIGHT=1 cargo run --release --example gallery
+//!   GALLERY_PART=3 cargo run --release --example gallery    # the keyboard section alone
+//!   GALLERY_POPUP=1 ...                                      # the menu open at start
+//!   GALLERY_FOCUS=1 ...                                      # the field focused at start
 //!
 //! The accent, light or dark, and the fonts come from Plasma's settings.
 
+use std::time::Duration;
+
+use zax::style::{BLOCK_SYMBOL, CODE, EMPHASIS, HEADING_SHIFT, STRONG, SYMBOL, StyleRun};
 use zax::taffy::{FlexWrap, Style};
-use zax::{AnyView, Color, CursorShape, Cx, Icon, Options, Theme, View, ViewExt, column, icon, radius, rich, row, scroll, space, span, text};
+use zax::{AnyView, Color, CursorShape, Cx, Icon, Options, Popup, Signal, Theme, View, ViewExt, button, column, editor, icon, radius, reactive, rich, row, scroll, space, span, text, text_field};
 
 fn section<V: View + 'static>(theme: &Theme, title: &str, body: V) -> impl View + use<V> {
     column((rich(vec![span(title).weight(600)]).size(theme.type_scale.title), body)).gap(space::M).align_start()
@@ -178,6 +186,112 @@ fn cursors(theme: &Theme) -> impl View + use<> {
     row((zone("Text", CursorShape::Text), zone("Pointer", CursorShape::Pointer), zone("Not allowed", CursorShape::NotAllowed))).gap(space::M)
 }
 
+/// A little Markdown, enough to show the editor's styling hook: `#` headings, `**bold**`,
+/// `*italic*`, `` `code` ``, and `- ` list markers. Kapelle's core gives the real runs.
+fn markdownish(text: &str) -> Vec<StyleRun> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for line in text.split('\n') {
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        let heading = hashes > 0 && hashes <= 3 && line[hashes..].starts_with(' ');
+        let level = if heading { (hashes as u16) << HEADING_SHIFT } else { 0 };
+        let mut i = 0;
+        if heading {
+            runs.push(StyleRun { range: start..start + hashes + 1, flags: SYMBOL | level });
+            i = hashes + 1;
+        } else if line.starts_with("- ") {
+            runs.push(StyleRun { range: start..start + 2, flags: BLOCK_SYMBOL });
+            i = 2;
+        }
+        let mut plain = i;
+        let flush = |runs: &mut Vec<StyleRun>, from: usize, to: usize| {
+            if heading && to > from {
+                runs.push(StyleRun { range: start + from..start + to, flags: level });
+            }
+        };
+        while i < line.len() {
+            let rest = &line[i..];
+            let (open, flag) = if rest.starts_with("**") { ("**", STRONG) } else if rest.starts_with('`') { ("`", CODE) } else if rest.starts_with('*') { ("*", EMPHASIS) } else { ("", 0) };
+            let close = (!open.is_empty()).then(|| rest[open.len()..].find(open)).flatten().filter(|&c| c > 0);
+            match close {
+                Some(c) => {
+                    flush(&mut runs, plain, i);
+                    let (a, b) = (start + i, start + i + open.len() + c);
+                    let style = if flag == CODE { 0 } else { flag };
+                    runs.push(StyleRun { range: a..a + open.len(), flags: SYMBOL | style | level });
+                    runs.push(StyleRun { range: a + open.len()..b, flags: flag | level });
+                    runs.push(StyleRun { range: b..b + open.len(), flags: SYMBOL | style | level });
+                    i += open.len() * 2 + c;
+                    plain = i;
+                }
+                None => i += rest.chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        flush(&mut runs, plain, line.len());
+        start += line.len() + 1;
+    }
+    runs
+}
+
+/// A row of a menu: an icon and a label, tinted while hovered.
+fn menu_row(theme: &Theme, glyph: Icon, label: &str, open: Signal<bool>) -> impl View + use<> {
+    let hovered = reactive::signal(false);
+    let (hover, clear) = (theme.hover, [0.0; 4]);
+    let label = label.to_owned();
+    let said = label.clone();
+    row((icon(glyph).size(16.0).color(theme.text_dim), text(label)))
+        .gap(space::S)
+        .padding_xy(space::M, space::S)
+        .min_width(200.0)
+        .radius(radius::SMALL)
+        .align_center()
+        .hovered(hovered)
+        .background(move || if hovered.get() { hover } else { clear })
+        .cursor(CursorShape::Pointer)
+        .on_click(move || {
+            eprintln!("gallery: {said}");
+            open.set(false);
+        })
+}
+
+fn keyboard(cx: &mut Cx) -> impl View + use<> {
+    let theme = cx.theme().clone();
+    let name = cx.signal(String::new());
+    let draft = cx.signal("# A heading\nType **bold**, *italic* and `code`: the symbols hide when the caret leaves their line.\n- a list item".to_owned());
+    let field = text_field().value(name).placeholder("A one-line field: type, select, copy, paste").autofocus(std::env::var_os("GALLERY_FOCUS").is_some());
+    let area = column((editor(draft).multiline().styling(markdownish).placeholder("Write some Markdown"),))
+        .padding(space::M)
+        .width(560.0)
+        .background(theme.sunken)
+        .radius(radius::MEDIUM)
+        .border(1.0, theme.border);
+    let selectable = text("Selectable text: drag across it, double-click a word, triple-click the line, then Ctrl+C.").selectable().max_width(560.0);
+    // A menu: it takes the keyboard; a click outside it, Escape or a choice closes it.
+    let open = cx.signal(std::env::var_os("GALLERY_POPUP").is_some());
+    let t = theme.clone();
+    let menu = button("Open a menu").on_click(move || open.update(|o| *o = !*o)).popup(open, Popup::below().grab(), move || {
+        column((menu_row(&t, Icon::Copy, "Copy", open), menu_row(&t, Icon::FilePen, "Rename", open), menu_row(&t, Icon::Settings, "Settings", open))).padding(space::XS).gap(2.0)
+    });
+    // A tooltip: after the pointer rests 600 ms; it takes no input.
+    let over = cx.signal(false);
+    let tip = cx.signal(false);
+    cx.effect(move || {
+        if over.get() {
+            reactive::timeout(Duration::from_millis(600), move || tip.set(true));
+        } else {
+            tip.set(false);
+        }
+    });
+    let caption = theme.type_scale.small;
+    let tooltip = column((text("Rest the pointer here"),))
+        .padding_xy(space::M, space::S)
+        .background(theme.surface)
+        .radius(radius::MEDIUM)
+        .hovered(over)
+        .popup(tip, Popup::above().align_center().no_input().radius(radius::SMALL), move || column((rich(vec![span("A tooltip: no input, no grab")]).size(caption),)).padding_xy(space::S, space::XS));
+    column((field, area, selectable, row((menu, tooltip)).gap(space::L).align_center())).gap(space::L).align_start()
+}
+
 fn gallery(cx: &mut Cx) -> impl View + use<> {
     let theme = cx.theme().clone();
     let mode = if theme.dark { "dark" } else { "light" };
@@ -188,9 +302,12 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
     ))
     .gap(space::XS)
     .align_start();
-    // GALLERY_PART=2 starts at the motion section: for pictures of the lower half.
-    let sections: Vec<AnyView> = if std::env::var("GALLERY_PART").is_ok_and(|p| p == "2") {
+    // GALLERY_PART=2 starts at the motion section, 3 shows the keyboard alone: for pictures.
+    let part = std::env::var("GALLERY_PART").unwrap_or_default();
+    let sections: Vec<AnyView> = if part == "2" {
         vec![AnyView::new(header), AnyView::new(section(&theme, "Motion", motion(cx))), AnyView::new(section(&theme, "Text", styled_text())), AnyView::new(section(&theme, "Cursors", cursors(&theme)))]
+    } else if part == "3" {
+        vec![AnyView::new(header), AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx)))]
     } else {
         vec![
             AnyView::new(header),
@@ -201,6 +318,7 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
             AnyView::new(section(&theme, "Motion", motion(cx))),
             AnyView::new(section(&theme, "Text", styled_text())),
             AnyView::new(section(&theme, "Cursors", cursors(&theme))),
+            AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx))),
         ]
     };
     scroll(

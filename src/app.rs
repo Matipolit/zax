@@ -453,6 +453,9 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     let mut popups: HashMap<NodeId, PopupWin> = HashMap::new();
     // The popup the pointer is in (`None`: the window): positions come relative to its surface.
     let mut pointer_in: Option<NodeId> = None;
+    // Whether the window has shown a frame: before, the compositor doesn't know where it is, and
+    // places popups against nothing (KWin flips them for no reason).
+    let mut window_shown = false;
 
     let debug_damage = std::env::var_os("ZAX_DEBUG_DAMAGE").is_some();
     // For measuring what partial redraw saves: every frame drawn whole, its damage still told.
@@ -604,6 +607,7 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         for &id in &popup_ids {
             let Some(info) = ui.popup_info(id) else { continue };
             match popups.get_mut(&id) {
+                None if !window_shown => {}
                 None => {
                     if let Some(surface) = win.new_popup(&info) {
                         popups.insert(id, PopupWin { surface, painted: None, buffer: (0, 0), ready: false });
@@ -706,6 +710,7 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
                     }
                     batches
                 })?;
+                window_shown |= drawn.presented;
                 if !drawn.presented {
                     // Nothing was committed, so no frame callback will come.
                     if stats.enabled {

@@ -73,9 +73,9 @@ fn main() {
   becomes an effect: when a signal it read changes, only that closure runs again, and it sets that
   one property of that one node.
 - **Signals are `Copy`:** move them into as many closures as needed.
-- **Widgets:** `column`, `row`, `text` (`.size`, `.color`, `.dim`), `button`, `spinner`,
-  `text_field` (`.placeholder`, `.autofocus`; it takes no keys yet), `for_each(items, key, view)`
-  and `for_rows(rows, view)`.
+- **Widgets:** `column`, `row`, `text` (`.size`, `.color`, `.dim`, `.selectable`), `button`,
+  `spinner`, `text_field` (`.value`, `.placeholder`, `.autofocus`), `editor(value)`,
+  `for_each(items, key, view)` and `for_rows(rows, view)`.
   - A `for_each` keeps, moves, inserts and removes item views by key, and gives each item a
     `Signal` of its value, so an item whose value changes updates in place. Any change to the
     `Vec` still compares every item to find what changed.
@@ -177,7 +177,8 @@ fn main() {
   - paint: `background`, `border`, `radius`, `shadow`, `visible` (hidden keeps its space),
     `clip`
   - transform (nothing laid out again): `offset`, `scale`, `opacity`, `layer`
-  - input: `on_click`, `hovered`, `pressed`, `cursor`
+  - input: `on_click`, `on_key`, `hovered`, `pressed`, `cursor`
+  - `popup(open, Popup::below(), || view)`: a popup beside it while `open` holds
   - `measure`: its laid-out size into a signal, for a box that animates toward its content's
     height. If what reads it changes layout, one more pass follows in the same update.
 - **Design values** (`theme`): every colour role (canvas, surfaces, borders, three text
@@ -199,7 +200,32 @@ fn main() {
   line height.
 - **Cursor shapes:** `.cursor(CursorShape::Text)`, set through `wp_cursor_shape_v1` only when the
   shape under the pointer changes.
-- `cargo run --release --example gallery` shows all of this; `GALLERY_LIGHT=1` in light.
+- **Keys** (`src/keys.rs`, `src/xkb.rs`): `wl_keyboard` read through xkbcommon with the locale's
+  compose table (dead keys). A key goes to the focused view's `.on_key` handlers, then to its
+  editing, then to the views around it from the nearest out, then to `cx.on_key` (shortcuts).
+  A held key repeats at the compositor's rate: a deadline exists only while it is held, and
+  losing the keyboard drops it. `cx.window_active()` says whether the window has the keyboard:
+  the caret blinks only then.
+- **Selecting and editing** (`src/ui/editing.rs`): an edit state on a text node, moving through
+  its own Parley layout. `text(…).selectable()` and `rich(…).selectable()`: drag, double click
+  for a word, triple for the line, Shift+click, Ctrl+A, Ctrl+C. `editor(value)` edits too (two-way
+  with `value`; `.multiline()`, `.placeholder()`): typing, Backspace and Delete (Ctrl: a word),
+  arrows by character, word (Ctrl) and line, Home and End, Shift to select, Ctrl+X and Ctrl+V. The
+  selection is `accent_soft` behind the glyphs, the caret a 2 px accent bar; each repaints its own
+  pixels only. `.styling(hook)` takes Kapelle's composer runs (`zax::style`): bold, italic, struck,
+  code, links, code blocks and headings draw as typed; Markdown's symbols show dimmed on the
+  caret's line and take no space off it.
+- **Clipboard:** copying offers the text through a `wl_data_source` (written from a thread, so a
+  slow reader never holds the loop); pasting reads the offer through a pipe the event loop polls,
+  never waiting on it.
+- **Popups** (`src/ui/popups.rs`): `xdg_popup` surfaces the compositor places beside their anchor
+  (flipped or slid to stay on screen). A popup is a layer outside the window's tree: its own root,
+  laid out at its content's size, painted into its own surface with a margin for its card's shadow.
+  It fades in (through the compositor) while its card slides and grows from 0.97; it fades out
+  before it goes. `Popup::below().grab()` is a menu (it takes the keyboard; a click outside or
+  Escape dismisses it), `.no_input()` a tooltip.
+- `cargo run --release --example gallery` shows all of this; `GALLERY_LIGHT=1` in light,
+  `GALLERY_PART=3` the keyboard section alone.
 - **Timers.** `cx.interval`, `cx.timeout` and effects belong to the scope they're made in and
   stop with it. An effect's rerun disposes what its previous run made. That's how the spinner and
   the caret stop costing anything once hidden or unfocused.
@@ -369,9 +395,13 @@ counts cycles, which is what costs energy.
 
 In rough order:
 
-- **Step 2 of the components** (`docs/superpowers/specs/2026-12-17-zax-components-design.md`):
-  keyboard (xkbcommon, compose keys), editing and selection with a styling hook, the clipboard,
-  and popups. The composer needs all four.
+- **Step 3 of the components** (`docs/superpowers/specs/2026-12-17-zax-components-design.md`):
+  buttons in their kinds, toggle, segmented control, chips, badges, state marks, elapsed time,
+  menus and selects on the popups, the text input and area.
+- **Editing large drafts.** The editor is one text layout: a key reshapes all of it, 1.0 ms for
+  a 2 KB draft and 9.4 ms for 20 KB on an E-core. A layout per paragraph would make a key cost
+  its paragraph.
+- **Undo** in the editor, and keeping the caret in view inside a scroll area.
 - **Scrolling by moving kept pixels.** A scroll repaints its whole view, and with 4 swapchain
   images each such repaint is drawn into each of them. Following a stream, that is 98.6% of the
   pixels zax draws (0.71% GPU here). Keeping one retained image that is always current, moving
