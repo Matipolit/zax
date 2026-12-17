@@ -11,7 +11,7 @@ use taffy::{AlignItems, Dimension, JustifyContent, LengthPercentage, Style};
 use crate::motion::{self, Animatable, Transition};
 use crate::reactive::{self, Scope, Signal, Timer};
 use crate::theme::{Shadow, Theme};
-use crate::ui::{Color, Handler, NodeId, Ui};
+use crate::ui::{Color, CursorShape, Handler, NodeId, Ui};
 
 /// What views build with: the tree, the theme, and the reactive runtime.
 pub struct Cx {
@@ -233,6 +233,7 @@ pub(crate) enum Modifier {
     Layer,
     OnClick(Handler),
     Clip,
+    Cursor(CursorShape),
     Measure(Signal<(f32, f32)>),
     /// A size along one axis that may change: layout class.
     Width(Prop<f32>),
@@ -262,6 +263,7 @@ impl<V: View> View for Styled<V> {
             Modifier::Layer => ui.borrow_mut().set_layer(id, true),
             Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
             Modifier::Clip => ui.borrow_mut().set_clip(id, true),
+            Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
             Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
             Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
             Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
@@ -391,6 +393,12 @@ pub trait ViewExt: View + Sized {
     /// that isn't in a layer, and costs a swapchain; use it for large things that move.
     fn layer(self) -> Styled<Self> {
         styled(self, Modifier::Layer)
+    }
+
+    /// The pointer's look over it, and over what it holds that has none of its own: `Text` over
+    /// text to select, `Pointer` over something to click.
+    fn cursor(self, shape: CursorShape) -> Styled<Self> {
+        styled(self, Modifier::Cursor(shape))
     }
 
     /// Cuts what it holds to its box: it paints and takes the pointer only inside.

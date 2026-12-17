@@ -74,6 +74,10 @@ pub struct State {
     gestures: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     cursor_shape: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    /// The serial of the pointer's last enter: setting its shape needs it.
+    enter_serial: u32,
+    /// The pointer entered, and its shape was set to the default.
+    pub cursor_reset: bool,
 }
 
 pub struct Window {
@@ -151,6 +155,8 @@ impl Window {
             gestures,
             cursor_shape,
             cursor_device: None,
+            enter_serial: 0,
+            cursor_reset: false,
         };
         surface.commit();
         while !state.configured {
@@ -196,6 +202,23 @@ impl Window {
         let viewport = viewporter.get_viewport(&surface, &self.qh, ());
         let alpha = self.alpha_modifier.as_ref().map(|m| m.get_surface(&surface, &self.qh, ()));
         Some(LayerSurface { surface, subsurface, viewport, alpha, applied: None })
+    }
+
+    /// Sets the pointer's shape over the window, if the compositor lets apps choose it.
+    pub fn set_cursor(&self, shape: crate::ui::CursorShape) {
+        use crate::ui::CursorShape as C;
+        use wp_cursor_shape_device_v1::Shape;
+        let shape = match shape {
+            C::Default => Shape::Default,
+            C::Pointer => Shape::Pointer,
+            C::Text => Shape::Text,
+            C::Grab => Shape::Grab,
+            C::Grabbing => Shape::Grabbing,
+            C::NotAllowed => Shape::NotAllowed,
+        };
+        if let Some(d) = &self.state.cursor_device {
+            d.set_shape(self.state.enter_serial, shape);
+        }
     }
 
     /// Commits the window without a new buffer: for frames where only layers moved or changed.
@@ -458,6 +481,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if let Some(d) = &state.cursor_device {
                     d.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
                 }
+                state.enter_serial = serial;
+                state.cursor_reset = true;
                 state.input.push(Input::Motion(surface_x as f32, surface_y as f32));
             }
             wl_pointer::Event::Leave { .. } => state.input.push(Input::Leave),

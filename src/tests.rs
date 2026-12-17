@@ -984,3 +984,40 @@ fn text_uses_the_theme_font_and_line_height() {
     let b = d.ui.borrow().bounds(node(&d, "one\ntwo"));
     assert_eq!(b.h, 48.0, "two lines of 24");
 }
+
+// Cursor shapes.
+
+#[test]
+fn the_cursor_follows_the_view_under_the_pointer() {
+    use crate::CursorShape;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |_| {
+        row((text("selectable").cursor(CursorShape::Text), column((text("inside"),)).width(100.0).height(40.0).cursor(CursorShape::Pointer))).align_start()
+    });
+    point_at(&mut d, "selectable");
+    assert_eq!(d.cursor(), CursorShape::Text);
+    point_at(&mut d, "inside");
+    assert_eq!(d.cursor(), CursorShape::Pointer, "the nearest view that says");
+    d.pointer_move(300.0, 250.0);
+    assert_eq!(d.cursor(), CursorShape::Default);
+}
+
+#[test]
+fn a_link_shows_the_pointer() {
+    let (mut d, _) = link_driver();
+    let t = node(&d, "see the docs for more");
+    let l = d.ui.borrow().link_bounds(t)[0];
+    d.pointer_move(l.x - 30.0, l.y + l.h / 2.0);
+    assert_eq!(d.cursor(), crate::CursorShape::Default);
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    assert_eq!(d.cursor(), crate::CursorShape::Pointer);
+}
+
+#[test]
+fn the_cursor_is_set_only_when_it_changes() {
+    use crate::CursorShape::*;
+    let mut last = None;
+    assert_eq!(crate::app::cursor_change(&mut last, Default), Some(Default), "the first is set");
+    assert_eq!(crate::app::cursor_change(&mut last, Default), None);
+    assert_eq!(crate::app::cursor_change(&mut last, Text), Some(Text));
+    assert_eq!(crate::app::cursor_change(&mut last, Text), None);
+}

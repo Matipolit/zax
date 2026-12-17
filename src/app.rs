@@ -22,7 +22,7 @@ use crate::damage::{DamageHistory, Region};
 use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
-use crate::ui::{NodeId, Ui};
+use crate::ui::{CursorShape, NodeId, Ui};
 use crate::theme::Theme;
 use crate::view::{Cx, View};
 use crate::wayland::{Input, LayerPlacement, LayerSurface, Window};
@@ -153,6 +153,11 @@ impl Driver {
     }
 
     /// Whether something moves on its own, so that frames are wanted.
+    /// The pointer's look where it last moved.
+    pub fn cursor(&self) -> CursorShape {
+        self.ui.borrow().cursor()
+    }
+
     pub fn animating(&self) -> bool {
         self.ui.borrow().animating() || reactive::frames_wanted()
     }
@@ -302,6 +307,7 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     // For measuring what partial redraw saves: every frame drawn whole, its damage still told.
     let force_full = std::env::var("ZAX_REDRAW").is_ok_and(|v| v == "full");
     let mut overlays: Vec<(Rect, Instant)> = Vec::new();
+    let mut last_cursor: Option<CursorShape> = None;
     let mut clock = FrameClock::default();
     let mut stats = Stats { enabled: std::env::var_os("ZAX_STATS").is_some(), ..Stats::default() };
     if stats.enabled {
@@ -342,6 +348,13 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         }
         if win.state.close {
             break;
+        }
+        // Entering, the pointer took the default shape.
+        if std::mem::take(&mut win.state.cursor_reset) {
+            last_cursor = Some(CursorShape::Default);
+        }
+        if let Some(shape) = cursor_change(&mut last_cursor, driver.cursor()) {
+            win.set_cursor(shape);
         }
         if win.state.reconfigured || win.state.rescaled {
             win.state.reconfigured = false;
@@ -533,6 +546,15 @@ fn add_overlays(batches: &mut [Batch], overlays: &[(Rect, Instant)]) {
             }
         }
     }
+}
+
+/// The shape to set, if it differs from the one set last (`last`, which it updates).
+pub(crate) fn cursor_change(last: &mut Option<CursorShape>, now: CursorShape) -> Option<CursorShape> {
+    if *last == Some(now) {
+        return None;
+    }
+    *last = Some(now);
+    Some(now)
 }
 
 fn choose_size(configured: Option<(u32, u32)>, fallback: (u32, u32)) -> (u32, u32) {

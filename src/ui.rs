@@ -50,6 +50,20 @@ pub fn rgb(hex: u32) -> Color {
 pub(crate) type Handler = Rc<RefCell<dyn FnMut()>>;
 pub(crate) type LinkHandler = Rc<RefCell<dyn FnMut(&str)>>;
 
+/// The pointer's look over a view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    /// Something to click: a link.
+    Pointer,
+    /// Text to select or edit: the I-beam.
+    Text,
+    Grab,
+    Grabbing,
+    NotAllowed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId {
     index: u32,
@@ -178,6 +192,8 @@ struct Node {
     row_known: bool,
     on_click: Option<(Handler, Scope)>,
     on_link: Option<(LinkHandler, Scope)>,
+    /// The pointer's look over it (and what it holds that says nothing).
+    cursor: Option<CursorShape>,
     hover: Option<Signal<bool>>,
     pressed: Option<Signal<bool>>,
     focus: Option<Signal<bool>>,
@@ -264,6 +280,8 @@ pub struct Ui {
     /// The link under the pointer (a text and its span), and the one a press went down on.
     hovered_link: Option<(NodeId, u16)>,
     pressed_link: Option<(NodeId, u16)>,
+    /// The pointer's look where it last moved.
+    cursor: CursorShape,
     focused: Option<NodeId>,
     /// Scroll areas moving on their own.
     animating: Vec<NodeId>,
@@ -314,6 +332,7 @@ impl Ui {
             hovered: None,
             hovered_link: None,
             pressed_link: None,
+            cursor: CursorShape::Default,
             pressed: None,
             focused: None,
             animating: Vec::new(),
@@ -506,6 +525,7 @@ impl Ui {
             row_known: false,
             on_click: None,
             on_link: None,
+            cursor: None,
             hover: None,
             pressed: None,
             focus: None,
@@ -1921,6 +1941,7 @@ impl Ui {
         if self.move_bar(x, y) {
             self.set_hovered(None);
             self.set_hovered_link(None);
+            self.cursor = CursorShape::Default;
             return;
         }
         let hits = self.hits(x, y);
@@ -1928,12 +1949,25 @@ impl Ui {
         self.set_hovered(over);
         let link = self.link_in(&hits, x, y);
         self.set_hovered_link(link);
+        // A link's pointer, else the nearest view under it that has a look of its own.
+        self.cursor = if link.is_some() { CursorShape::Pointer } else { hits.iter().find_map(|&(id, _)| self.node(id).cursor).unwrap_or_default() };
     }
 
     pub fn pointer_leave(&mut self) {
         self.leave_bar();
         self.set_hovered(None);
         self.set_hovered_link(None);
+        self.cursor = CursorShape::Default;
+    }
+
+    /// The pointer's look where it last moved.
+    pub fn cursor(&self) -> CursorShape {
+        self.cursor
+    }
+
+    /// The pointer's look over it, and over what it holds that has none of its own.
+    pub fn set_cursor(&mut self, id: NodeId, shape: CursorShape) {
+        self.node_mut(id).cursor = Some(shape);
     }
 
     /// The link under a point, of the topmost text under it that has links.
