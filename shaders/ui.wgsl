@@ -17,7 +17,7 @@ struct Inst {
     @location(0) rect: vec4<f32>,   // x0, y0, x1, y1
     @location(1) color: vec4<f32>,
     @location(2) uv: vec4<f32>,     // atlas pixels: x0, y0, x1, y1; a shadow's shape
-    @location(3) params: vec4<f32>, // radius, border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow), unused
+    @location(3) params: vec4<f32>, // radius, border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow), a glyph's turn (radians)
     @location(4) clip: vec4<f32>,   // x0, y0, x1, y1: only this part is drawn
 }
 
@@ -100,7 +100,20 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     if in.params.z > 1.5 {
         coverage = clamp(box_shadow(in.shape.xy, in.shape.zw, in.px, max(in.params.y, 0.5), in.params.x), 0.0, 1.0);
     } else if in.params.z > 0.5 {
-        coverage = textureSampleLevel(atlas_tex, atlas_smp, in.uv, 0.0).r;
+        var uv = in.uv;
+        if in.params.w != 0.0 {
+            // Turned about its centre: sample where this pixel was before the turn.
+            let size = in.rect.zw - in.rect.xy;
+            let d = in.px - (in.rect.xy + in.rect.zw) * 0.5;
+            let c = cos(in.params.w);
+            let s = sin(in.params.w);
+            let t = (vec2<f32>(d.x * c + d.y * s, -d.x * s + d.y * c) + size * 0.5) / size;
+            if any(t < vec2<f32>(0.0, 0.0)) || any(t > vec2<f32>(1.0, 1.0)) {
+                discard;
+            }
+            uv = mix(in.shape.xy, in.shape.zw, t) / pc.atlas_size;
+        }
+        coverage = textureSampleLevel(atlas_tex, atlas_smp, uv, 0.0).r;
     } else {
         let half = (in.rect.zw - in.rect.xy) * 0.5;
         let center = (in.rect.xy + in.rect.zw) * 0.5;

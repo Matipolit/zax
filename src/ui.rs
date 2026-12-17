@@ -34,6 +34,7 @@ pub use scrolling::{Axes, Axis};
 use scrolling::{BarDrag, Gesture, ScrollState};
 use crate::text::{TextBlock, TextSystem};
 use crate::theme::Shadow;
+use crate::icons::Icon;
 
 pub use taffy::Style;
 
@@ -92,9 +93,21 @@ fn text_ink(t: &TextNode, scale: f32) -> Rect {
     }
 }
 
+/// An icon: its image in the atlas once it was shown, and the size in physical pixels that
+/// image is for.
+struct IconNode {
+    icon: Icon,
+    size: f32,
+    color: Color,
+    /// Clockwise, radians.
+    rotation: f32,
+    image: Option<(u32, Rect)>,
+}
+
 enum Kind {
     Box,
     Text(Box<TextNode>),
+    Icon(IconNode),
     Spinner { step: u32, color: Color },
 }
 
@@ -495,6 +508,12 @@ impl Ui {
         self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), size, color, block: None, natural: 0.0, painted: None })), Style::default())
     }
 
+    /// An icon `size`×`size` logical pixels; its image is made when it first shows.
+    pub fn new_icon(&mut self, icon: Icon, size: f32, color: Color) -> NodeId {
+        let style = Style { size: taffy::Size { width: taffy::Dimension::length(size), height: taffy::Dimension::length(size) }, flex_shrink: 0.0, ..Style::default() };
+        self.insert(Kind::Icon(IconNode { icon, size, color, rotation: 0.0, image: None }), style)
+    }
+
     pub fn new_spinner(&mut self, color: Color, layout: Style) -> NodeId {
         self.insert(Kind::Spinner { step: 0, color }, layout)
     }
@@ -780,6 +799,9 @@ impl Ui {
         if let Some(s) = &d.shadow {
             e = e.union(&shadow_quad(p.local, s, d.radius, scale, p.zoom).bounds());
         }
+        if let Kind::Icon(i) = &n.kind {
+            e = e.union(&icon_quad(p, i.size, scale));
+        }
         let ink = ink.scaled(p.zoom).outset(AA);
         if !ink.is_empty() {
             let (ox, oy) = Self::text_origin(n, p, scale);
@@ -905,6 +927,32 @@ impl Ui {
                 break;
             }
             at = self.node(a).parent;
+        }
+    }
+
+    pub fn set_icon_color(&mut self, id: NodeId, color: Color) {
+        if let Kind::Icon(i) = &self.node(id).kind
+            && i.color != color
+        {
+            self.repaint(id, |ui| {
+                if let Kind::Icon(i) = &mut ui.node_mut(id).kind {
+                    i.color = color;
+                }
+            });
+        }
+    }
+
+    /// Turns an icon clockwise by `degrees` about its centre, within its box: a paint change.
+    pub fn set_rotation(&mut self, id: NodeId, degrees: f32) {
+        let r = degrees.to_radians();
+        if let Kind::Icon(i) = &self.node(id).kind
+            && i.rotation != r
+        {
+            self.repaint(id, |ui| {
+                if let Kind::Icon(i) = &mut ui.node_mut(id).kind {
+                    i.rotation = r;
+                }
+            });
         }
     }
 
@@ -1411,7 +1459,24 @@ impl Ui {
             if !block.rasterized {
                 self.raster_pending = true;
             }
+        } else if let Kind::Icon(i) = &node.kind
+            && i.image.is_none_or(|(px, _)| px != icon_px(i.size, scale))
+        {
+            self.raster_pending = true;
         }
+    }
+
+    /// Gives an icon its image at the current scale, if it lacks it.
+    fn make_icon_image(&mut self, id: NodeId) -> bool {
+        let scale = self.scale;
+        let Some((_, Some(node))) = self.nodes.get_mut(id.index as usize) else { return false };
+        let Kind::Icon(i) = &mut node.kind else { return false };
+        let px = icon_px(i.size, scale);
+        if i.image.is_some_and(|(at, _)| at == px) {
+            return false;
+        }
+        i.image = Some((px, self.text.atlas.icon(i.icon, px)));
+        true
     }
 
     /// A text placed where it shows gets its glyph quads at once, so that what it damages is
@@ -1419,6 +1484,17 @@ impl Ui {
     fn rasterize_if_in_view(&mut self, id: NodeId, p: &Placed) {
         let scale = self.scale;
         let n = self.node(id);
+        if let Kind::Icon(i) = &n.kind {
+            let q = icon_quad(p, i.size, scale);
+            let shows = match p.clip {
+                Some(c) => q.intersects(&c),
+                None => true,
+            } && (p.surface.is_some() || q.intersects(&Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32)));
+            if n.shown && p.alpha > INVISIBLE && shows {
+                self.make_icon_image(id);
+            }
+            return;
+        }
         let Kind::Text(t) = &n.kind else { return };
         if !n.shown || t.block.as_ref().is_none_or(|b| b.rasterized) {
             return;
@@ -1480,6 +1556,10 @@ impl Ui {
             && !block.rasterized
         {
             self.text.rasterize(block);
+            let mut v = self.visits.get();
+            v.rasterized += 1;
+            self.visits.set(v);
+        } else if self.make_icon_image(id) {
             let mut v = self.visits.get();
             v.rasterized += 1;
             self.visits.set(v);
@@ -1626,6 +1706,14 @@ impl Ui {
         }
         match &n.kind {
             Kind::Box => {}
+            Kind::Icon(i) => {
+                let px = icon_px(i.size, scale);
+                if let Some((at, uv)) = i.image
+                    && at == px
+                {
+                    push(out, Instance::glyph(icon_quad(p, i.size, scale), uv, i.color).rotated(i.rotation));
+                }
+            }
             Kind::Spinner { step, color } => {
                 let l = p.local;
                 let (cx, cy) = (l.x + l.w / 2.0, l.y + l.h / 2.0);
@@ -1897,6 +1985,18 @@ fn shadow_quad(local: LRect, s: &Shadow, radius: f32, scale: f32, zoom: f32) -> 
     Instance::shadow(shape.snap(scale), (radius + s.spread).max(0.0) * scale * zoom, s.blur * scale * zoom, s.color)
 }
 
+/// The size an icon's image is made at, physical pixels.
+fn icon_px(size: f32, scale: f32) -> u32 {
+    (size * scale).round().max(1.0) as u32
+}
+
+/// Where an icon's image is drawn: at the box's corner, whole pixels, as large as made (and
+/// scaled by `p`'s zoom).
+fn icon_quad(p: &Placed, size: f32, scale: f32) -> Rect {
+    let q = (icon_px(size, scale) as f32 * p.zoom).round() as i32;
+    Rect::new((p.local.x * scale).round() as i32, (p.local.y * scale).round() as i32, q, q)
+}
+
 /// What a child adds to its parent's subtree bounds, in the parent's content coordinates: its
 /// own, moved by its offset and scaled about its centre.
 fn child_sub(cn: &Node) -> LRect {
@@ -1959,6 +2059,7 @@ fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taff
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icons::Icon;
     use crate::reactive::{self, flush};
     use taffy::{Dimension, FlexDirection, LengthPercentage};
 
@@ -2215,6 +2316,70 @@ mod tests {
             assert_eq!(ui.hit(b.x + 5.0, b.y + b.h / 2.0), Some(rows[target]));
         });
         s.dispose();
+    }
+
+    fn ink(atlas: &crate::text::Atlas, uv: Rect) -> u32 {
+        (uv.y0..uv.y1).flat_map(|y| (uv.x0..uv.x1).map(move |x| (x, y))).map(|(x, y)| atlas.pixels[(y as u32 * crate::text::ATLAS_SIZE + x as u32) as usize] as u32).sum()
+    }
+
+    #[test]
+    fn icons_rasterize_once_per_size() {
+        let mut ui = ui();
+        let a = ui.new_icon(Icon::Copy, 16.0, rgb(0xffffff));
+        let b = ui.new_icon(Icon::Copy, 16.0, rgb(0xffffff));
+        let c = ui.new_icon(Icon::Copy, 20.0, rgb(0xffffff));
+        let col = column(&mut ui, 4.0, &[a, b, c]);
+        ui.set_root(col);
+        ui.layout();
+        let atlas = &ui.text.atlas;
+        let mut keys: Vec<(Icon, u32)> = atlas.icons.keys().copied().collect();
+        keys.sort_by_key(|k| k.1);
+        assert_eq!(keys, [(Icon::Copy, 20), (Icon::Copy, 25)]);
+        for slot in atlas.icons.values() {
+            assert!(ink(atlas, slot.uv) > 0);
+        }
+        let inst = painted(&ui, Rect::new(0, 0, 1000, 800));
+        assert_eq!(inst.iter().filter(|i| i.params[2] == 1.0).count(), 3, "one quad per icon");
+    }
+
+    #[test]
+    fn every_icon_has_ink() {
+        for icon in Icon::ALL {
+            let px = crate::icons::rasterize(icon, 24);
+            assert_eq!(px.len(), 24 * 24);
+            assert!(px.iter().map(|&v| v as u32).sum::<u32>() > 24 * 255, "{icon:?} drew nothing");
+        }
+    }
+
+    #[test]
+    fn rotating_an_icon_damages_only_its_box_and_lays_nothing_out() {
+        let mut ui = ui();
+        let i = ui.new_icon(Icon::ChevronRight, 16.0, rgb(0xffffff));
+        let other = sized_box(&mut ui, 40.0, 40.0, 0xff0000);
+        let col = column(&mut ui, 4.0, &[i, other]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        ui.set_rotation(i, 90.0);
+        assert!(!ui.needs_layout());
+        assert_eq!(ui.take_damage().rects(), &[ui.extent(i)]);
+        let inst = painted(&ui, ui.extent(i));
+        assert!(inst.iter().any(|q| q.params[2] == 1.0 && (q.params[3] - std::f32::consts::FRAC_PI_2).abs() < 1e-5), "drawn turned");
+    }
+
+    #[test]
+    fn a_hidden_icon_is_never_rasterized() {
+        let mut ui = ui();
+        let i = ui.new_icon(Icon::Copy, 16.0, rgb(0xffffff));
+        let col = column(&mut ui, 4.0, &[i]);
+        ui.set_visible(col, false);
+        let root = column(&mut ui, 0.0, &[col]);
+        ui.set_root(root);
+        ui.layout();
+        assert!(ui.text.atlas.icons.is_empty());
+        ui.set_visible(col, true);
+        ui.layout();
+        assert_eq!(ui.text.atlas.icons.len(), 1, "shown, it gets its image");
     }
 
     #[test]

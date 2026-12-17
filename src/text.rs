@@ -11,6 +11,7 @@ use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 
 use crate::geom::Rect;
+use crate::icons::Icon;
 use crate::render::Instance;
 
 /// The brush Parley carries per span: straight RGBA.
@@ -24,7 +25,7 @@ const SUBPIXEL_STEPS: f32 = 4.0;
 /// A fast hash for small keys of integers (rustc's FxHash): the glyph cache is looked up once per
 /// glyph of every text laid out, and SipHash's resistance to flooding buys nothing here.
 #[derive(Default, Clone, Copy)]
-struct FxHasher {
+pub(crate) struct FxHasher {
     hash: u64,
 }
 
@@ -74,9 +75,9 @@ struct GlyphKey {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct GlyphSlot {
+pub(crate) struct GlyphSlot {
     /// Where it is in the atlas; empty for glyphs with no ink (spaces).
-    uv: Rect,
+    pub uv: Rect,
     left: i32,
     top: i32,
 }
@@ -130,6 +131,8 @@ pub struct Atlas {
     pub dirty: Rect,
     packer: ShelfPacker,
     glyphs: HashMap<GlyphKey, GlyphSlot, BuildHasherDefault<FxHasher>>,
+    /// Icon images, by icon and size in physical pixels.
+    pub(crate) icons: HashMap<(Icon, u32), GlyphSlot, BuildHasherDefault<FxHasher>>,
 }
 
 impl Atlas {
@@ -139,7 +142,31 @@ impl Atlas {
             dirty: Rect::EMPTY,
             packer: ShelfPacker::new(ATLAS_SIZE),
             glyphs: HashMap::default(),
+            icons: HashMap::default(),
         }
+    }
+
+    /// Copies a `w`×`h` coverage image in; where it went (empty if the atlas is full).
+    fn place(&mut self, w: u32, h: u32, data: &[u8]) -> Rect {
+        let Some((ax, ay)) = self.packer.alloc(w, h) else { return Rect::EMPTY };
+        for row in 0..h {
+            let src = &data[(row * w) as usize..((row + 1) * w) as usize];
+            let at = ((ay + row) * ATLAS_SIZE + ax) as usize;
+            self.pixels[at..at + w as usize].copy_from_slice(src);
+        }
+        let uv = Rect::new(ax as i32, ay as i32, w as i32, h as i32);
+        self.dirty = self.dirty.union(&uv);
+        uv
+    }
+
+    /// Where `icon` at `px` physical pixels is, rasterizing it the first time.
+    pub(crate) fn icon(&mut self, icon: Icon, px: u32) -> Rect {
+        if let Some(slot) = self.icons.get(&(icon, px)) {
+            return slot.uv;
+        }
+        let uv = self.place(px, px, &crate::icons::rasterize(icon, px));
+        self.icons.insert((icon, px), GlyphSlot { uv, left: 0, top: 0 });
+        uv
     }
 
     pub fn take_dirty(&mut self) -> Rect {
@@ -266,21 +293,10 @@ impl TextSystem {
                             let image = scaler.as_mut().and_then(|s| Render::new(&[Source::Outline]).format(Format::Alpha).offset(offset).render(s, g.id as u16));
                             let slot = match image {
                                 Some(img) if img.placement.width > 0 && img.placement.height > 0 => {
-                                    let (w, h) = (img.placement.width, img.placement.height);
-                                    match self.atlas.packer.alloc(w, h) {
-                                        Some((ax, ay)) => {
-                                            for row in 0..h {
-                                                let src = &img.data[(row * w) as usize..((row + 1) * w) as usize];
-                                                let at = ((ay + row) * ATLAS_SIZE + ax) as usize;
-                                                self.atlas.pixels[at..at + w as usize].copy_from_slice(src);
-                                            }
-                                            let uv = Rect::new(ax as i32, ay as i32, w as i32, h as i32);
-                                            self.atlas.dirty = self.atlas.dirty.union(&uv);
-                                            GlyphSlot { uv, left: img.placement.left, top: img.placement.top }
-                                        }
-                                        // A full atlas drops the glyph; a real eviction comes later.
-                                        None => GlyphSlot { uv: Rect::EMPTY, left: 0, top: 0 },
-                                    }
+                                    // A full atlas drops the glyph (an empty place); a real
+                                    // eviction comes later.
+                                    let uv = self.atlas.place(img.placement.width, img.placement.height, &img.data);
+                                    GlyphSlot { uv, left: img.placement.left, top: img.placement.top }
                                 }
                                 _ => GlyphSlot { uv: Rect::EMPTY, left: 0, top: 0 },
                             };

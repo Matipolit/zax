@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Position, Style};
 
+use crate::icons::Icon;
 use crate::reactive::{self, Scope, Signal};
 use crate::ui::{Axes, BoxStyle, Color, NodeId};
 use crate::theme::{over, radius};
@@ -138,6 +139,56 @@ impl View for Text {
         if let Some(c) = self.color {
             let ui = cx.ui.clone();
             c.bind(move |c| ui.borrow_mut().set_text_color(id, c));
+        }
+        id
+    }
+}
+
+// Icons.
+
+pub struct IconView {
+    icon: Icon,
+    size: f32,
+    color: Option<Prop<Color>>,
+    rotation: Option<Prop<f32>>,
+}
+
+/// A line icon, 16 logical pixels square, in the theme's dim text colour unless given one.
+pub fn icon(icon: Icon) -> IconView {
+    IconView { icon, size: 16.0, color: None, rotation: None }
+}
+
+impl IconView {
+    /// Its width and height, logical pixels.
+    pub fn size(mut self, size: f32) -> IconView {
+        self.size = size;
+        self
+    }
+
+    pub fn color(mut self, color: impl IntoProp<Color>) -> IconView {
+        self.color = Some(color.into_prop());
+        self
+    }
+
+    /// Turned clockwise by this many degrees about its centre (a chevron opening): a paint
+    /// change, nothing laid out. Ink further than half its size from its centre can be cut off
+    /// at angles other than right angles.
+    pub fn rotation(mut self, degrees: impl IntoProp<f32>) -> IconView {
+        self.rotation = Some(degrees.into_prop());
+        self
+    }
+}
+
+impl View for IconView {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = cx.ui.borrow_mut().new_icon(self.icon, self.size, cx.theme.text_dim);
+        if let Some(c) = self.color {
+            let ui = cx.ui.clone();
+            c.bind(move |c| ui.borrow_mut().set_icon_color(id, c));
+        }
+        if let Some(r) = self.rotation {
+            let ui = cx.ui.clone();
+            r.bind(move |r| ui.borrow_mut().set_rotation(id, r));
         }
         id
     }

@@ -50,6 +50,8 @@ pub mod app;
 mod clock;
 mod damage;
 mod geom;
+mod icons;
+mod icons_data;
 pub mod motion;
 pub mod reactive;
 mod render;
@@ -64,12 +66,13 @@ mod widgets;
 pub use app::{Driver, Options, PaintStats, run};
 pub use taffy;
 pub use geom::{LRect, Rect};
+pub use icons::Icon;
 pub use reactive::Signal;
 pub use ui::{Color, NodeId, rgb};
 pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space};
 pub use view::{AnyView, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq};
 pub use motion::{Ease, Transition};
-pub use widgets::{Rows, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
+pub use widgets::{Rows, button, column, for_each, for_rows, icon, row, scroll, spinner, text, text_field};
 
 #[cfg(test)]
 mod tests;

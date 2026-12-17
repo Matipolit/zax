@@ -50,6 +50,12 @@ impl Instance {
         Instance { rect: rect_f(shape.outset(reach)), color, uv: rect_f(shape), params: [radius, sigma, 2.0, 0.0], clip: UNCLIPPED }
     }
 
+    /// A glyph turned by `radians` (clockwise) about its centre, within its own quad.
+    pub fn rotated(mut self, radians: f32) -> Instance {
+        self.params[3] = radians;
+        self
+    }
+
     pub fn clipped(mut self, clip: Rect) -> Instance {
         self.clip = rect_f(clip);
         self
