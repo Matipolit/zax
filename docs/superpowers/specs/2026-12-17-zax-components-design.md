@@ -1,6 +1,6 @@
 # zax components: a design language and the pieces Kapelle's window is made of
 
-Status: approach and outline approved in conversation (2026-12-17); this document awaits review.
+Status: approved (2026-12-17). Step 0 (the heavy scene) is done; step 1 is under way.
 
 ## Intent
 
@@ -237,16 +237,36 @@ or item, indented; selection stays within one of those layouts.
 
 A real Kapelle thread is about 1,350 rows, streaming while it scrolls. Every block keeps its node
 count small: one node and one text layout per paragraph or list item, never a node per span, word
-or line; a code block is one text layout. Before any new component is built, zax gets the heavy
-scene the README lists as open work (a synthetic thread of that size) and subtree extents, so that
-paint, layout and hit-testing skip what is out of view rather than visiting every node each frame.
-The user asked for this to come before more widgets.
+or line; a code block is one text layout.
+
+Step 0 built what a thread of that size needs (see `PERF_LEDGER.md` for the numbers), and the
+components build on it:
+
+- **Lists of rows.** `Rows<T>` holds one signal per row; `for_rows(rows, view)` shows them as a
+  list that zax stacks itself. Inside a vertical scroll area only the rows within a viewport above
+  and below what shows are laid out; the others stand at the average height of those that were.
+  Kapelle's chat view is `scroll(for_rows(blocks, block_view)).follow_end()`; the sidebar's
+  threads are `for_rows` too. Opening the 1,350-row thread at its end costs 36–74 ms; streaming a
+  word into it, under 0.1 ms.
+- **Following the end.** `scroll(…).follow_end()` opens at the end and stays there as content
+  grows, while the user leaves it there; scrolling away stops following, scrolling back starts it.
+  The chat view and a growing work panel use it.
+- **Glyphs only on screen.** A text gets glyph quads when it comes into view; components need do
+  nothing for this.
+- **What this asks of components.** A component's size may change at any time (a disclosure
+  opening, a card turning into its answers); the list restacks the rows after it and keeps what
+  the user is looking at still. A row's subtree can be large, but each row is laid out alone, so
+  a component never reaches outside its row. Two limits:
+  - a row far from the view has no layout, so `.offset()` can't slide it into view, and its
+    measured size (foundation 4) is not known until it comes near;
+  - `.measure()` on a row's content reports only while the row is laid out.
 
 ## Order of work
 
 Each step ends with tests, the gallery updated and screenshots taken, and is planned separately.
 
-0. The heavy scene and subtree extents (see Scale), with measurements before and after.
+0. The heavy scene and subtree extents (see Scale), with measurements before and after. Done,
+   with virtualized lists, following the end and glyphs only on screen.
 1. Values and Plasma input; foundations 1–6 (shadows, icons, transforms, clipping and measuring,
    styled text, cursors).
 2. Foundations 7–10 (keyboard, editing and selection with the styling hook, clipboard, popups).
