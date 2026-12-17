@@ -22,6 +22,7 @@ use crate::damage::{DamageHistory, Region};
 use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
+use crate::keys::{KeyEvent, KeyHandler, Mods};
 use crate::ui::{CursorShape, NodeId, Ui};
 use crate::theme::Theme;
 use crate::view::{Cx, View};
@@ -52,6 +53,17 @@ pub struct Driver {
     pub ui: Rc<RefCell<Ui>>,
     scope: Scope,
     pointer: (f32, f32),
+    /// The key held that repeats, and how keys repeat: per second (0: never), after what delay.
+    repeat: Option<Repeat>,
+    repeat_rate: (u32, Duration),
+}
+
+/// A held key, sent again every `period` from `next` on.
+struct Repeat {
+    code: u32,
+    event: KeyEvent,
+    next: Instant,
+    period: Duration,
 }
 
 impl Driver {
@@ -62,11 +74,13 @@ impl Driver {
         let scope = reactive::root().child();
         let mut cx = Cx::new(ui.clone(), Rc::new(theme));
         scope.run(|| {
+            // Until told otherwise, the window has the keyboard.
+            ui.borrow_mut().set_window_active_signal(reactive::signal(true));
             let view = build(&mut cx);
             let root = view.build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
-        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0) };
+        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)) };
         driver.update();
         driver.ui.borrow_mut().damage_all();
         driver
@@ -162,12 +176,84 @@ impl Driver {
         self.ui.borrow().animating() || reactive::frames_wanted()
     }
 
+    /// Runs the timers due at `now`, and the held key's repeat if due. Returns how many ran.
     pub fn run_timers(&mut self, now: Instant) -> usize {
-        reactive::run_timers(now)
+        let mut n = reactive::run_timers(now);
+        if let Some(r) = self.repeat.as_mut()
+            && r.next <= now
+        {
+            // Late (frames held the timers back): the next repeat a period from now, no burst.
+            r.next += r.period;
+            if r.next <= now {
+                r.next = now + r.period;
+            }
+            let event = r.event.clone();
+            self.key(&event);
+            n += 1;
+        }
+        n
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        reactive::next_deadline()
+        [reactive::next_deadline(), self.next_key_repeat()].into_iter().flatten().min()
+    }
+
+    /// When the held key repeats next, if one is held and repeats.
+    pub fn next_key_repeat(&self) -> Option<Instant> {
+        self.repeat.as_ref().map(|r| r.next)
+    }
+
+    // Keys.
+
+    /// A key, to the focused view, then the views around it from the nearest out, then the
+    /// window's handlers; the first that handles it ends it. Returns whether one did.
+    pub fn key(&mut self, ev: &KeyEvent) -> bool {
+        let (own, up, window) = self.ui.borrow_mut().key_route();
+        let run = |list: &[(KeyHandler, Scope)]| list.iter().any(|(h, s)| s.is_alive() && s.run(|| (h.borrow_mut())(ev)));
+        run(&own) || run(&up) || run(&window)
+    }
+
+    /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,
+    /// sent again while held, at the rate `set_key_repeat` gave.
+    pub fn key_down(&mut self, code: u32, ev: KeyEvent, repeats: bool, now: Instant) -> bool {
+        let handled = self.key(&ev);
+        let (rate, delay) = self.repeat_rate;
+        if repeats && rate > 0 {
+            let period = Duration::from_secs(1) / rate;
+            self.repeat = Some(Repeat { code, event: KeyEvent { repeat: true, ..ev }, next: now + delay, period });
+        }
+        handled
+    }
+
+    /// A key released: it stops repeating.
+    pub fn key_up(&mut self, code: u32) {
+        if self.repeat.as_ref().is_some_and(|r| r.code == code) {
+            self.repeat = None;
+        }
+    }
+
+    /// How held keys repeat: `rate` times a second (0: never) after `delay`.
+    pub fn set_key_repeat(&mut self, rate: u32, delay: Duration) {
+        self.repeat_rate = (rate, delay);
+        if rate == 0 {
+            self.repeat = None;
+        }
+    }
+
+    /// The window gained or lost the keyboard: without it nothing repeats, and no caret blinks.
+    pub fn keyboard_focus(&mut self, on: bool) {
+        if !on {
+            self.repeat = None;
+        }
+        let active = self.ui.borrow().window_active();
+        if let Some(s) = active {
+            s.set(on);
+        }
+    }
+
+    /// The modifiers held.
+    pub fn modifiers(&mut self, mods: Mods) {
+        self.ui.borrow_mut().set_mods(mods);
     }
 
     /// Reruns what changes marked, then lays out what moved; again if laying out changed what

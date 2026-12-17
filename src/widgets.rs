@@ -414,9 +414,11 @@ impl View for TextField {
             let color = if focus.get() { accent } else { dim };
             ui.borrow_mut().set_border(id, 1.5, color);
         });
-        // The blink timer lives in the effect's run, so losing the focus stops it.
+        // The blink timer lives in the effect's run, so losing the focus stops it, and so does
+        // the window losing the keyboard.
+        let active = cx.window_active();
         reactive::effect(move || {
-            if !focus.get() {
+            if !focus.get() || !active.get() {
                 return;
             }
             blink_on.set(true);

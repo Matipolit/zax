@@ -35,6 +35,7 @@ use scrolling::{BarDrag, Gesture, ScrollState};
 use crate::text::{Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans};
 use crate::theme::Shadow;
 use crate::icons::Icon;
+use crate::keys::{KeyHandler, Mods};
 
 pub use taffy::Style;
 
@@ -204,6 +205,8 @@ struct Node {
     row_known: bool,
     on_click: Option<(Handler, Scope)>,
     on_link: Option<(LinkHandler, Scope)>,
+    /// Told keys while it or a view under it has the focus.
+    on_key: Vec<(KeyHandler, Scope)>,
     /// The pointer's look over it (and what it holds that says nothing).
     cursor: Option<CursorShape>,
     /// Told while the pointer is over it, and while a press on it is held: the widget's own,
@@ -297,6 +300,12 @@ pub struct Ui {
     /// The pointer's look where it last moved.
     cursor: CursorShape,
     focused: Option<NodeId>,
+    /// Told keys no view handled: shortcuts.
+    window_keys: Vec<(KeyHandler, Scope)>,
+    /// The modifiers held, as the keyboard last said.
+    mods: Mods,
+    /// Whether the window has the keyboard (made by the driver, in its scope).
+    active: Option<Signal<bool>>,
     /// Scroll areas moving on their own.
     animating: Vec<NodeId>,
     /// The scroll areas a touchpad gesture is attached to.
@@ -349,6 +358,9 @@ impl Ui {
             cursor: CursorShape::Default,
             pressed: None,
             focused: None,
+            window_keys: Vec::new(),
+            mods: Mods::NONE,
+            active: None,
             animating: Vec::new(),
             gesture: Gesture::default(),
             held: Vec::new(),
@@ -539,6 +551,7 @@ impl Ui {
             row_known: false,
             on_click: None,
             on_link: None,
+            on_key: Vec::new(),
             cursor: None,
             hover: Vec::new(),
             pressed: Vec::new(),
@@ -2150,6 +2163,55 @@ impl Ui {
         let (handler, scope) = n.on_link.clone()?;
         let run: Handler = Rc::new(RefCell::new(move || (handler.borrow_mut())(&target)));
         Some((run, scope))
+    }
+
+    /// The focused node, if any.
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    pub fn mods(&self) -> Mods {
+        self.mods
+    }
+
+    pub fn set_mods(&mut self, mods: Mods) {
+        self.mods = mods;
+    }
+
+    /// Whether the window has the keyboard, as a signal (none outside a driver).
+    pub fn window_active(&self) -> Option<Signal<bool>> {
+        self.active
+    }
+
+    pub(crate) fn set_window_active_signal(&mut self, s: Signal<bool>) {
+        self.active = Some(s);
+    }
+
+    /// Tells `handler` the keys that reach it while it or a view under it has the focus.
+    pub fn set_on_key(&mut self, id: NodeId, handler: KeyHandler, scope: Scope) {
+        self.node_mut(id).on_key.push((handler, scope));
+    }
+
+    /// Tells `handler` the keys no view handled.
+    pub fn add_window_key(&mut self, handler: KeyHandler, scope: Scope) {
+        self.window_keys.push((handler, scope));
+    }
+
+    /// Who a key goes to, in order: the focused node's handlers, then its ancestors' from the
+    /// nearest out; and apart, the window's. Handlers of scopes gone are dropped.
+    pub(crate) fn key_route(&mut self) -> (Vec<(KeyHandler, Scope)>, Vec<(KeyHandler, Scope)>, Vec<(KeyHandler, Scope)>) {
+        self.window_keys.retain(|(_, s)| s.is_alive());
+        let (mut own, mut up) = (Vec::new(), Vec::new());
+        let mut at = self.focused.filter(|&f| self.is_alive(f));
+        let mut first = true;
+        while let Some(id) = at {
+            let n = self.node(id);
+            let into = if first { &mut own } else { &mut up };
+            into.extend(n.on_key.iter().filter(|(_, s)| s.is_alive()).cloned());
+            first = false;
+            at = n.parent;
+        }
+        (own, up, self.window_keys.clone())
     }
 
     pub fn set_focus(&mut self, node: Option<NodeId>) {

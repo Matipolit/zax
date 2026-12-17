@@ -6,7 +6,7 @@ use crate::damage::Region;
 use crate::geom::Rect;
 use crate::reactive;
 use crate::ui::NodeId;
-use crate::{AnyView, Cx, Driver, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
+use crate::{AnyView, Cx, Driver, Key, KeyEvent, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
 
 /// The demo's window, as the design's target code writes it.
 fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
@@ -1131,4 +1131,117 @@ fn watching_a_buttons_press_keeps_its_own_tint() {
     d.update();
     assert!(p.get(), "the watcher hears the press");
     assert_ne!(d.ui.borrow().background_of(b), hovered, "and the button still darkens");
+}
+
+// Keys.
+
+type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+/// A column logging "outer", holding a field logging "inner" (handling the key if `inner_takes`),
+/// and a window handler logging "window".
+fn key_driver(inner_takes: bool) -> (Driver, Log) {
+    let log: Log = Default::default();
+    let (l1, l2, l3) = (log.clone(), log.clone(), log.clone());
+    let d = Driver::new(1.0, (600, 400), Theme::default(), move |cx| {
+        cx.on_key(move |_| {
+            l3.borrow_mut().push("window".into());
+            true
+        });
+        column((
+            text_field().placeholder("field").on_key(move |_| {
+                l1.borrow_mut().push("inner".into());
+                inner_takes
+            }),
+            text("elsewhere"),
+        ))
+        .on_key(move |_| {
+            l2.borrow_mut().push("outer".into());
+            false
+        })
+        .padding(20.0)
+        .align_start()
+    });
+    (d, log)
+}
+
+#[test]
+fn a_key_goes_to_the_focused_view_then_its_ancestors_then_the_window() {
+    let (mut d, log) = key_driver(false);
+    click(&mut d, "field");
+    assert!(d.key(&KeyEvent::key(Key::Enter)));
+    assert_eq!(*log.borrow(), ["inner", "outer", "window"]);
+    let (mut d, log) = key_driver(true);
+    click(&mut d, "field");
+    assert!(d.key(&KeyEvent::key(Key::Enter)));
+    assert_eq!(*log.borrow(), ["inner"]);
+}
+
+#[test]
+fn without_focus_a_key_goes_to_the_window_only() {
+    let (mut d, log) = key_driver(false);
+    assert!(d.key(&KeyEvent::typed("a")));
+    assert_eq!(*log.borrow(), ["window"]);
+}
+
+#[test]
+fn a_held_key_repeats_after_the_delay_at_the_rate_and_stops_on_release() {
+    let (mut d, log) = key_driver(true);
+    click(&mut d, "field");
+    d.keyboard_focus(false);
+    d.keyboard_focus(true);
+    // The caret's blink is a timer too: measure the repeat alone, the window unfocused for it.
+    d.set_key_repeat(25, Duration::from_millis(600));
+    let t0 = Instant::now();
+    d.key_down(30, KeyEvent::typed("a"), true, t0);
+    assert_eq!(log.borrow().len(), 1, "the press itself");
+    let repeat = |d: &Driver| d.next_key_repeat();
+    assert_eq!(repeat(&d), Some(t0 + Duration::from_millis(600)));
+    d.run_timers(t0 + Duration::from_millis(600));
+    assert_eq!(log.borrow().len(), 2, "one repeat");
+    assert_eq!(repeat(&d), Some(t0 + Duration::from_millis(640)));
+    d.key_up(30);
+    assert_eq!(repeat(&d), None);
+}
+
+#[test]
+fn a_repeat_is_marked_as_one() {
+    let seen: std::rc::Rc<std::cell::RefCell<Vec<bool>>> = Default::default();
+    let s = seen.clone();
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), move |cx| {
+        cx.on_key(move |k| {
+            s.borrow_mut().push(k.repeat);
+            true
+        });
+        column((text("x"),))
+    });
+    d.set_key_repeat(10, Duration::from_millis(100));
+    let t0 = Instant::now();
+    d.key_down(30, KeyEvent::typed("a"), true, t0);
+    d.run_timers(t0 + Duration::from_millis(100));
+    assert_eq!(*seen.borrow(), [false, true]);
+}
+
+#[test]
+fn losing_the_keyboard_stops_a_repeat_and_the_caret() {
+    let (mut d, _) = key_driver(true);
+    click(&mut d, "field");
+    assert!(d.next_deadline().is_some(), "the caret blinks");
+    d.set_key_repeat(25, Duration::from_millis(600));
+    d.key_down(30, KeyEvent::typed("a"), true, Instant::now());
+    d.keyboard_focus(false);
+    d.update();
+    assert_eq!(d.next_deadline(), None, "no repeat, no blink");
+    d.keyboard_focus(true);
+    d.update();
+    assert!(d.next_deadline().is_some(), "the caret blinks again");
+    assert_eq!(d.next_key_repeat(), None, "the key isn't held any more");
+}
+
+#[test]
+fn a_key_that_doesnt_repeat_sets_no_timer() {
+    let (mut d, _) = key_driver(true);
+    d.set_key_repeat(25, Duration::from_millis(600));
+    d.key_down(42, KeyEvent::key(Key::Other(0xffe1)), false, Instant::now());
+    assert_eq!(d.next_key_repeat(), None);
+    assert_eq!(d.next_deadline(), None);
 }

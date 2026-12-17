@@ -11,6 +11,7 @@ use taffy::{AlignItems, Dimension, JustifyContent, LengthPercentage, Style};
 use crate::motion::{self, Animatable, Transition};
 use crate::reactive::{self, Scope, Signal, Timer};
 use crate::theme::{Shadow, Theme};
+use crate::keys::{KeyEvent, KeyHandler};
 use crate::ui::{Color, CursorShape, Handler, NodeId, Ui};
 
 /// What views build with: the tree, the theme, and the reactive runtime.
@@ -48,6 +49,17 @@ impl Cx {
 
     pub fn timeout(&self, delay: Duration, f: impl FnMut() + 'static) -> Timer {
         reactive::timeout(delay, f)
+    }
+
+    /// Runs `f` for every key no view handled (shortcuts); true: handled.
+    pub fn on_key(&self, f: impl FnMut(&KeyEvent) -> bool + 'static) {
+        self.ui.borrow_mut().add_window_key(Rc::new(RefCell::new(f)), Scope::current());
+    }
+
+    /// Whether the window has the keyboard: a caret blinks only while it does.
+    pub fn window_active(&self) -> Signal<bool> {
+        let active = self.ui.borrow().window_active();
+        active.unwrap_or_else(|| reactive::signal(true))
     }
 
     /// A signal that follows `target` (a value, signal or closure) by `transition`: see
@@ -232,6 +244,7 @@ pub(crate) enum Modifier {
     Opacity(Prop<f32>),
     Layer,
     OnClick(Handler),
+    OnKey(KeyHandler),
     Clip,
     Hovered(Signal<bool>),
     Pressed(Signal<bool>),
@@ -264,6 +277,7 @@ impl<V: View> View for Styled<V> {
             Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
             Modifier::Layer => ui.borrow_mut().set_layer(id, true),
             Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
+            Modifier::OnKey(h) => ui.borrow_mut().set_on_key(id, h, Scope::current()),
             Modifier::Clip => ui.borrow_mut().set_clip(id, true),
             Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
             Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
@@ -432,6 +446,12 @@ pub trait ViewExt: View + Sized {
     /// Runs `f` on a click: pressed and released over it.
     fn on_click(self, f: impl FnMut() + 'static) -> Styled<Self> {
         styled(self, Modifier::OnClick(Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's
+    /// own first, then outward. True: handled, it goes no further.
+    fn on_key(self, f: impl FnMut(&KeyEvent) -> bool + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnKey(Rc::new(RefCell::new(f))))
     }
 }
 
