@@ -1,0 +1,543 @@
+//! The widgets: rows and columns, text, a button, a spinner, a text field, and keyed lists.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::rc::Rc;
+use std::time::Duration;
+
+use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Position, Style};
+
+use crate::reactive::{self, Scope, Signal};
+use crate::ui::{Axes, BoxStyle, Color, NodeId};
+use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
+
+const SPIN_STEP: Duration = Duration::from_nanos(1_000_000_000 / 12);
+const BLINK: Duration = Duration::from_millis(500);
+
+// Rows and columns.
+
+pub struct Stack<C> {
+    direction: FlexDirection,
+    children: C,
+}
+
+/// Children one under the other, stretched to its width.
+pub fn column<C: ViewSeq>(children: C) -> Stack<C> {
+    Stack { direction: FlexDirection::Column, children }
+}
+
+/// Children side by side.
+pub fn row<C: ViewSeq>(children: C) -> Stack<C> {
+    Stack { direction: FlexDirection::Row, children }
+}
+
+impl<C: ViewSeq> View for Stack<C> {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: self.direction, ..Style::default() });
+        let children = self.children.build_seq(cx);
+        cx.ui.borrow_mut().set_children(id, &children);
+        id
+    }
+}
+
+// Scrolling.
+
+pub struct Scroll<V> {
+    content: V,
+    axes: Axes,
+    follow_end: bool,
+}
+
+/// Shows `content` clipped to its own box, scrolled up and down by the wheel, the touchpad or
+/// its scrollbar. Give it a height, or `.grow(1.0)` in a column, or it is as tall as its content
+/// and has nothing to scroll. Scrolling moves the content without laying anything out again, and
+/// damages only this box. Scroll areas nest: see `ui::scrolling` for which one a gesture moves.
+pub fn scroll<V: View>(content: V) -> Scroll<V> {
+    Scroll { content, axes: Axes::VERTICAL, follow_end: false }
+}
+
+impl<V> Scroll<V> {
+    /// Scrolls sideways instead: its content keeps its own width.
+    pub fn horizontal(mut self) -> Scroll<V> {
+        self.axes = Axes::HORIZONTAL;
+        self
+    }
+
+    /// Scrolls both ways.
+    pub fn both(mut self) -> Scroll<V> {
+        self.axes = Axes::BOTH;
+        self
+    }
+
+    /// Opens at its end and stays there as its content grows, while it rests there: a chat
+    /// being written. Scrolling away stops following; scrolling back to the end starts it again.
+    pub fn follow_end(mut self) -> Scroll<V> {
+        self.follow_end = true;
+        self
+    }
+}
+
+impl<V: View> View for Scroll<V> {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let zero = taffy::LengthPercentageAuto::length(0.0);
+        let id = cx.ui.borrow_mut().new_scroll(Style { min_size: taffy::Size { width: zero, height: zero }, ..Style::default() }, self.axes);
+        let content = self.content.build(cx);
+        cx.ui.borrow_mut().set_children(id, &[content]);
+        if self.follow_end {
+            cx.ui.borrow_mut().set_follow_end(id, true);
+        }
+        id
+    }
+}
+
+// Text.
+
+pub struct Text {
+    content: Prop<String>,
+    size: Option<f32>,
+    color: Option<Prop<Color>>,
+    dim: bool,
+}
+
+/// Text: a string, or a signal or closure that gives one.
+pub fn text(content: impl IntoProp<String>) -> Text {
+    Text { content: content.into_prop(), size: None, color: None, dim: false }
+}
+
+impl Text {
+    /// Its font size, logical pixels.
+    pub fn size(mut self, size: f32) -> Text {
+        self.size = Some(size);
+        self
+    }
+
+    pub fn color(mut self, color: impl IntoProp<Color>) -> Text {
+        self.color = Some(color.into_prop());
+        self
+    }
+
+    /// The theme's dim color, for secondary text.
+    pub fn dim(mut self) -> Text {
+        self.dim = true;
+        self
+    }
+}
+
+impl View for Text {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let color = if self.dim { theme.dim } else { theme.text };
+        let initial = self.content.get_untracked();
+        let id = cx.ui.borrow_mut().new_text(&initial, self.size.unwrap_or(theme.font_size), color);
+        if let Prop::Dyn(_) = self.content {
+            let ui = cx.ui.clone();
+            self.content.bind(move |s| ui.borrow_mut().set_text(id, &s));
+        }
+        if let Some(c) = self.color {
+            let ui = cx.ui.clone();
+            c.bind(move |c| ui.borrow_mut().set_text_color(id, c));
+        }
+        id
+    }
+}
+
+// Button.
+
+pub struct Button {
+    label: Prop<String>,
+}
+
+/// A button with a label; give it `.on_click(…)`.
+pub fn button(label: impl IntoProp<String>) -> Button {
+    Button { label: label.into_prop() }
+}
+
+impl View for Button {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let style = Style {
+            min_size: taffy::Size { width: taffy::LengthPercentageAuto::length(120.0), height: taffy::LengthPercentageAuto::length(36.0) },
+            padding: taffy::Rect { left: LengthPercentage::length(16.0), right: LengthPercentage::length(16.0), top: LengthPercentage::length(6.0), bottom: LengthPercentage::length(6.0) },
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            ..Style::default()
+        };
+        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.button), radius: 8.0, ..BoxStyle::default() }, style);
+        let label = Text { content: self.label, size: None, color: None, dim: false }.build(cx);
+        cx.ui.borrow_mut().set_children(id, &[label]);
+        let (hover, pressed) = (reactive::signal(false), reactive::signal(false));
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_hover_signal(id, hover);
+            ui.set_pressed_signal(id, pressed);
+        }
+        let ui = cx.ui.clone();
+        reactive::effect(move || {
+            let color = if pressed.get() {
+                theme.button_pressed
+            } else if hover.get() {
+                theme.button_hover
+            } else {
+                theme.button
+            };
+            ui.borrow_mut().set_background(id, Some(color));
+        });
+        id
+    }
+}
+
+// Spinner.
+
+pub struct Spinner;
+
+/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing.
+pub fn spinner() -> Spinner {
+    Spinner
+}
+
+impl View for Spinner {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let style = Style { size: taffy::Size { width: Dimension::length(22.0), height: Dimension::length(22.0) }, ..Style::default() };
+        let id = cx.ui.borrow_mut().new_spinner(cx.theme.accent, style);
+        let shown = cx.ui.borrow_mut().shown_signal(id);
+        let ui = cx.ui.clone();
+        // The timer lives in the effect's run: when the spinner is hidden, the rerun stops it.
+        reactive::effect(move || {
+            if !shown.get() {
+                return;
+            }
+            let start = reactive::now();
+            let ui = ui.clone();
+            reactive::interval(SPIN_STEP, move || {
+                let step = ((reactive::now() - start).as_nanos() / SPIN_STEP.as_nanos()) as u32;
+                ui.borrow_mut().set_spinner_step(id, step);
+            });
+        });
+        id
+    }
+}
+
+// Text field.
+
+pub struct TextField {
+    placeholder: Prop<String>,
+    autofocus: Prop<bool>,
+}
+
+/// A field that takes the focus when clicked and shows a blinking caret while it has it. It
+/// takes no keys yet.
+pub fn text_field() -> TextField {
+    TextField { placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false) }
+}
+
+impl TextField {
+    pub fn placeholder(mut self, text: impl IntoProp<String>) -> TextField {
+        self.placeholder = text.into_prop();
+        self
+    }
+
+    /// Takes the focus when built, if true.
+    pub fn autofocus(mut self, on: impl IntoProp<bool>) -> TextField {
+        self.autofocus = on.into_prop();
+        self
+    }
+}
+
+impl View for TextField {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let style = Style {
+            min_size: taffy::Size { width: taffy::LengthPercentageAuto::length(300.0), height: taffy::LengthPercentageAuto::length(36.0) },
+            padding: taffy::Rect { left: LengthPercentage::length(14.0), right: LengthPercentage::length(14.0), top: LengthPercentage::length(0.0), bottom: LengthPercentage::length(0.0) },
+            align_items: AlignItems::CENTER,
+            ..Style::default()
+        };
+        let id = cx.ui.borrow_mut().new_box(BoxStyle { border: 1.5, border_color: theme.dim, radius: 6.0, ..BoxStyle::default() }, style);
+        let placeholder = Text { content: self.placeholder, size: Some(14.0), color: None, dim: true }.build(cx);
+        let caret_style = Style {
+            position: Position::Absolute,
+            inset: taffy::Rect { left: LengthPercentage::length(11.0).into(), right: taffy::LengthPercentageAuto::auto(), top: LengthPercentage::length(8.0).into(), bottom: taffy::LengthPercentageAuto::auto() },
+            size: taffy::Size { width: Dimension::length(1.5), height: Dimension::length(20.0) },
+            ..Style::default()
+        };
+        let caret = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.text), ..BoxStyle::default() }, caret_style);
+        let focus = reactive::signal(false);
+        let blink_on = reactive::signal(true);
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_children(id, &[placeholder, caret]);
+            ui.set_focus_signal(id, focus);
+            ui.set_visible(caret, false);
+        }
+        let ui = cx.ui.clone();
+        let accent = theme.accent;
+        let dim = theme.dim;
+        reactive::effect(move || {
+            let color = if focus.get() { accent } else { dim };
+            ui.borrow_mut().set_border(id, 1.5, color);
+        });
+        // The blink timer lives in the effect's run, so losing the focus stops it.
+        reactive::effect(move || {
+            if !focus.get() {
+                return;
+            }
+            blink_on.set(true);
+            reactive::interval(BLINK, move || blink_on.update(|on| *on = !*on));
+        });
+        let ui = cx.ui.clone();
+        reactive::effect(move || {
+            let shown = focus.get() && blink_on.get();
+            ui.borrow_mut().set_visible(caret, shown);
+        });
+        let ui = cx.ui.clone();
+        self.autofocus.bind(move |on| {
+            if on {
+                ui.borrow_mut().set_focus(Some(id));
+            }
+        });
+        id
+    }
+}
+
+// Keyed lists.
+
+pub struct ForEach<T, K, KF, VF> {
+    items: Signal<Vec<T>>,
+    key: KF,
+    view: VF,
+    _k: std::marker::PhantomData<fn() -> K>,
+}
+
+/// A list with a view per item of `items`, keyed by `key`: the views stack top to bottom at the
+/// list's width, each laid out on its own (see `Ui::new_list`). A change inserts, removes and
+/// moves only the items it touches; a kept item's view is never rebuilt, but its signal is set to
+/// the item's new value (which reruns nothing if the value is the same).
+pub fn for_each<T, K, V, KF, VF>(items: Signal<Vec<T>>, key: KF, view: VF) -> ForEach<T, K, KF, VF>
+where
+    T: Clone + PartialEq + 'static,
+    K: Hash + Eq + 'static,
+    V: View,
+    KF: Fn(&T) -> K + 'static,
+    VF: Fn(Signal<T>) -> V + 'static,
+{
+    ForEach { items, key, view, _k: std::marker::PhantomData }
+}
+
+struct Item<T> {
+    scope: Scope,
+    value: Signal<T>,
+    node: NodeId,
+}
+
+impl<T, K, V, KF, VF> View for ForEach<T, K, KF, VF>
+where
+    T: Clone + PartialEq + 'static,
+    K: Hash + Eq + 'static,
+    V: View,
+    KF: Fn(&T) -> K + 'static,
+    VF: Fn(Signal<T>) -> V + 'static,
+{
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = cx.ui.borrow_mut().new_list(Style::default());
+        // Items live under the list's own scope, not the effect's run: a rerun mustn't dispose
+        // the items it keeps.
+        let owner = Scope::current();
+        // The items, in the order shown.
+        let items: Rc<RefCell<Vec<Item<T>>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = cx.fork();
+        let (key, view, list) = (self.key, self.view, self.items);
+        reactive::effect(move || {
+            list.with(|values| {
+                let mut shown = items.borrow_mut();
+                // The common case: the same keys in the same order. Only the items whose value
+                // changed are told; the tree isn't touched.
+                let same = shown.len() == values.len() && shown.iter().zip(values).all(|(item, v)| item.value.with_untracked(|old| key(old) == key(v)));
+                if same {
+                    for (item, v) in shown.iter().zip(values) {
+                        if item.value.with_untracked(|old| old != v) {
+                            item.value.set(v.clone());
+                        }
+                    }
+                    return;
+                }
+                let mut old: HashMap<K, Item<T>> = shown.drain(..).map(|item| (item.value.with_untracked(|v| key(v)), item)).collect();
+                let mut children = Vec::with_capacity(values.len());
+                for v in values {
+                    let item = match old.remove(&key(v)) {
+                        Some(item) => {
+                            if item.value.with_untracked(|old| old != v) {
+                                item.value.set(v.clone());
+                            }
+                            item
+                        }
+                        None => {
+                            let scope = owner.child();
+                            let (value, node) = scope.run(|| {
+                                let value = reactive::signal(v.clone());
+                                (value, view(value).build(&mut cx))
+                            });
+                            Item { scope, value, node }
+                        }
+                    };
+                    children.push(item.node);
+                    shown.push(item);
+                }
+                for (_, item) in old {
+                    item.scope.dispose();
+                    cx.ui.borrow_mut().remove(item.node);
+                }
+                cx.ui.borrow_mut().set_children(id, &children);
+            });
+        });
+        id
+    }
+}
+
+// Rows: a list whose items change one at a time.
+
+/// A list for `for_rows`, each item in a signal of its own: changing an item reruns only what
+/// reads that item, and nothing walks the list. Inserting and removing change the list. Made for
+/// data that arrives as operations on rows (Kapelle's `RowOp::{Set, Insert, Remove}`).
+///
+/// A removed item's signal is disposed by the `for_rows` showing it, once its view is gone.
+pub struct Rows<T: 'static> {
+    items: Signal<Vec<(Scope, Signal<T>)>>,
+    owner: Scope,
+}
+
+impl<T> Clone for Rows<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Rows<T> {}
+
+impl<T: PartialEq + 'static> Rows<T> {
+    /// Rows holding `values`, owned by the current scope.
+    pub fn new(values: impl IntoIterator<Item = T>) -> Rows<T> {
+        let owner = Scope::current();
+        let items = values.into_iter().map(|v| Self::make(owner, v)).collect();
+        Rows { items: reactive::signal(items), owner }
+    }
+
+    fn make(owner: Scope, value: T) -> (Scope, Signal<T>) {
+        let scope = owner.child();
+        (scope, scope.run(|| reactive::signal(value)))
+    }
+
+    /// How many there are; the running effect now depends on the list (not on any item).
+    pub fn len(&self) -> usize {
+        self.items.with(Vec::len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The signal of item `i`.
+    pub fn row(&self, i: usize) -> Signal<T> {
+        self.items.with_untracked(|v| v[i].1)
+    }
+
+    /// Sets item `i`; nothing happens if it is the same.
+    pub fn set(&self, i: usize, value: T) {
+        self.row(i).set(value);
+    }
+
+    /// Changes item `i` in place.
+    pub fn update(&self, i: usize, f: impl FnOnce(&mut T)) {
+        self.row(i).update(f);
+    }
+
+    /// Inserts `value` at `i`, shifting what follows.
+    pub fn insert(&self, i: usize, value: T) {
+        let item = Self::make(self.owner, value);
+        self.items.update(|v| v.insert(i, item));
+    }
+
+    pub fn push(&self, value: T) {
+        let n = self.items.with_untracked(Vec::len);
+        self.insert(n, value);
+    }
+
+    /// Removes item `i`.
+    pub fn remove(&self, i: usize) {
+        self.items.update(|v| {
+            v.remove(i);
+        });
+    }
+}
+
+/// An item `for_rows` shows, in order: the item's own scope and signal, its view's scope, and
+/// its view's node.
+type Shown<T> = (Scope, Signal<T>, Scope, NodeId);
+
+pub struct ForRows<T: 'static, VF> {
+    rows: Rows<T>,
+    view: VF,
+}
+
+/// A list with a view per item of `rows`, each made from the item's own signal: a changed item
+/// updates its view and touches nothing else; an inserted or removed one changes the list (see
+/// `for_each` for how the views are laid out).
+pub fn for_rows<T, V, VF>(rows: Rows<T>, view: VF) -> ForRows<T, VF>
+where
+    T: PartialEq + 'static,
+    V: View,
+    VF: Fn(Signal<T>) -> V + 'static,
+{
+    ForRows { rows, view }
+}
+
+impl<T, V, VF> View for ForRows<T, VF>
+where
+    T: PartialEq + 'static,
+    V: View,
+    VF: Fn(Signal<T>) -> V + 'static,
+{
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = cx.ui.borrow_mut().new_list(Style::default());
+        let owner = Scope::current();
+        let shown: Rc<RefCell<Vec<Shown<T>>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut cx = cx.fork();
+        let (view, items) = (self.view, self.rows.items);
+        reactive::effect(move || {
+            items.with(|items| {
+                let mut shown = shown.borrow_mut();
+                // What stayed at either end, by identity: a change in between (an insertion, a
+                // removal) is all that is looked at.
+                let prefix = shown.iter().zip(items).take_while(|(s, i)| s.1 == i.1).count();
+                let room = shown.len().min(items.len()) - prefix;
+                let suffix = shown.iter().rev().zip(items.iter().rev()).take(room).take_while(|(s, i)| s.1 == i.1).count();
+                let (old_end, new_end) = (shown.len() - suffix, items.len() - suffix);
+                if prefix == old_end && prefix == new_end {
+                    return;
+                }
+                let mut old: HashMap<Signal<T>, Shown<T>> = shown.drain(prefix..old_end).map(|s| (s.1, s)).collect();
+                let middle: Vec<_> = items[prefix..new_end]
+                    .iter()
+                    .map(|&(row_scope, row)| {
+                        old.remove(&row).unwrap_or_else(|| {
+                            let scope = owner.child();
+                            let node = scope.run(|| view(row).build(&mut cx));
+                            (row_scope, row, scope, node)
+                        })
+                    })
+                    .collect();
+                let nodes: Vec<NodeId> = middle.iter().map(|m| m.3).collect();
+                shown.splice(prefix..prefix, middle);
+                cx.ui.borrow_mut().splice_children(id, prefix..old_end, &nodes);
+                // Out of the list first (removing a node takes it out of its parent's children,
+                // which would shift the splice), then gone.
+                for (_, (row_scope, _, scope, node)) in old {
+                    scope.dispose();
+                    row_scope.dispose();
+                    cx.ui.borrow_mut().remove(node);
+                }
+            });
+        });
+        id
+    }
+}

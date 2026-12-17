@@ -1,0 +1,16 @@
+[package]
+name = "zax"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ash = "0.38.0"
+parley = "0.14.0"
+rustix = { version = "1.1.6", features = ["event", "time"] }
+swash = "0.2.11"
+taffy = "0.17"
+wayland-client = { version = "0.31.15", features = ["dlopen", "system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+
+[build-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }

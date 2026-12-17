@@ -1,0 +1,576 @@
+//! Scroll areas in the tree: an axis or two of `Scroller` physics each, the scrollbars, and the
+//! input that moves them.
+//!
+//! Nesting follows the browsers. A touchpad gesture attaches each axis, at its first push that
+//! way, to the innermost area under the pointer that scrolls that axis and can still move in the
+//! push's direction (else the innermost that scrolls it, which then meets its rubber band). It
+//! stays attached until the fingers lift: an inner list at its end hands the next gesture to the
+//! outer one, never the middle of one. The wheel chooses per notch.
+//!
+//! A scrollbar's thumb can be dragged; a click on its track glides a page toward the click. It
+//! widens while the pointer is over it or drags it.
+
+use std::time::Instant;
+
+use super::{NodeId, Ui};
+use crate::geom::LRect;
+use crate::render::Instance;
+use crate::scroll::Scroller;
+use crate::ui::Color;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Axis {
+    X,
+    Y,
+}
+
+impl Axis {
+    const BOTH: [Axis; 2] = [Axis::X, Axis::Y];
+
+    fn index(self) -> usize {
+        match self {
+            Axis::X => 0,
+            Axis::Y => 1,
+        }
+    }
+}
+
+/// Which way a scroll area scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Axes {
+    pub x: bool,
+    pub y: bool,
+}
+
+impl Axes {
+    pub const VERTICAL: Axes = Axes { x: false, y: true };
+    pub const HORIZONTAL: Axes = Axes { x: true, y: false };
+    pub const BOTH: Axes = Axes { x: true, y: true };
+
+    pub fn has(self, axis: Axis) -> bool {
+        match axis {
+            Axis::X => self.x,
+            Axis::Y => self.y,
+        }
+    }
+}
+
+/// A scroll area's state, logical pixels.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ScrollState {
+    pub(super) axes: Axes,
+    scrollers: [Scroller; 2],
+    /// The size of what it holds, from the last layout pass.
+    pub(super) content: (f32, f32),
+    /// Scrollbars under the pointer or being dragged: drawn wider.
+    hot: [bool; 2],
+    /// Kept at its end as its content grows, while it rests there (a chat being written).
+    pub(super) follow: bool,
+    /// It is at its end: growing content keeps it there. Scrolling away stops that; coming back
+    /// starts it again.
+    pinned: bool,
+    /// The offsets its content was last placed or painted at: where what it holds was on screen.
+    pub(super) shown: (f32, f32),
+}
+
+impl ScrollState {
+    pub(super) fn new(axes: Axes) -> ScrollState {
+        ScrollState { axes, ..ScrollState::default() }
+    }
+
+    pub(super) fn scroller(&self, axis: Axis) -> &Scroller {
+        &self.scrollers[axis.index()]
+    }
+
+    fn scroller_mut(&mut self, axis: Axis) -> &mut Scroller {
+        &mut self.scrollers[axis.index()]
+    }
+
+    /// Where its content is shown from: the offsets of both axes.
+    pub(super) fn offset(&self) -> (f32, f32) {
+        (self.scrollers[0].position(), self.scrollers[1].position())
+    }
+
+    pub(super) fn animating(&self) -> bool {
+        self.scrollers.iter().any(Scroller::animating)
+    }
+
+    /// After layout: its content's size and its own.
+    pub(super) fn set_bounds(&mut self, content: (f32, f32), size: (f32, f32), scale: f32, now: Instant) {
+        self.content = content;
+        for axis in Axis::BOTH {
+            let (c, s) = along(axis, content, size);
+            let max = if self.axes.has(axis) { c - s } else { 0.0 };
+            self.scroller_mut(axis).set_bounds(max, s, scale, now);
+        }
+        // Following: at the end, whatever the content did, unless the user is moving it (a
+        // spring back from content that shrank is no reason to stop following).
+        let follow = self.follow && self.pinned;
+        let s = self.scroller_mut(Axis::Y);
+        if follow && s.unattended() {
+            let to_end = s.max() - s.position();
+            s.jump(to_end);
+        }
+    }
+
+    /// What it holds above what shows changed height by `dy`: its offset moves by as much, and
+    /// what shows stays where it is.
+    pub(super) fn shift(&mut self, dy: f32) {
+        self.scroller_mut(Axis::Y).shift(dy);
+    }
+
+    /// Whether it is following its end now: growing content keeps it there.
+    pub(super) fn following(&self) -> bool {
+        self.follow && self.pinned
+    }
+
+    /// Whether it is at its end, for following it, after its motion changed.
+    fn update_pinned(&mut self) {
+        if self.follow {
+            let s = self.scroller(Axis::Y);
+            self.pinned = s.position() >= s.max() - 0.5;
+        }
+    }
+
+    /// Its scrollbars' thumbs for its box `b` (in its surface), physical: horizontal, vertical.
+    pub(super) fn thumbs(&self, b: LRect, scale: f32) -> [Option<Instance>; 2] {
+        Axis::BOTH.map(|axis| {
+            bar(b, self, axis).map(|(_, t)| {
+                let color = if self.hot[axis.index()] { THUMB_HOT } else { THUMB_COLOR };
+                Instance::quad(t.snap(scale), color, t.w.min(t.h) * scale / 2.0, 0.0)
+            })
+        })
+    }
+}
+
+/// The scrollbars: thickness at rest and when hot, the gap from the edge, the shortest thumb,
+/// the width of the strip that takes the pointer, and the colors.
+const THUMB_WIDTH: f32 = 4.0;
+const THUMB_WIDE: f32 = 8.0;
+const THUMB_INSET: f32 = 2.0;
+const THUMB_MIN: f32 = 24.0;
+const BAR_ZONE: f32 = 12.0;
+const THUMB_COLOR: Color = [1.0, 1.0, 1.0, 0.28];
+const THUMB_HOT: Color = [1.0, 1.0, 1.0, 0.5];
+/// A click on the track glides this much of the viewport toward it.
+const PAGE: f32 = 0.875;
+
+/// The content's and the box's size along `axis`.
+fn along(axis: Axis, content: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+    match axis {
+        Axis::X => (content.0, size.0),
+        Axis::Y => (content.1, size.1),
+    }
+}
+
+fn overflows(state: &ScrollState, b: LRect, axis: Axis) -> bool {
+    let (c, s) = along(axis, state.content, (b.w, b.h));
+    state.axes.has(axis) && c - s > 0.5
+}
+
+/// The track (the strip that takes the pointer) and the thumb of `axis`, in box `b`, logical;
+/// `None` when it has nothing to scroll that way.
+fn bar(b: LRect, state: &ScrollState, axis: Axis) -> Option<(LRect, LRect)> {
+    if !overflows(state, b, axis) {
+        return None;
+    }
+    let (content, len) = along(axis, state.content, (b.w, b.h));
+    let other = match axis {
+        Axis::X => Axis::Y,
+        Axis::Y => Axis::X,
+    };
+    // With both bars, each stops short of the corner the other runs into.
+    let track_len = len - if overflows(state, b, other) { BAR_ZONE } else { 0.0 };
+    let s = state.scroller(axis);
+    let overflow = content - len;
+    let thickness = if state.hot[axis.index()] { THUMB_WIDE } else { THUMB_WIDTH };
+    // Stretched past an edge, the thumb shortens against it, as on iOS.
+    let thumb_len = ((track_len * len / content).max(THUMB_MIN) - s.overscroll().abs()).clamp(thickness * 2.0, track_len);
+    let at = (track_len - thumb_len) * s.position().clamp(0.0, overflow) / overflow;
+    Some(match axis {
+        Axis::Y => (
+            LRect::new(b.x + b.w - BAR_ZONE, b.y, BAR_ZONE, track_len),
+            LRect::new(b.x + b.w - thickness - THUMB_INSET, b.y + at, thickness, thumb_len),
+        ),
+        Axis::X => (
+            LRect::new(b.x, b.y + b.h - BAR_ZONE, track_len, BAR_ZONE),
+            LRect::new(b.x + at, b.y + b.h - thickness - THUMB_INSET, thumb_len, thickness),
+        ),
+    })
+}
+
+fn coord(axis: Axis, x: f32, y: f32) -> f32 {
+    match axis {
+        Axis::X => x,
+        Axis::Y => y,
+    }
+}
+
+/// A scrollbar thumb being dragged: where along the thumb it was grabbed.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BarDrag {
+    id: NodeId,
+    axis: Axis,
+    grab: f32,
+}
+
+/// A touchpad gesture: the area each axis is attached to, from its first push that way until
+/// the fingers lift.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Gesture {
+    on: [Option<NodeId>; 2],
+}
+
+impl Ui {
+    /// A scroll area: it shows its children clipped to its box, moved by its offsets along
+    /// `axes`. Give it a size (or let it grow); its content keeps its own.
+    pub fn new_scroll(&mut self, mut layout: taffy::Style, axes: Axes) -> NodeId {
+        let overflow = |on: bool| if on { taffy::Overflow::Scroll } else { taffy::Overflow::Visible };
+        layout.overflow = taffy::Point { x: overflow(axes.x), y: overflow(axes.y) };
+        layout.flex_direction = taffy::FlexDirection::Column;
+        if axes.x {
+            // Its content keeps its own width instead of stretching to the area's.
+            layout.align_items = taffy::AlignItems::START;
+        }
+        let id = self.insert(super::Kind::Box, layout);
+        self.node_mut(id).scroll = Some(Box::new(ScrollState::new(axes)));
+        id
+    }
+
+    /// Keeps it at its end as its content grows, while it is there; it starts there.
+    pub fn set_follow_end(&mut self, id: NodeId, on: bool) {
+        if let Some(state) = self.state_mut(id) {
+            state.follow = on;
+            state.pinned = on;
+        }
+    }
+
+    fn state(&self, id: NodeId) -> Option<&ScrollState> {
+        self.get(id)?.scroll.as_deref()
+    }
+
+    fn state_mut(&mut self, id: NodeId) -> Option<&mut ScrollState> {
+        self.get(id)?;
+        self.node_mut(id).scroll.as_deref_mut()
+    }
+
+    fn scroller_mut(&mut self, id: NodeId, axis: Axis) -> Option<&mut Scroller> {
+        self.state_mut(id).filter(|s| s.axes.has(axis)).map(|s| s.scroller_mut(axis))
+    }
+
+    /// Jumps by `d` logical pixels along `axis` (down or right when positive), within its
+    /// content, stopping any motion. Returns whether it moved. Nothing is laid out again.
+    pub fn scroll_axis_by(&mut self, id: NodeId, axis: Axis, d: f32) -> bool {
+        let Some(s) = self.scroller_mut(id, axis) else { return false };
+        let moved = s.jump(d);
+        self.track(id);
+        if moved {
+            self.scrolled(id);
+        }
+        moved
+    }
+
+    pub fn scroll_by(&mut self, id: NodeId, dy: f32) -> bool {
+        self.scroll_axis_by(id, Axis::Y, dy)
+    }
+
+    pub fn scroll_offset(&self, id: NodeId) -> f32 {
+        self.state(id).map_or(0.0, |s| s.scroller(Axis::Y).position())
+    }
+
+    pub fn scroll_offset_x(&self, id: NodeId) -> f32 {
+        self.state(id).map_or(0.0, |s| s.scroller(Axis::X).position())
+    }
+
+    /// Jumps, along each axis, the innermost scroll area under a logical point that can move
+    /// that way.
+    pub fn scroll_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let mut moved = false;
+        for (axis, d) in [(Axis::X, dx), (Axis::Y, dy)] {
+            if d != 0.0 {
+                let areas = self.scroll_areas_at(x, y, axis);
+                moved |= areas.into_iter().any(|id| self.scroll_axis_by(id, axis, d));
+            }
+        }
+        moved
+    }
+
+    /// The scroll areas under a logical point that scroll `axis`, innermost first.
+    fn scroll_areas_at(&self, x: f32, y: f32, axis: Axis) -> Vec<NodeId> {
+        self.hits(x, y).into_iter().map(|(id, _)| id).filter(|&id| self.node(id).scroll.as_ref().is_some_and(|s| s.axes.has(axis))).collect()
+    }
+
+    /// Whether it can still move by `d` along `axis`.
+    fn can_move(&self, id: NodeId, axis: Axis, d: f32) -> bool {
+        let Some(s) = self.state(id).map(|s| s.scroller(axis)) else { return false };
+        if d > 0.0 { s.position() < s.max() - 0.01 } else { s.position() > 0.01 }
+    }
+
+    /// Its content moved: what it shows is repainted, its scrollbars with it. Nothing is placed
+    /// again: painting places its content from its offsets.
+    pub(super) fn scrolled(&mut self, id: NodeId) {
+        if let Some(state) = self.state_mut(id) {
+            state.update_pinned();
+            state.shown = state.offset();
+        }
+        // Rows of a list in it may come near the view.
+        self.bands_dirty = !self.lists.is_empty();
+        if let Some(p) = self.placed_of(id) {
+            self.damage_viewport(id, &p);
+        }
+        self.views_dirty = !self.watched.is_empty();
+        // What comes into view may never have been drawn.
+        self.raster_pending = true;
+        if self.node(id).has_layers {
+            self.layers_dirty = true;
+        }
+    }
+
+    fn track(&mut self, id: NodeId) {
+        if let Some(state) = self.state_mut(id) {
+            state.update_pinned();
+        }
+        let animating = self.state(id).is_some_and(ScrollState::animating);
+        if animating && !self.animating.contains(&id) {
+            self.animating.push(id);
+        } else if !animating {
+            self.animating.retain(|a| *a != id);
+        }
+    }
+
+    /// Touchpad fingers push by `dx`, `dy` at `time` (the compositor's ms). Each axis attaches
+    /// to an area at its first push that way (see the module's doc); past that area's edges the
+    /// push meets the rubber band.
+    pub fn scroll_finger(&mut self, x: f32, y: f32, dx: f32, dy: f32, time: u32) {
+        for (axis, d) in [(Axis::X, dx), (Axis::Y, dy)] {
+            if d == 0.0 {
+                continue;
+            }
+            let attached = self.gesture.on[axis.index()].filter(|&id| self.is_alive(id));
+            let target = attached.or_else(|| {
+                let areas = self.scroll_areas_at(x, y, axis);
+                areas.iter().copied().find(|&id| self.can_move(id, axis, d)).or(areas.first().copied())
+            });
+            let Some(id) = target else { continue };
+            self.gesture.on[axis.index()] = Some(id);
+            if let Some(s) = self.scroller_mut(id, axis) {
+                s.drag(d, time);
+                self.track(id);
+                self.scrolled(id);
+            }
+        }
+    }
+
+    /// The fingers lift: what the gesture moved flings, or springs back if stretched.
+    pub fn scroll_finger_end(&mut self, time: u32, now: Instant) {
+        let gesture = std::mem::take(&mut self.gesture);
+        for axis in Axis::BOTH {
+            if let Some(id) = gesture.on[axis.index()]
+                && let Some(s) = self.scroller_mut(id, axis)
+            {
+                s.release(time, now);
+                self.track(id);
+            }
+        }
+    }
+
+    /// A wheel's `dx`, `dy`: along each axis, the innermost scroll area under the point that can
+    /// move that way glides.
+    pub fn scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant) -> bool {
+        let mut moved = false;
+        for (axis, d) in [(Axis::X, dx), (Axis::Y, dy)] {
+            if d == 0.0 {
+                continue;
+            }
+            for id in self.scroll_areas_at(x, y, axis) {
+                if self.scroller_mut(id, axis).is_some_and(|s| s.wheel(d, now)) {
+                    self.track(id);
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Fingers touch the touchpad: whatever coasts or bounces stops where it shows.
+    pub fn scroll_hold(&mut self, now: Instant) {
+        for id in std::mem::take(&mut self.animating) {
+            if let Some(state) = self.state_mut(id) {
+                for axis in Axis::BOTH {
+                    state.scroller_mut(axis).hold(now);
+                }
+                self.held.push(id);
+                self.scrolled(id);
+            }
+        }
+    }
+
+    /// The fingers lift without having scrolled: what was caught stretched springs back.
+    pub fn scroll_hold_end(&mut self, now: Instant) {
+        for id in std::mem::take(&mut self.held) {
+            if self.gesture.on.contains(&Some(id)) {
+                continue;
+            }
+            if let Some(state) = self.state_mut(id) {
+                for axis in Axis::BOTH {
+                    state.scroller_mut(axis).hold_end(now);
+                }
+                self.track(id);
+            }
+        }
+    }
+
+    /// Whether any scroll area moves on its own: frames are wanted until none does.
+    pub fn animating(&self) -> bool {
+        !self.animating.is_empty()
+    }
+
+    /// Moves what animates to where it is at `now`; those that come to rest stop asking.
+    pub fn tick(&mut self, now: Instant) {
+        for id in self.animating.clone() {
+            let Some(state) = self.state_mut(id) else {
+                self.animating.retain(|a| *a != id);
+                continue;
+            };
+            let mut moved = false;
+            for axis in Axis::BOTH {
+                moved |= state.scroller_mut(axis).tick(now);
+            }
+            if moved {
+                self.scrolled(id);
+            }
+            self.track(id);
+        }
+    }
+
+    pub(super) fn forget_scroll_area(&mut self, id: NodeId) {
+        self.animating.retain(|a| *a != id);
+        self.held.retain(|a| *a != id);
+        for on in &mut self.gesture.on {
+            if *on == Some(id) {
+                *on = None;
+            }
+        }
+        if self.bar_drag.is_some_and(|d| d.id == id) {
+            self.bar_drag = None;
+        }
+        if self.bar_hover.is_some_and(|(h, _)| h == id) {
+            self.bar_hover = None;
+        }
+    }
+
+    // Scrollbars.
+
+    /// The scrollbar under a logical point: its area, its axis, and whether the point is on the
+    /// thumb (rather than the rest of the track).
+    fn bar_at(&self, x: f32, y: f32) -> Option<(NodeId, Axis, bool)> {
+        for (id, bounds) in self.hits(x, y) {
+            let Some(state) = self.node(id).scroll.as_deref() else { continue };
+            for axis in Axis::BOTH {
+                if let Some((track, thumb)) = bar(bounds, state, axis)
+                    && track.contains(x, y)
+                {
+                    let p = coord(axis, x, y);
+                    let (start, len) = match axis {
+                        Axis::X => (thumb.x, thumb.w),
+                        Axis::Y => (thumb.y, thumb.h),
+                    };
+                    return Some((id, axis, p >= start && p < start + len));
+                }
+            }
+        }
+        None
+    }
+
+    fn set_bar_hot(&mut self, id: NodeId, axis: Axis, hot: bool) {
+        if self.state(id).is_some_and(|s| s.hot[axis.index()] != hot) {
+            self.repaint(id, |ui| {
+                if let Some(state) = ui.state_mut(id) {
+                    state.hot[axis.index()] = hot;
+                }
+            });
+        }
+    }
+
+    /// A press on a scrollbar: the thumb is grabbed, or the track glides a page toward the
+    /// press. Returns whether it was on one (and so goes to nothing under it).
+    pub(super) fn press_bar(&mut self, x: f32, y: f32, now: Instant) -> bool {
+        let Some((id, axis, on_thumb)) = self.bar_at(x, y) else { return false };
+        let b = self.bounds(id);
+        let Some((_, thumb)) = self.state(id).and_then(|s| bar(b, s, axis)) else { return false };
+        let thumb_start = coord(axis, thumb.x, thumb.y);
+        if on_thumb {
+            if let Some(s) = self.scroller_mut(id, axis) {
+                let at = s.position().clamp(0.0, s.max());
+                s.jump(at - s.position());
+            }
+            self.track(id);
+            self.bar_drag = Some(BarDrag { id, axis, grab: coord(axis, x, y) - thumb_start });
+            self.set_bar_hot(id, axis, true);
+        } else {
+            let viewport = coord(axis, b.w, b.h);
+            let toward = if coord(axis, x, y) < thumb_start { -1.0 } else { 1.0 };
+            if self.scroller_mut(id, axis).is_some_and(|s| s.wheel(toward * viewport * PAGE, now)) {
+                self.track(id);
+            }
+        }
+        true
+    }
+
+    /// The pointer moved: a grabbed thumb follows it; a scrollbar under it widens.
+    pub(super) fn move_bar(&mut self, x: f32, y: f32) -> bool {
+        if let Some(BarDrag { id, axis, grab }) = self.bar_drag {
+            let b = self.bounds(id);
+            let Some(state) = self.state(id) else { return true };
+            let Some((track, thumb)) = bar(b, state, axis) else { return true };
+            let (track_start, track_len) = match axis {
+                Axis::X => (track.x, track.w),
+                Axis::Y => (track.y, track.h),
+            };
+            let thumb_len = coord(axis, thumb.w, thumb.h);
+            let (content, len) = along(axis, state.content, (b.w, b.h));
+            let room = (track_len - thumb_len).max(1.0);
+            let target = (coord(axis, x, y) - grab - track_start) / room * (content - len);
+            if let Some(s) = self.scroller_mut(id, axis) {
+                let target = target.clamp(0.0, s.max());
+                if s.jump(target - s.position()) {
+                    self.scrolled(id);
+                }
+            }
+            return true;
+        }
+        let over = self.bar_at(x, y).map(|(id, axis, _)| (id, axis));
+        if over != self.bar_hover {
+            if let Some((id, axis)) = self.bar_hover.take() {
+                self.set_bar_hot(id, axis, false);
+            }
+            if let Some((id, axis)) = over {
+                self.set_bar_hot(id, axis, true);
+            }
+            self.bar_hover = over;
+        }
+        over.is_some()
+    }
+
+    /// The button released: a grabbed thumb is let go. Returns whether one was.
+    pub(super) fn release_bar(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = self.bar_drag.take() else { return false };
+        let still_over = self.bar_at(x, y).is_some_and(|(id, axis, _)| (id, axis) == (drag.id, drag.axis));
+        if !still_over {
+            self.set_bar_hot(drag.id, drag.axis, false);
+            self.bar_hover = None;
+        } else {
+            self.bar_hover = Some((drag.id, drag.axis));
+        }
+        true
+    }
+
+    pub(super) fn leave_bar(&mut self) {
+        if self.bar_drag.is_none()
+            && let Some((id, axis)) = self.bar_hover.take()
+        {
+            self.set_bar_hot(id, axis, false);
+        }
+    }
+}

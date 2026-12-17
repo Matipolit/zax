@@ -1,0 +1,3162 @@
+//! The retained tree under the views: nodes with parents and children, laid out by Taffy, each
+//! knowing what it paints and which pixels that touches.
+//!
+//! A node keeps where it is relative to its parent, and the bounds of its whole subtree relative
+//! to itself. Where it is in the window, its clip and its opacity are worked out while walking
+//! down the tree, so painting and hit-testing skip every subtree outside the damage or away from
+//! the pointer, and a parent that moves carries its subtree along without visiting it.
+//!
+//! Every change has a class. A paint change (colors, visibility, a spinner's step) damages the
+//! node where it is. A layout change (text, font size, style) marks the node and its ancestors
+//! dirty; the next layout pass runs Taffy, then goes down only along dirty paths and into nodes
+//! whose size changed: a node that only moved is damaged where it was and where it is, as a
+//! whole, and not entered. Scrolling changes a scroll area's offset and damages its viewport;
+//! nothing is placed again. A setter that changes nothing damages nothing.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
+
+use taffy::{AvailableSpace, TaffyTree};
+
+use crate::damage::Region;
+use crate::geom::{LRect, Rect};
+use crate::reactive::{Scope, Signal};
+use crate::render::{Batch, Instance};
+
+mod layers;
+mod lists;
+mod scrolling;
+
+use layers::LayerState;
+use lists::ListState;
+pub use scrolling::{Axes, Axis};
+use scrolling::{BarDrag, Gesture, ScrollState};
+use crate::text::{TextBlock, TextSystem};
+
+pub use taffy::Style;
+
+/// Straight RGBA, sRGB-encoded, 0..1.
+pub type Color = [f32; 4];
+
+/// A color from `0xRRGGBB`.
+pub fn rgb(hex: u32) -> Color {
+    let c = |s: u32| ((hex >> s) & 0xff) as f32 / 255.0;
+    [c(16), c(8), c(0), 1.0]
+}
+
+pub(crate) type Handler = Rc<RefCell<dyn FnMut()>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    index: u32,
+    generation: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoxStyle {
+    pub background: Option<Color>,
+    /// Drawn only; it takes no layout space.
+    pub border: f32,
+    pub border_color: Color,
+    pub radius: f32,
+}
+
+struct TextNode {
+    text: String,
+    size: f32,
+    color: Color,
+    block: Option<TextBlock>,
+    /// Its width unbroken, physical pixels: a box at least this wide doesn't wrap it.
+    natural: f32,
+    /// The glyphs on screen (relative to its text origin) while its new text waits for the next
+    /// layout pass: that pass damages only where the two differ.
+    painted: Option<Vec<Instance>>,
+}
+
+/// What a text's glyphs cover, physical pixels relative to its text origin: exact once its glyph
+/// quads are made; before, its layout box with an em around it. That holds the ink of any text but
+/// marks stacked more than an em past their line, which can show a scroll step late at the edge
+/// of a view: a text whose estimate reaches into view gets its quads, and then its real ink.
+fn text_ink(t: &TextNode, scale: f32) -> Rect {
+    match &t.block {
+        None => Rect::EMPTY,
+        Some(b) if b.rasterized => b.ink,
+        Some(b) => {
+            let m = (t.size * scale).ceil() as i32;
+            Rect::new(-m, -m, b.size.0.ceil() as i32 + 2 * m, b.size.1.ceil() as i32 + 2 * m)
+        }
+    }
+}
+
+enum Kind {
+    Box,
+    Text(Box<TextNode>),
+    Spinner { step: u32, color: Color },
+}
+
+struct Node {
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+    taffy: taffy::NodeId,
+    kind: Kind,
+    /// Background, border and corners: any node can have them, painted under what it holds.
+    decor: BoxStyle,
+    /// Its padding and layout border (left, top, right, bottom): where its content starts.
+    inset: [f32; 4],
+    /// Its own visibility; `shown` also needs every ancestor's.
+    visible: bool,
+    shown: bool,
+    shown_signal: Option<Signal<bool>>,
+    /// Where Taffy put it within its parent's content, and its size, logical, as last placed.
+    loc: (f32, f32),
+    size: (f32, f32),
+    /// Moved by this much, logical, without taking layout space; and the move last placed (a
+    /// layer's in whole logical pixels).
+    offset: (f32, f32),
+    placed_offset: (f32, f32),
+    /// Its own opacity, multiplied into what it holds.
+    opacity: f32,
+    /// Set when it's the root of a layer.
+    layer: Option<Box<LayerState>>,
+    placed: bool,
+    /// Its own content changed (text, inset, scale): prepared and repainted on the next pass.
+    content_dirty: bool,
+    /// It or something under it changed since the last pass: the pass goes down to it.
+    dirty: bool,
+    /// What it and everything under it may paint or take the pointer in, logical, relative to
+    /// its top-left; layers under it are left out (they paint elsewhere). A scroll area's is its
+    /// own box: what it holds is clipped to it.
+    sub: LRect,
+    /// A layer is somewhere under it.
+    has_layers: bool,
+    /// Scratch for one pass over a set of nodes (`Ui::epoch` marks those in the set).
+    mark: u32,
+    /// Whether any of it showed within its scroll areas and the window, as last looked
+    /// (only for nodes with a `shown_signal`).
+    in_view: bool,
+    /// Set when it's a list (see `lists.rs`).
+    list: Option<Box<ListState>>,
+    /// In a list: the root it is laid out under, and where the list stacked it (logical, within
+    /// the list's content).
+    wrapper: Option<taffy::NodeId>,
+    stack: (f32, f32),
+    /// The height it was stacked with: its own if it was laid out, else its list's estimate.
+    row_h: f32,
+    /// In a list: laid out (it was near the view). A row never laid out has no layout, no
+    /// glyphs, is not placed and paints nothing.
+    row_laid: bool,
+    /// Its height was known once (laid out, then dropped at a new width): that, not the list's
+    /// estimate, is where it is stacked until laid out again.
+    row_known: bool,
+    on_click: Option<(Handler, Scope)>,
+    hover: Option<Signal<bool>>,
+    pressed: Option<Signal<bool>>,
+    focus: Option<Signal<bool>>,
+    scroll: Option<Box<ScrollState>>,
+}
+
+/// Where a parent places its children: its content's origin (logical, in the window), the
+/// surface they paint into and its origin (logical, in the window), the clip (physical, in the
+/// surface), the opacity so far, and what of the window the pointer can reach there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ctx {
+    origin: (f32, f32),
+    surface: Option<NodeId>,
+    surface_origin: (f32, f32),
+    clip: Option<Rect>,
+    alpha: f32,
+    reach: Option<LRect>,
+}
+
+/// A node where it is: its box in the window and in its surface, and what it paints with.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    bounds: LRect,
+    local: LRect,
+    surface: Option<NodeId>,
+    surface_origin: (f32, f32),
+    clip: Option<Rect>,
+    alpha: f32,
+    reach: Option<LRect>,
+}
+
+/// How many nodes the last passes visited, for measuring and tests: placed by a layout pass,
+/// moved whole without being entered, painted (passed the damage test), and tested for the
+/// pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Visits {
+    pub placed: usize,
+    pub moved: usize,
+    pub painted: usize,
+    pub hit: usize,
+    /// List children laid out on their own.
+    pub rows: usize,
+    /// Texts whose glyph quads were made on coming into view.
+    pub rasterized: usize,
+}
+
+/// How many pixels beyond its rectangle a primitive may paint: none. Every quad is drawn as its
+/// own whole-pixel rectangle (anti-aliasing fades within it), so its rectangle is exactly what it
+/// can touch, and damage needs no margin.
+const AA: i32 = 0;
+/// Spinner dots, and the part of its box each dot's diameter takes.
+const DOTS: u32 = 8;
+const DOT: f32 = 0.22;
+/// At or under this opacity, a node and what it holds paint nothing.
+const INVISIBLE: f32 = 0.002;
+
+pub struct Ui {
+    nodes: Vec<(u32, Option<Node>)>,
+    free: Vec<u32>,
+    taffy: TaffyTree<NodeId>,
+    /// The window's own Taffy node, sized to it, holding the root.
+    window: taffy::NodeId,
+    root: Option<NodeId>,
+    scale: f32,
+    /// Physical pixels.
+    size: (u32, u32),
+    pub background: Color,
+    damage: Region,
+    pub text: TextSystem,
+    layout_dirty: bool,
+    /// A layer's place, opacity or crop may have changed without a layout pass (a scroll, a fade).
+    layers_dirty: bool,
+    /// The layers' roots, in no order.
+    layer_ids: Vec<NodeId>,
+    hovered: Option<NodeId>,
+    pressed: Option<NodeId>,
+    focused: Option<NodeId>,
+    /// Scroll areas moving on their own.
+    animating: Vec<NodeId>,
+    /// The scroll areas a touchpad gesture is attached to.
+    gesture: Gesture,
+    /// Scroll areas a hold caught.
+    held: Vec<NodeId>,
+    /// Layers removed since the run loop last looked.
+    removed_layers: Vec<NodeId>,
+    /// A scrollbar thumb being dragged, and the scrollbar under the pointer.
+    bar_drag: Option<BarDrag>,
+    bar_hover: Option<(NodeId, Axis)>,
+    visits: Cell<Visits>,
+    /// Counts passes that mark nodes (see `Node::mark`).
+    epoch: u32,
+    /// The lists, in no order.
+    lists: Vec<NodeId>,
+    /// Nodes with a `shown_signal`, and whether what is in view may have changed for them.
+    watched: Vec<NodeId>,
+    views_dirty: bool,
+    /// Some text may lack glyph quads it now needs: in view, or come into view.
+    raster_pending: bool,
+    /// A scroll moved: rows of a list may have come near the view.
+    bands_dirty: bool,
+}
+
+impl Ui {
+    pub fn new(scale: f32, size: (u32, u32)) -> Ui {
+        let mut taffy = TaffyTree::new();
+        // Edges are snapped to pixels when painted; Taffy's own rounding to whole logical pixels
+        // could make a text box narrower than its text and wrap it.
+        taffy.disable_rounding();
+        let window = taffy.new_leaf(Style::default()).unwrap();
+        let mut ui = Ui {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            taffy,
+            window,
+            root: None,
+            scale,
+            size,
+            background: rgb(0),
+            damage: Region::new(),
+            text: TextSystem::new(),
+            layout_dirty: true,
+            layers_dirty: false,
+            layer_ids: Vec::new(),
+            hovered: None,
+            pressed: None,
+            focused: None,
+            animating: Vec::new(),
+            gesture: Gesture::default(),
+            held: Vec::new(),
+            bar_drag: None,
+            bar_hover: None,
+            removed_layers: Vec::new(),
+            visits: Cell::new(Visits::default()),
+            epoch: 0,
+            lists: Vec::new(),
+            watched: Vec::new(),
+            views_dirty: false,
+            raster_pending: false,
+            bands_dirty: false,
+        };
+        ui.size_window();
+        ui
+    }
+
+    fn size_window(&mut self) {
+        let (w, h) = self.logical_size();
+        let style = Style {
+            size: taffy::Size { width: taffy::Dimension::length(w), height: taffy::Dimension::length(h) },
+            flex_direction: taffy::FlexDirection::Column,
+            ..Style::default()
+        };
+        self.taffy.set_style(self.window, style).unwrap();
+        self.layout_dirty = true;
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The window's size in logical pixels.
+    pub fn logical_size(&self) -> (f32, f32) {
+        (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale)
+    }
+
+    pub fn physical_size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// A new size or scale: everything is laid out and painted anew, the whole window damaged.
+    pub fn resize(&mut self, scale: f32, size: (u32, u32)) {
+        let rescaled = scale != self.scale;
+        self.scale = scale;
+        self.size = size;
+        let ids: Vec<NodeId> = self.ids().collect();
+        for id in ids {
+            let node = self.node_mut(id);
+            node.content_dirty = true;
+            node.dirty = true;
+            if rescaled && let Kind::Text(t) = &mut node.kind {
+                t.block = None;
+                let tn = node.taffy;
+                self.taffy.mark_dirty(tn).unwrap();
+            }
+        }
+        for l in self.lists.clone() {
+            self.relayout_list(l);
+        }
+        self.size_window();
+        self.layers_dirty = true;
+        self.views_dirty = true;
+        self.raster_pending = true;
+        self.damage_all();
+    }
+
+    pub fn damage_all(&mut self) {
+        self.damage.clear();
+        self.damage.add(Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32));
+        self.damage_all_layers();
+    }
+
+    /// Damage in the surface `surface` (a layer's root, or the window's).
+    fn damage_in(&mut self, surface: Option<NodeId>, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        match surface.and_then(|l| self.get(l).is_some().then_some(l)) {
+            Some(l) => {
+                if let Some(state) = self.node_mut(l).layer.as_deref_mut() {
+                    state.damage.add(r);
+                }
+            }
+            None => self.damage.add(r),
+        }
+    }
+
+    pub fn has_damage(&self) -> bool {
+        !self.damage.is_empty()
+    }
+
+    pub fn needs_layout(&self) -> bool {
+        self.layout_dirty
+    }
+
+    /// The damage since the last call, within the window.
+    pub fn take_damage(&mut self) -> Region {
+        let mut d = std::mem::take(&mut self.damage);
+        d.clip(Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32));
+        d
+    }
+
+    /// The visits counted since the last call.
+    pub fn take_visits(&self) -> Visits {
+        self.visits.take()
+    }
+
+    fn count(&self, f: impl FnOnce(&mut Visits)) {
+        let mut v = self.visits.get();
+        f(&mut v);
+        self.visits.set(v);
+    }
+
+    // Nodes.
+
+    fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.iter().enumerate().filter(|(_, (_, n))| n.is_some()).map(|(i, (g, _))| NodeId { index: i as u32, generation: *g })
+    }
+
+    fn get(&self, id: NodeId) -> Option<&Node> {
+        match self.nodes.get(id.index as usize) {
+            Some((g, Some(n))) if *g == id.generation => Some(n),
+            _ => None,
+        }
+    }
+
+    fn node(&self, id: NodeId) -> &Node {
+        self.get(id).expect("a live node")
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        match self.nodes.get_mut(id.index as usize) {
+            Some((g, Some(n))) if *g == id.generation => n,
+            _ => panic!("{id:?} is not a live node"),
+        }
+    }
+
+    pub fn is_alive(&self, id: NodeId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn insert(&mut self, kind: Kind, style: Style) -> NodeId {
+        let id = match self.free.pop() {
+            Some(index) => NodeId { index, generation: self.nodes[index as usize].0 + 1 },
+            None => {
+                self.nodes.push((0, None));
+                NodeId { index: self.nodes.len() as u32 - 1, generation: 0 }
+            }
+        };
+        let taffy = match kind {
+            Kind::Text(_) => self.taffy.new_leaf_with_context(style, id).unwrap(),
+            _ => self.taffy.new_leaf(style).unwrap(),
+        };
+        let node = Node {
+            parent: None,
+            children: Vec::new(),
+            taffy,
+            kind,
+            decor: BoxStyle::default(),
+            inset: [0.0; 4],
+            visible: true,
+            shown: true,
+            shown_signal: None,
+            loc: (0.0, 0.0),
+            size: (0.0, 0.0),
+            offset: (0.0, 0.0),
+            placed_offset: (0.0, 0.0),
+            opacity: 1.0,
+            layer: None,
+            placed: false,
+            content_dirty: true,
+            dirty: true,
+            sub: LRect::default(),
+            has_layers: false,
+            mark: 0,
+            in_view: true,
+            list: None,
+            wrapper: None,
+            stack: (0.0, 0.0),
+            row_h: 0.0,
+            row_laid: false,
+            row_known: false,
+            on_click: None,
+            hover: None,
+            pressed: None,
+            focus: None,
+            scroll: None,
+        };
+        self.nodes[id.index as usize] = (id.generation, Some(node));
+        self.layout_dirty = true;
+        id
+    }
+
+    pub fn new_box(&mut self, style: BoxStyle, layout: Style) -> NodeId {
+        let id = self.insert(Kind::Box, layout);
+        self.node_mut(id).decor = style;
+        id
+    }
+
+    pub fn new_text(&mut self, text: &str, size: f32, color: Color) -> NodeId {
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), size, color, block: None, natural: 0.0, painted: None })), Style::default())
+    }
+
+    pub fn new_spinner(&mut self, color: Color, layout: Style) -> NodeId {
+        self.insert(Kind::Spinner { step: 0, color }, layout)
+    }
+
+    /// Marks it and its ancestors: the next layout pass goes down to it.
+    fn mark_dirty(&mut self, id: NodeId) {
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            let Some(n) = self.get(c) else { break };
+            if n.dirty && c != id {
+                break;
+            }
+            let n = self.node_mut(c);
+            n.dirty = true;
+            let (parent, in_list) = (n.parent, n.wrapper.is_some());
+            if in_list
+                && let Some(p) = parent
+                && let Some(state) = self.node_mut(p).list.as_deref_mut()
+            {
+                state.dirty_rows.push(c);
+            }
+            cur = parent;
+        }
+        self.layout_dirty = true;
+    }
+
+    /// Marks its ancestors: the next layout pass looks at where it is, without entering it.
+    fn mark_parent_dirty(&mut self, id: NodeId) {
+        match self.node(id).parent {
+            Some(p) => self.mark_dirty(p),
+            None => self.layout_dirty = true,
+        }
+    }
+
+    /// Makes `id` the window's content.
+    pub fn set_root(&mut self, id: NodeId) {
+        // It fills the window's height (so a child can grow into what's left), and may be
+        // shorter than its content: what doesn't fit is below the window.
+        self.update_style(id, |s| {
+            s.flex_grow = 1.0;
+            s.min_size.height = taffy::LengthPercentageAuto::length(0.0);
+        });
+        self.root = Some(id);
+        let t = self.node(id).taffy;
+        self.taffy.set_children(self.window, &[t]).unwrap();
+        self.update_shown(id, true);
+        self.mark_dirty(id);
+        self.layers_dirty = true;
+    }
+
+    /// `children` become `parent`'s, in this order; children it had before and doesn't keep
+    /// are detached, not removed.
+    pub fn set_children(&mut self, parent: NodeId, children: &[NodeId]) {
+        let n = self.node(parent).children.len();
+        self.splice_children(parent, 0..n, children);
+    }
+
+    /// `new` take the place of `parent`'s children in `range`; those it replaces and doesn't keep
+    /// are detached, not removed. The rest stay as they are: inserting a row into a long list
+    /// touches the row, not the list.
+    pub fn splice_children(&mut self, parent: NodeId, range: std::ops::Range<usize>, new: &[NodeId]) {
+        let old: Vec<NodeId> = self.node(parent).children[range.clone()].to_vec();
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
+        for &c in new {
+            self.node_mut(c).mark = epoch;
+        }
+        for &c in &old {
+            if self.get(c).is_some_and(|n| n.mark != epoch) {
+                self.damage_sub_now(c);
+                self.node_mut(c).parent = None;
+                self.unwrap_list_child(c);
+            }
+        }
+        if self.node(parent).scroll.is_some() {
+            // A scroll area's content keeps its height instead of shrinking to the area's.
+            for &c in new {
+                self.update_style(c, |s| s.flex_shrink = 0.0);
+            }
+        }
+        let parent_taffy = self.node(parent).taffy;
+        let whole = range.start == 0 && range.end == self.node(parent).children.len();
+        if self.node(parent).list.is_some() {
+            // A list lays out each child on its own, under a wrapper: it stays a leaf to Taffy.
+            for &c in new {
+                self.wrap_list_child(c);
+            }
+            let state = self.node_mut(parent).list.as_deref_mut().unwrap();
+            state.restack_from = state.restack_from.min(range.start);
+            state.dirty_rows.extend_from_slice(new);
+            self.taffy.mark_dirty(parent_taffy).unwrap();
+        } else if whole {
+            let taffy_children: Vec<taffy::NodeId> = new.iter().map(|c| self.node(*c).taffy).collect();
+            self.taffy.set_children(parent_taffy, &taffy_children).unwrap();
+        } else {
+            self.taffy.remove_children_range(parent_taffy, range.clone()).unwrap();
+            for (i, &c) in new.iter().enumerate() {
+                let t = self.node(c).taffy;
+                self.taffy.insert_child_at_index(parent_taffy, range.start + i, t).unwrap();
+            }
+        }
+        self.node_mut(parent).children.splice(range, new.iter().copied());
+        let shown = self.node(parent).shown;
+        for &c in new {
+            let node = self.node_mut(c);
+            if node.parent != Some(parent) {
+                // Somewhere new: placed (and painted) there as a whole.
+                node.parent = Some(parent);
+                node.placed = false;
+            }
+            self.update_shown(c, shown);
+        }
+        self.mark_dirty(parent);
+        self.layers_dirty = true;
+    }
+
+    /// Removes `id` and everything under it, damaging where they were.
+    pub fn remove(&mut self, id: NodeId) {
+        if !self.is_alive(id) {
+            return;
+        }
+        self.damage_sub_now(id);
+        if let Some(p) = self.node(id).parent
+            && self.is_alive(p)
+        {
+            let at = self.node(p).children.iter().position(|c| *c == id);
+            let parent = self.node_mut(p);
+            parent.children.retain(|c| *c != id);
+            // A list stacks what followed it again, from where it was.
+            if let (Some(state), Some(at)) = (parent.list.as_deref_mut(), at) {
+                state.restack_from = state.restack_from.min(at);
+            }
+            self.mark_dirty(p);
+        }
+        self.remove_subtree(id);
+        self.layout_dirty = true;
+        self.layers_dirty = true;
+    }
+
+    fn remove_subtree(&mut self, id: NodeId) {
+        let children = std::mem::take(&mut self.node_mut(id).children);
+        for c in children {
+            self.remove_subtree(c);
+        }
+        self.unwrap_list_child(id);
+        let node = self.node(id);
+        let (t, layer, list) = (node.taffy, node.layer.is_some(), node.list.is_some());
+        if list {
+            self.lists.retain(|l| *l != id);
+        }
+        if self.node(id).shown_signal.is_some() {
+            self.watched.retain(|w| *w != id);
+        }
+        if layer {
+            self.removed_layers.push(id);
+            self.layer_ids.retain(|l| *l != id);
+        }
+        self.taffy.remove(t).unwrap();
+        self.forget_scroll_area(id);
+        for slot in [&mut self.hovered, &mut self.pressed, &mut self.focused] {
+            if *slot == Some(id) {
+                *slot = None;
+            }
+        }
+        self.nodes[id.index as usize].1 = None;
+        self.free.push(id.index);
+    }
+
+    // Where things are.
+
+    /// Where the root is placed from: the window's own origin.
+    fn root_ctx(&self) -> Ctx {
+        let o = self.taffy.layout(self.window).unwrap().location;
+        Ctx { origin: (o.x, o.y), surface: None, surface_origin: (0.0, 0.0), clip: None, alpha: 1.0, reach: None }
+    }
+
+    /// It, placed by a parent that places children as `ctx` says.
+    fn placed(&self, id: NodeId, ctx: &Ctx) -> Placed {
+        let n = self.node(id);
+        let bounds = LRect::new(ctx.origin.0 + n.loc.0 + n.placed_offset.0, ctx.origin.1 + n.loc.1 + n.placed_offset.1, n.size.0, n.size.1);
+        if n.layer.is_some() {
+            // A layer starts a surface of its own, at whole logical pixels: what's inside is
+            // placed within it, at full opacity; where it is, how opaque and what of it shows
+            // are its state, for the compositor.
+            let so = (bounds.x.round(), bounds.y.round());
+            let reach = self.layer_info(id).map(|i| if i.alpha > 0.0 { LRect::new(i.position.0 as f32, i.position.1 as f32, i.size.0 as f32, i.size.1 as f32) } else { LRect::default() });
+            Placed { bounds, local: bounds.translate(-so.0, -so.1), surface: Some(id), surface_origin: so, clip: None, alpha: 1.0, reach }
+        } else {
+            let local = bounds.translate(-ctx.surface_origin.0, -ctx.surface_origin.1);
+            Placed { bounds, local, surface: ctx.surface, surface_origin: ctx.surface_origin, clip: ctx.clip, alpha: ctx.alpha * n.opacity, reach: ctx.reach }
+        }
+    }
+
+    /// How it places its children, being where `p` says: a scroll area moves them by its offsets
+    /// and clips them to its box.
+    fn child_ctx(&self, id: NodeId, p: &Placed) -> Ctx {
+        self.child_ctx_at(id, p, false)
+    }
+
+    /// As `child_ctx`; `shown`: a scroll area's content where it was last placed or painted, not
+    /// where its offsets are now.
+    fn child_ctx_at(&self, id: NodeId, p: &Placed, shown: bool) -> Ctx {
+        let base = Ctx { origin: (p.bounds.x, p.bounds.y), surface: p.surface, surface_origin: p.surface_origin, clip: p.clip, alpha: p.alpha, reach: p.reach };
+        match self.node(id).scroll.as_deref() {
+            Some(state) => {
+                let viewport = p.local.snap(self.scale);
+                let (ox, oy) = if shown { state.shown } else { state.offset() };
+                Ctx {
+                    origin: (p.bounds.x - ox, p.bounds.y - oy),
+                    clip: Some(p.clip.map_or(viewport, |c| c.intersect(&viewport))),
+                    reach: Some(p.reach.map_or(p.bounds, |r| r.intersect(&p.bounds))),
+                    ..base
+                }
+            }
+            None => base,
+        }
+    }
+
+    /// How its parent places it, from the root down; `None` if it isn't in the window's tree.
+    fn ctx_of(&self, id: NodeId) -> Option<Ctx> {
+        let mut chain = Vec::new();
+        let mut top = id;
+        while let Some(p) = self.node(top).parent {
+            chain.push(p);
+            top = p;
+        }
+        if Some(top) != self.root {
+            return None;
+        }
+        let mut ctx = self.root_ctx();
+        for &a in chain.iter().rev() {
+            let p = self.placed(a, &ctx);
+            ctx = self.child_ctx(a, &p);
+        }
+        Some(ctx)
+    }
+
+    /// Where it is now, if it was laid out and is in the window's tree.
+    fn placed_of(&self, id: NodeId) -> Option<Placed> {
+        if !self.get(id)?.placed {
+            return None;
+        }
+        let ctx = self.ctx_of(id)?;
+        Some(self.placed(id, &ctx))
+    }
+
+    /// Where its glyphs start, physical pixels in its surface: inside its padding.
+    fn text_origin(n: &Node, p: &Placed, scale: f32) -> (i32, i32) {
+        let [left, top, ..] = n.inset;
+        (((p.local.x + left) * scale).round() as i32, ((p.local.y + top) * scale).round() as i32)
+    }
+
+    /// The pixels it paints itself, placed as `p` says: exactly what `emit` can touch.
+    fn own_extent(&self, id: NodeId, p: &Placed) -> Rect {
+        let n = self.node(id);
+        let text = match &n.kind {
+            Kind::Text(t) => text_ink(t, self.scale),
+            _ => Rect::EMPTY,
+        };
+        self.extent_with(id, p, text)
+    }
+
+    /// The pixels it paints itself, placed as `p` says, its glyphs covering `ink` (relative to its
+    /// text origin).
+    fn extent_with(&self, id: NodeId, p: &Placed, ink: Rect) -> Rect {
+        if p.alpha <= INVISIBLE {
+            return Rect::EMPTY;
+        }
+        let n = self.node(id);
+        let scale = self.scale;
+        let r = p.local.snap(scale);
+        let d = &n.decor;
+        let mut e = if d.background.is_some() || d.border > 0.0 || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
+        let ink = ink.outset(AA);
+        if !ink.is_empty() {
+            let (ox, oy) = Self::text_origin(n, p, scale);
+            e = e.union(&Rect { x0: ink.x0 + ox, y0: ink.y0 + oy, x1: ink.x1 + ox, y1: ink.y1 + oy });
+        }
+        if let Some(state) = n.scroll.as_deref() {
+            for t in state.thumbs(p.local, scale).iter().flatten() {
+                e = e.union(&t.bounds());
+            }
+        }
+        if let Some(c) = p.clip {
+            e = e.intersect(&c);
+        }
+        e
+    }
+
+    /// Its own pixels where it is now, and their surface; `None` if it paints nowhere.
+    fn own_damage(&self, id: NodeId) -> Option<(Option<NodeId>, Rect)> {
+        let n = self.get(id)?;
+        if !n.shown {
+            return None;
+        }
+        let p = self.placed_of(id)?;
+        Some((p.surface, self.own_extent(id, &p)))
+    }
+
+    fn damage_own(&mut self, d: Option<(Option<NodeId>, Rect)>) {
+        if let Some((surface, r)) = d {
+            self.damage_in(surface, r);
+        }
+    }
+
+    /// Damages everything it and its subtree may paint, placed as `p` says.
+    fn damage_sub(&mut self, id: NodeId, p: &Placed) {
+        let n = self.node(id);
+        if !n.shown || !n.placed || n.layer.is_some() || p.alpha <= INVISIBLE {
+            return;
+        }
+        let mut r = n.sub.translate(p.local.x, p.local.y).cover(self.scale);
+        if let Some(c) = p.clip {
+            r = r.intersect(&c);
+        }
+        self.damage_in(p.surface, r);
+    }
+
+    fn damage_sub_now(&mut self, id: NodeId) {
+        if let Some(p) = self.placed_of(id) {
+            self.damage_sub(id, &p);
+        }
+    }
+
+    /// Damages a scroll area's box, placed as `p` says: what it shows moved.
+    fn damage_viewport(&mut self, id: NodeId, p: &Placed) {
+        if !self.node(id).shown || p.alpha <= INVISIBLE {
+            return;
+        }
+        let mut r = p.local.snap(self.scale);
+        if let Some(c) = p.clip {
+            r = r.intersect(&c);
+        }
+        self.damage_in(p.surface, r);
+    }
+
+    // Paint-class changes: the node repaints where it is.
+
+    /// Applies `change`, damaging its own pixels before and after.
+    fn repaint(&mut self, id: NodeId, change: impl FnOnce(&mut Ui)) {
+        let before = self.own_damage(id);
+        change(self);
+        if self.node(id).placed {
+            self.prepare(id);
+            if let Some(p) = self.placed_of(id) {
+                self.rasterize_if_in_view(id, &p);
+            }
+        }
+        let after = self.own_damage(id);
+        self.damage_own(before);
+        self.damage_own(after);
+    }
+
+    pub fn set_background(&mut self, id: NodeId, color: Option<Color>) {
+        if self.node(id).decor.background != color {
+            self.repaint(id, |ui| ui.node_mut(id).decor.background = color);
+        }
+    }
+
+    pub fn set_border(&mut self, id: NodeId, width: f32, color: Color) {
+        let decor = &self.node(id).decor;
+        if decor.border != width || decor.border_color != color {
+            self.repaint(id, |ui| {
+                let decor = &mut ui.node_mut(id).decor;
+                decor.border = width;
+                decor.border_color = color;
+            });
+        }
+    }
+
+    pub fn set_radius(&mut self, id: NodeId, radius: f32) {
+        if self.node(id).decor.radius != radius {
+            self.repaint(id, |ui| ui.node_mut(id).decor.radius = radius);
+        }
+    }
+
+    pub fn set_text_color(&mut self, id: NodeId, color: Color) {
+        if let Kind::Text(t) = &self.node(id).kind
+            && t.color != color
+        {
+            self.repaint(id, |ui| {
+                if let Kind::Text(t) = &mut ui.node_mut(id).kind {
+                    t.color = color;
+                    // The color is in the glyph quads: reshaping keeps the line breaks and the size.
+                    t.block = None;
+                }
+            });
+        }
+    }
+
+    pub fn set_spinner_step(&mut self, id: NodeId, step: u32) {
+        if let Kind::Spinner { step: s, .. } = &self.node(id).kind
+            && *s != step
+        {
+            self.repaint(id, |ui| {
+                if let Kind::Spinner { step: s, .. } = &mut ui.node_mut(id).kind {
+                    *s = step;
+                }
+            });
+        }
+    }
+
+    /// Hidden, it keeps its space; so do its descendants, hidden with it.
+    pub fn set_visible(&mut self, id: NodeId, visible: bool) {
+        if self.node(id).visible == visible {
+            return;
+        }
+        if !visible {
+            self.damage_sub_now(id);
+        }
+        self.node_mut(id).visible = visible;
+        let parent_shown = match self.node(id).parent {
+            Some(p) => self.node(p).shown,
+            None => true,
+        };
+        self.update_shown(id, parent_shown);
+        if visible {
+            self.damage_sub_now(id);
+            self.raster_pending = true;
+        }
+        let n = self.node(id);
+        if n.layer.is_some() || n.has_layers {
+            self.layers_dirty = true;
+        }
+    }
+
+    fn update_shown(&mut self, id: NodeId, parent_shown: bool) {
+        let node = self.node_mut(id);
+        let shown = parent_shown && node.visible;
+        if shown == node.shown {
+            return;
+        }
+        node.shown = shown;
+        let (signal, in_view) = (node.shown_signal, node.in_view);
+        if let Some(state) = node.layer.as_deref_mut() {
+            state.shown = shown;
+            state.changed = true;
+        }
+        if let Some(s) = signal {
+            s.set(shown && in_view);
+        }
+        for c in self.node(id).children.clone() {
+            self.update_shown(c, shown);
+        }
+    }
+
+    /// A signal that follows whether `id` shows: it and all its ancestors visible, and some of
+    /// it within its scroll areas and the window, not fully transparent. What runs only while
+    /// something shows (a spinner's timer) stops when it is scrolled away.
+    pub fn shown_signal(&mut self, id: NodeId) -> Signal<bool> {
+        if let Some(s) = self.node(id).shown_signal {
+            return s;
+        }
+        let n = self.node(id);
+        let s = crate::reactive::signal(n.shown && n.in_view);
+        self.node_mut(id).shown_signal = Some(s);
+        self.watched.push(id);
+        self.views_dirty = true;
+        s
+    }
+
+    /// Looks again at whether each watched node is in view, and tells its signal.
+    fn update_views(&mut self) {
+        self.views_dirty = false;
+        let window = Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32);
+        for id in self.watched.clone() {
+            if self.get(id).is_none() {
+                continue;
+            }
+            // Not placed (in a row of a list never laid out, say): not in view.
+            let in_view = self.placed_of(id).is_some_and(|p| {
+                let mut r = p.local.snap(self.scale);
+                if let Some(c) = p.clip {
+                    r = r.intersect(&c);
+                }
+                // In a layer: within its buffer, and the layer showing; else within the window.
+                let surface = match p.surface {
+                    Some(l) => self.layer_info(l).filter(|i| i.alpha > 0.0).map_or(Rect::EMPTY, |i| Rect::new(0, 0, i.buffer.0 as i32, i.buffer.1 as i32)),
+                    None => window,
+                };
+                p.alpha > INVISIBLE && !r.intersect(&surface).is_empty()
+            });
+            let n = self.node_mut(id);
+            if n.in_view != in_view {
+                n.in_view = in_view;
+                if let Some(s) = n.shown_signal {
+                    s.set(n.shown && in_view);
+                }
+            }
+        }
+    }
+
+    // Transform-class changes.
+
+    /// Moves it by `offset`, logical, without taking layout space: the next pass moves it whole.
+    pub fn set_offset(&mut self, id: NodeId, offset: (f32, f32)) {
+        if self.node(id).offset != offset {
+            self.node_mut(id).offset = offset;
+            // A list looks only at the rows it is told about.
+            if self.node(id).wrapper.is_some()
+                && let Some(p) = self.node(id).parent
+                && let Some(state) = self.node_mut(p).list.as_deref_mut()
+            {
+                state.touched.push(id);
+            }
+            self.mark_parent_dirty(id);
+        }
+    }
+
+    /// Its opacity, 0 to 1, multiplied into what it holds. Painting applies it: nothing is
+    /// placed again.
+    pub fn set_opacity(&mut self, id: NodeId, opacity: f32) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if self.node(id).opacity == opacity {
+            return;
+        }
+        self.damage_sub_now(id);
+        self.node_mut(id).opacity = opacity;
+        self.damage_sub_now(id);
+        self.views_dirty = true;
+        self.raster_pending = true;
+        let n = self.node(id);
+        if n.layer.is_some() || n.has_layers {
+            self.layers_dirty = true;
+        }
+    }
+
+    // Layout-class changes: the next layout pass finds out what moved.
+
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if let Kind::Text(t) = &self.node(id).kind
+            && t.text != text
+        {
+            let placed = self.node(id).placed;
+            if let Kind::Text(t) = &mut self.node_mut(id).kind {
+                t.text = text.to_owned();
+                // The glyphs on screen stay known until the next pass compares them with the new.
+                let old = t.block.take();
+                if placed && t.painted.is_none() {
+                    t.painted = old.map(|b| b.glyphs);
+                }
+            }
+            self.layout_changed(id);
+        }
+    }
+
+    pub fn set_font_size(&mut self, id: NodeId, size: f32) {
+        if let Kind::Text(t) = &self.node(id).kind
+            && t.size != size
+        {
+            let before = self.own_damage(id);
+            self.damage_own(before);
+            if let Kind::Text(t) = &mut self.node_mut(id).kind {
+                t.size = size;
+                t.block = None;
+            }
+            self.layout_changed(id);
+        }
+    }
+
+    /// Changes its Taffy style; nothing happens if it ends up the same.
+    pub fn update_style(&mut self, id: NodeId, f: impl FnOnce(&mut Style)) {
+        let t = self.node(id).taffy;
+        let mut style = self.taffy.style(t).unwrap().clone();
+        let before = style.clone();
+        f(&mut style);
+        if style != before {
+            self.taffy.set_style(t, style).unwrap();
+            self.layout_changed(id);
+        }
+    }
+
+    fn layout_changed(&mut self, id: NodeId) {
+        let node = self.node_mut(id);
+        node.content_dirty = true;
+        let t = node.taffy;
+        self.taffy.mark_dirty(t).unwrap();
+        self.mark_dirty(id);
+    }
+
+    // Layout.
+
+    /// Lays out what changed, if anything did, and damages every node that moved or whose
+    /// content changed. Returns whether it ran.
+    pub fn layout(&mut self) -> bool {
+        if !self.layout_dirty && self.bands_dirty {
+            self.bands_dirty = false;
+            if self.lists.iter().any(|&l| self.band_needs_rows(l)) {
+                self.layout_dirty = true;
+            }
+        }
+        if !self.layout_dirty {
+            if self.layers_dirty {
+                self.update_layers();
+            }
+            if self.views_dirty {
+                self.update_views();
+            }
+            if self.raster_pending {
+                self.rasterize_visible();
+            }
+            return false;
+        }
+        self.layout_dirty = false;
+        self.compute_layout();
+        if let Some(root) = self.root {
+            let ctx = self.root_ctx();
+            self.place(root, ctx, ctx);
+        }
+        self.update_layers();
+        if !self.watched.is_empty() {
+            self.update_views();
+        }
+        if self.raster_pending {
+            self.rasterize_visible();
+        }
+        #[cfg(test)]
+        self.check_placement();
+        true
+    }
+
+    /// Runs Taffy from `root` with `available` space, measuring texts and lists.
+    fn compute_from(&mut self, root: taffy::NodeId, available: taffy::Size<AvailableSpace>) {
+        let scale = self.scale;
+        let (nodes, text) = (&mut self.nodes, &mut self.text);
+        self.taffy
+            .compute_layout_with_measure(root, available, |inputs, _, context, style| {
+                taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |known, available| {
+                    let Some(id) = context else { return taffy::Size::ZERO };
+                    let Some((_, Some(node))) = nodes.get_mut(id.index as usize) else { return taffy::Size::ZERO };
+                    if let Some(list) = node.list.as_deref() {
+                        let given = match available.width {
+                            AvailableSpace::Definite(w) => Some(w),
+                            _ => None,
+                        };
+                        return taffy::Size { width: known.width.or(given).or(list.width).unwrap_or(0.0), height: known.height.unwrap_or(list.height) };
+                    }
+                    let Kind::Text(t) = &mut node.kind else { return taffy::Size::ZERO };
+                    measure_text(text, t, scale, known, available)
+                })
+            })
+            .unwrap();
+    }
+
+    /// Where it is within its parent, logical, from its Taffy `layout`: for a list's child, where
+    /// the list stacked it, inside the list's padding.
+    fn taffy_loc(&self, id: NodeId, layout: &taffy::Layout) -> (f32, f32) {
+        let n = self.node(id);
+        match n.parent {
+            Some(p) if n.wrapper.is_some() => {
+                let inset = self.node(p).inset;
+                (layout.location.x + n.stack.0 + inset[0], layout.location.y + n.stack.1 + inset[1])
+            }
+            _ => (layout.location.x, layout.location.y),
+        }
+    }
+
+    /// Places it, its parent placing children as `ctx` says now and as `old_ctx` said at the last
+    /// pass: takes Taffy's box, prepares its content, damages its own pixels if it moved or
+    /// changed, and goes on to its children.
+    fn place(&mut self, id: NodeId, ctx: Ctx, old_ctx: Ctx) {
+        self.count(|v| v.placed += 1);
+        let scale = self.scale;
+        let was_placed = self.node(id).placed;
+        let old = self.placed(id, &old_ctx);
+        // Glyphs still on screen from before a text change: the old pixels are theirs.
+        let painted = match &mut self.node_mut(id).kind {
+            Kind::Text(t) => t.painted.take(),
+            _ => None,
+        };
+        let old_own = match &painted {
+            _ if !was_placed || !self.node(id).shown => Rect::EMPTY,
+            Some(glyphs) => self.extent_with(id, &old, glyph_bounds(glyphs)),
+            None => self.own_extent(id, &old),
+        };
+        let layout = *self.taffy.layout(self.node(id).taffy).unwrap();
+        let (p, b) = (layout.padding, layout.border);
+        let inset = [p.left + b.left, p.top + b.top, p.right + b.right, p.bottom + b.bottom];
+        let loc = self.taffy_loc(id, &layout);
+        {
+            let n = self.node_mut(id);
+            if n.inset != inset {
+                n.inset = inset;
+                n.content_dirty = true;
+            }
+            n.loc = loc;
+            n.size = (layout.size.width, layout.size.height);
+            n.placed_offset = applied_offset(n);
+        }
+        let new = self.placed(id, &ctx);
+        let content = self.node(id).content_dirty;
+        let moved = old.local != new.local || old.surface != new.surface || old.clip != new.clip || old.alpha != new.alpha;
+        if content || moved || !was_placed {
+            self.prepare(id);
+            self.rasterize_if_in_view(id, &new);
+        }
+        // A scroll area learns how large its content is, and keeps its offsets within it. What it
+        // shows is repainted if its offsets changed; if only its content's size did, only its
+        // scrollbars move (they are its own pixels, repainted below).
+        let mut bars_moved = false;
+        if self.node(id).scroll.is_some() {
+            let content_size = self.node(id).children.iter().fold((0.0f32, 0.0f32), |(w, h), c| {
+                let l = self.taffy.layout(self.node(*c).taffy).unwrap();
+                (w.max(l.location.x + l.size.width), h.max(l.location.y + l.size.height))
+            });
+            let state = self.node_mut(id).scroll.as_mut().unwrap();
+            let (content_before, offset_before) = (state.content, state.offset());
+            state.set_bounds(content_size, (new.bounds.w, new.bounds.h), scale, Instant::now());
+            bars_moved = content_before != content_size;
+            if offset_before != state.offset() || moved || !was_placed {
+                if was_placed {
+                    self.damage_viewport(id, &old);
+                }
+                self.damage_viewport(id, &new);
+            }
+        }
+        let same_place = was_placed && old.local.x == new.local.x && old.local.y == new.local.y && old.surface == new.surface && old.clip == new.clip && old.alpha == new.alpha;
+        match painted {
+            // New text where the old was: only from its first changed glyph on (text appended to
+            // a paragraph damages its last lines, not all of them).
+            Some(glyphs) if same_place && !bars_moved => self.damage_text_change(id, &old, &new, &glyphs),
+            _ if content || moved || bars_moved || !was_placed => {
+                self.damage_in(old.surface, old_own);
+                if self.node(id).shown {
+                    let e = self.own_extent(id, &new);
+                    self.damage_in(new.surface, e);
+                }
+            }
+            _ => {}
+        }
+        {
+            let n = self.node_mut(id);
+            n.placed = true;
+            n.content_dirty = false;
+            n.dirty = false;
+        }
+        let cctx = self.child_ctx(id, &new);
+        let cold = if was_placed { self.child_ctx_at(id, &old, true) } else { cctx };
+        if let Some(state) = self.node_mut(id).scroll.as_deref_mut() {
+            state.shown = state.offset();
+        }
+        // A list knows which of its children it laid out or moved; the others kept their place
+        // within it. A new list, or one whose padding changed, looks at them all.
+        let children = match self.node_mut(id).list.as_deref_mut() {
+            Some(state) if was_placed && !content => {
+                // Each once: a second visit would take the first's work for a move.
+                let mut touched = std::mem::take(&mut state.touched);
+                self.epoch = self.epoch.wrapping_add(1);
+                let epoch = self.epoch;
+                touched.retain(|&c| {
+                    // Rows still in it (one moved and then removed before this pass is gone).
+                    if self.get(c).is_none_or(|n| n.parent != Some(id)) {
+                        return false;
+                    }
+                    let n = self.node_mut(c);
+                    let first = n.mark != epoch;
+                    n.mark = epoch;
+                    first
+                });
+                touched
+            }
+            Some(state) => {
+                state.touched.clear();
+                self.node(id).children.clone()
+            }
+            None => self.node(id).children.clone(),
+        };
+        for c in children {
+            self.place_child(c, cctx, cold);
+        }
+        self.update_sub(id);
+        if !was_placed {
+            // New here: all of it paints.
+            self.damage_sub(id, &new);
+        }
+    }
+
+    /// Damages what changed of a text that stayed where it was: its glyphs from the first that
+    /// differs from `glyphs` (those on screen), and its decor if its box changed size.
+    fn damage_text_change(&mut self, id: NodeId, old: &Placed, new: &Placed, glyphs: &[Instance]) {
+        if !self.node(id).shown {
+            return;
+        }
+        let scale = self.scale;
+        let n = self.node(id);
+        let Kind::Text(t) = &n.kind else { return };
+        let now: &[Instance] = t.block.as_ref().map_or(&[], |b| &b.glyphs);
+        let same = glyphs.iter().zip(now).take_while(|(a, b)| a == b).count();
+        let (before, after) = (glyph_bounds(&glyphs[same..]), glyph_bounds(&now[same..]));
+        let d = &n.decor;
+        let decor = (d.background.is_some() || d.border > 0.0) && old.local != new.local;
+        let mut damage = [self.extent_with(id, old, before), self.extent_with(id, new, after)];
+        if !decor {
+            // Without a decor whose box changed, only the glyphs (extent_with adds the decor).
+            let (ox, oy) = Self::text_origin(n, new, scale);
+            damage = [before, after].map(|g| {
+                let r = if g.is_empty() { g } else { Rect { x0: g.x0 + ox, y0: g.y0 + oy, x1: g.x1 + ox, y1: g.y1 + oy } };
+                if new.alpha <= INVISIBLE { Rect::EMPTY } else { new.clip.map_or(r, |c| r.intersect(&c)) }
+            });
+        }
+        for r in damage {
+            self.damage_in(new.surface, r);
+        }
+    }
+
+    /// A child of a node being placed: entered if it changed, moved whole if only its place did,
+    /// left alone otherwise.
+    fn place_child(&mut self, c: NodeId, ctx: Ctx, old_ctx: Ctx) {
+        let n = self.node(c);
+        if n.wrapper.is_some() && !n.row_laid {
+            // A list's row never laid out: not placed, until it comes near the view.
+            return;
+        }
+        if n.dirty || n.content_dirty || !n.placed {
+            return self.place(c, ctx, old_ctx);
+        }
+        let layout = *self.taffy.layout(n.taffy).unwrap();
+        let (loc, size) = (self.taffy_loc(c, &layout), (layout.size.width, layout.size.height));
+        let n = self.node(c);
+        if size != n.size {
+            return self.place(c, ctx, old_ctx);
+        }
+        let offset = applied_offset(n);
+        // Where it is on screen, before and after: a row that moved in its list by as much as its
+        // scroll area's offset (rows above it laid out, the view held still) stays where it was.
+        let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let (now, was) = ((ctx.origin.0 + loc.0, ctx.origin.1 + loc.1), (old_ctx.origin.0 + n.loc.0, old_ctx.origin.1 + n.loc.1));
+        if same(now.0, was.0) && same(now.1, was.1) && offset == n.placed_offset && ctx.surface_origin == old_ctx.surface_origin {
+            self.node_mut(c).loc = loc;
+            return;
+        }
+        // The same size and nothing in it changed: what it holds keeps its place within it. It
+        // may bring text into view that was never drawn.
+        self.count(|v| v.moved += 1);
+        self.raster_pending = true;
+        let old = self.placed(c, &old_ctx);
+        self.damage_sub(c, &old);
+        let n = self.node_mut(c);
+        n.loc = loc;
+        n.placed_offset = offset;
+        let new = self.placed(c, &ctx);
+        self.damage_sub(c, &new);
+    }
+
+    /// Readies its content for its box: a text is shaped, broken at its content width and
+    /// rasterized.
+    fn prepare(&mut self, id: NodeId) {
+        let scale = self.scale;
+        let Some((_, Some(node))) = self.nodes.get_mut(id.index as usize) else { return };
+        if let Kind::Text(t) = &mut node.kind {
+            // Inside its padding: wrapped at the width left between.
+            let [left, _, right, _] = node.inset;
+            let content_width = (node.size.0 - left - right).max(0.0);
+            let block = t.block.get_or_insert_with(|| self.text.shape(&t.text, t.size, t.color, scale));
+            TextSystem::break_lines(block, wrap_width(content_width * scale, t.natural.max(block_natural(block))));
+            // Glyph quads come later: at once if it shows (`rasterize_if_in_view`), else once it
+            // comes into view.
+            if !block.rasterized {
+                self.raster_pending = true;
+            }
+        }
+    }
+
+    /// A text placed where it shows gets its glyph quads at once, so that what it damages is
+    /// exactly its ink, not the estimate.
+    fn rasterize_if_in_view(&mut self, id: NodeId, p: &Placed) {
+        let scale = self.scale;
+        let n = self.node(id);
+        let Kind::Text(t) = &n.kind else { return };
+        if !n.shown || t.block.as_ref().is_none_or(|b| b.rasterized) {
+            return;
+        }
+        let estimate = self.extent_with(id, p, text_ink(t, scale));
+        let shows = match p.surface {
+            None => estimate.intersects(&Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32)),
+            Some(_) => !estimate.is_empty(),
+        };
+        if shows {
+            let Some((_, Some(node))) = self.nodes.get_mut(id.index as usize) else { return };
+            if let Kind::Text(t) = &mut node.kind
+                && let Some(block) = &mut t.block
+            {
+                self.text.rasterize(block);
+            }
+        }
+    }
+
+    /// Makes the glyph quads of every text in view that lacks them (in the window, and in each
+    /// layer showing): before the atlas goes to the GPU and anything is drawn. A text out of view
+    /// keeps none.
+    fn rasterize_visible(&mut self) {
+        self.raster_pending = false;
+        if let Some(root) = self.root
+            && self.node(root).placed
+        {
+            let p = self.placed(root, &self.root_ctx());
+            let window = Rect::new(0, 0, self.size.0 as i32, self.size.1 as i32);
+            self.raster_walk(root, &p, window);
+        }
+        for l in self.layer_ids.clone() {
+            if let Some(info) = self.layer_info(l).filter(|i| i.alpha > 0.0)
+                && let Some(p) = self.placed_of(l)
+            {
+                self.raster_walk(l, &p, Rect::new(0, 0, info.buffer.0 as i32, info.buffer.1 as i32));
+            }
+        }
+    }
+
+    /// Rasterizes the texts under `id` that paint within `area` (physical, in its surface),
+    /// skipping what painting would skip.
+    fn raster_walk(&mut self, id: NodeId, p: &Placed, area: Rect) {
+        let n = self.node(id);
+        if !n.visible || p.alpha <= INVISIBLE {
+            return;
+        }
+        let mut reach = n.sub.translate(p.local.x, p.local.y).cover(self.scale);
+        if let Some(c) = p.clip {
+            reach = reach.intersect(&c);
+        }
+        let reach = reach.intersect(&area);
+        if reach.is_empty() {
+            return;
+        }
+        let Some((_, Some(node))) = self.nodes.get_mut(id.index as usize) else { return };
+        if let Kind::Text(t) = &mut node.kind
+            && let Some(block) = &mut t.block
+            && !block.rasterized
+        {
+            self.text.rasterize(block);
+            let mut v = self.visits.get();
+            v.rasterized += 1;
+            self.visits.set(v);
+        }
+        let ctx = self.child_ctx(id, p);
+        let n = self.node(id);
+        let range = match n.list {
+            Some(_) => self.list_range(id, reach.y0 as f32 / self.scale - p.local.y, reach.y1 as f32 / self.scale - p.local.y),
+            None => 0..n.children.len(),
+        };
+        let children: Vec<NodeId> = n.children[range].to_vec();
+        for c in children {
+            let cn = self.node(c);
+            if cn.layer.is_some() || !cn.placed {
+                continue;
+            }
+            let cp = self.placed(c, &ctx);
+            self.raster_walk(c, &cp, area);
+        }
+    }
+
+    /// Works out its subtree's bounds from its own and its children's.
+    fn update_sub(&mut self, id: NodeId) {
+        let scale = self.scale;
+        let n = self.node(id);
+        let mut sub = LRect::new(0.0, 0.0, n.size.0, n.size.1);
+        if let Kind::Text(t) = &n.kind
+            && let ink = text_ink(t, scale)
+            && !ink.is_empty()
+        {
+            // Glyphs start at a rounded pixel: a pixel of margin covers that.
+            let [left, top, ..] = n.inset;
+            let ink = ink.outset(1);
+            sub = sub.union(&LRect::new(left + ink.x0 as f32 / scale, top + ink.y0 as f32 / scale, ink.width() as f32 / scale, ink.height() as f32 / scale));
+        }
+        let mut has_layers = false;
+        let mut overflow = 0.0f32;
+        let scrolls = n.scroll.is_some();
+        for &c in &n.children {
+            let cn = self.node(c);
+            if cn.layer.is_some() {
+                has_layers = true;
+                continue;
+            }
+            has_layers |= cn.has_layers;
+            if !scrolls {
+                let s = cn.sub.translate(cn.loc.0 + cn.placed_offset.0, cn.loc.1 + cn.placed_offset.1);
+                if !s.is_empty() {
+                    overflow = overflow.max(cn.loc.1 - s.y).max(s.y + s.h - (cn.loc.1 + cn.size.1));
+                }
+                sub = sub.union(&s);
+            }
+        }
+        let n = self.node_mut(id);
+        n.sub = sub;
+        n.has_layers = has_layers;
+        if let Some(state) = n.list.as_deref_mut() {
+            state.overflow = overflow;
+        }
+    }
+
+    /// In tests, after every pass: every node in the tree is where Taffy put it, prepared for its
+    /// box, and inside its parent's subtree bounds.
+    #[cfg(test)]
+    fn check_placement(&self) {
+        fn walk(ui: &Ui, id: NodeId) {
+            let n = ui.node(id);
+            if n.wrapper.is_some() && !n.row_laid {
+                return;
+            }
+            let l = ui.taffy.layout(n.taffy).unwrap();
+            assert!(n.placed && !n.dirty && !n.content_dirty, "{id:?} was placed");
+            assert_eq!(n.loc, ui.taffy_loc(id, l), "{id:?} is where Taffy put it");
+            assert_eq!(n.size, (l.size.width, l.size.height), "{id:?} is the size Taffy made it");
+            assert_eq!(n.placed_offset, applied_offset(n), "{id:?} is moved by its offset");
+            if let Kind::Text(t) = &n.kind {
+                let block = t.block.as_ref().expect("a placed text is shaped");
+                let [left, _, right, _] = n.inset;
+                let content = (n.size.0 - left - right).max(0.0) * ui.scale;
+                assert_eq!(block.broken_at, wrap_width(content, t.natural.max(block_natural(block))), "{id:?} is broken at its content width");
+            }
+            if let Some(state) = n.list.as_deref() {
+                let raw = ui.taffy.style(n.taffy).unwrap().gap.height.into_raw();
+                let gap = if raw.tag() == taffy::CompactLength::LENGTH_TAG { raw.value() } else { 0.0 };
+                let mut y = 0.0;
+                for (i, &c) in n.children.iter().enumerate() {
+                    let cn = ui.node(c);
+                    assert_eq!(cn.stack, (0.0, y), "row {i} of {id:?} is stacked after those above it");
+                    if cn.row_laid {
+                        let h = ui.taffy.layout(cn.wrapper.unwrap()).unwrap().size.height;
+                        assert_eq!(cn.row_h, h, "row {i} of {id:?} was stacked at its height");
+                    }
+                    y += cn.row_h + if i + 1 < n.children.len() { gap } else { 0.0 };
+                }
+                assert_eq!(state.height, y, "{id:?} measures as its stack");
+                assert!(state.touched.is_empty() && state.restack_from == usize::MAX, "{id:?} has nothing left to do");
+                assert!(!ui.band_needs_rows(id), "{id:?} has laid out the rows near the view");
+            }
+            for &c in &n.children {
+                let cn = ui.node(c);
+                if cn.layer.is_none() && n.scroll.is_none() && !cn.sub.is_empty() {
+                    let s = cn.sub.translate(cn.loc.0 + cn.placed_offset.0, cn.loc.1 + cn.placed_offset.1);
+                    let u = n.sub.union(&s);
+                    assert!((u.x - n.sub.x).abs() < 1e-3 && (u.y - n.sub.y).abs() < 1e-3 && (u.w - n.sub.w).abs() < 1e-3 && (u.h - n.sub.h).abs() < 1e-3, "{c:?} is within {id:?}'s subtree bounds: {s:?} {:?}", n.sub);
+                }
+                walk(ui, c);
+            }
+        }
+        if let Some(root) = self.root {
+            walk(self, root);
+        }
+    }
+
+    /// Makes its instances, placed as `p` says, that touch `scissor`: its decor, its spinner
+    /// dots or glyphs, and its scrollbars (into `thumbs`, drawn above everything).
+    fn emit(&self, id: NodeId, p: &Placed, scissor: &Rect, out: &mut Vec<Instance>, thumbs: &mut Vec<Instance>) {
+        let n = self.node(id);
+        let scale = self.scale;
+        let r = p.local.snap(scale);
+        let (alpha, clip) = (p.alpha, p.clip);
+        let push = |out: &mut Vec<Instance>, mut i: Instance| {
+            if alpha < 1.0 {
+                i.color[3] *= alpha;
+            }
+            if let Some(c) = clip {
+                i = i.clipped(c);
+            }
+            if i.bounds().intersects(scissor) {
+                out.push(i);
+            }
+        };
+        let d = &n.decor;
+        if let Some(bg) = d.background {
+            push(out, Instance::quad(r, bg, d.radius * scale, 0.0));
+        }
+        if d.border > 0.0 {
+            push(out, Instance::quad(r, d.border_color, d.radius * scale, d.border * scale));
+        }
+        match &n.kind {
+            Kind::Box => {}
+            Kind::Spinner { step, color } => {
+                let l = p.local;
+                let (cx, cy) = (l.x + l.w / 2.0, l.y + l.h / 2.0);
+                let d = l.w.min(l.h) * DOT;
+                let radius = l.w.min(l.h) / 2.0 - d / 2.0;
+                for i in 0..DOTS {
+                    let a = i as f32 / DOTS as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let dot = LRect::new(cx + radius * a.cos() - d / 2.0, cy + radius * a.sin() - d / 2.0, d, d).snap(scale);
+                    // The leading dot is brightest; the ones behind it fade.
+                    let behind = (*step + DOTS - i) % DOTS;
+                    let mut c = *color;
+                    c[3] *= 1.0 - behind as f32 / DOTS as f32 * 0.85;
+                    push(out, Instance::quad(dot, c, d * scale / 2.0, 0.0));
+                }
+            }
+            Kind::Text(t) => {
+                if let Some(block) = &t.block {
+                    let (ox, oy) = Self::text_origin(n, p, scale);
+                    for g in &block.glyphs {
+                        push(out, g.offset(ox, oy));
+                    }
+                }
+            }
+        }
+        if let Some(state) = n.scroll.as_deref() {
+            for t in state.thumbs(p.local, scale).into_iter().flatten() {
+                push(thumbs, t);
+            }
+        }
+    }
+
+    // Input.
+
+    pub fn set_on_click(&mut self, id: NodeId, handler: Handler, scope: Scope) {
+        self.node_mut(id).on_click = Some((handler, scope));
+    }
+
+    pub fn set_hover_signal(&mut self, id: NodeId, s: Signal<bool>) {
+        self.node_mut(id).hover = Some(s);
+    }
+
+    pub fn set_pressed_signal(&mut self, id: NodeId, s: Signal<bool>) {
+        self.node_mut(id).pressed = Some(s);
+    }
+
+    /// Makes it focusable; `s` follows whether it has the focus.
+    pub fn set_focus_signal(&mut self, id: NodeId, s: Signal<bool>) {
+        self.node_mut(id).focus = Some(s);
+    }
+
+    /// Every shown node a logical point is on, where it shows (within its scroll areas and its
+    /// layer's crop), topmost first, with its box in the window.
+    fn hits(&self, x: f32, y: f32) -> Vec<(NodeId, LRect)> {
+        let mut out = Vec::new();
+        if let Some(root) = self.root
+            && self.node(root).placed
+        {
+            let p = self.placed(root, &self.root_ctx());
+            self.hit_walk(root, &p, x, y, &mut out);
+        }
+        out
+    }
+
+    fn hit_walk(&self, id: NodeId, p: &Placed, x: f32, y: f32, out: &mut Vec<(NodeId, LRect)>) {
+        let n = self.node(id);
+        if !n.visible || p.reach.is_some_and(|r| !r.contains(x, y)) {
+            return;
+        }
+        // Layers under it aren't in its subtree bounds: with any, it is always entered.
+        if !n.has_layers && !n.sub.translate(p.bounds.x, p.bounds.y).contains(x, y) {
+            return;
+        }
+        self.count(|v| v.hit += 1);
+        let ctx = self.child_ctx(id, p);
+        let range = match n.list {
+            Some(_) if !n.has_layers => self.list_range(id, y - p.bounds.y, y - p.bounds.y),
+            _ => 0..n.children.len(),
+        };
+        for &c in n.children[range].iter().rev() {
+            if self.node(c).placed {
+                let cp = self.placed(c, &ctx);
+                self.hit_walk(c, &cp, x, y, out);
+            }
+        }
+        if p.bounds.contains(x, y) {
+            out.push((id, p.bounds));
+        }
+    }
+
+    /// The topmost shown node under a logical point that takes pointer input.
+    pub fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.hits(x, y).into_iter().map(|(id, _)| id).find(|&id| {
+            let n = self.node(id);
+            n.on_click.is_some() || n.hover.is_some() || n.focus.is_some()
+        })
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        // A grabbed or hovered scrollbar takes the pointer from what's under it.
+        if self.move_bar(x, y) {
+            self.set_hovered(None);
+            return;
+        }
+        let over = self.hit(x, y);
+        self.set_hovered(over);
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.leave_bar();
+        self.set_hovered(None);
+    }
+
+    fn set_hovered(&mut self, over: Option<NodeId>) {
+        if over == self.hovered {
+            return;
+        }
+        for (id, on) in [(self.hovered, false), (over, true)] {
+            if let Some(s) = id.and_then(|id| self.get(id)).and_then(|n| n.hover) {
+                s.set(on);
+            }
+        }
+        self.hovered = over;
+    }
+
+    /// A press: the node under it is pressed, and takes the focus if it can; a press anywhere
+    /// else takes the focus away.
+    pub fn press(&mut self, x: f32, y: f32) {
+        if self.press_bar(x, y, Instant::now()) {
+            return;
+        }
+        let node = self.hit(x, y);
+        self.pressed = node;
+        if let Some(s) = node.and_then(|n| self.node(n).pressed) {
+            s.set(true);
+        }
+        let focusable = node.filter(|n| self.node(*n).focus.is_some());
+        self.set_focus(focusable);
+    }
+
+    /// A release: if over the node that was pressed, its click handler, to be run.
+    pub fn release(&mut self, x: f32, y: f32) -> Option<(Handler, Scope)> {
+        if self.release_bar(x, y) {
+            return None;
+        }
+        let pressed = self.pressed.take();
+        if let Some(s) = pressed.and_then(|n| self.get(n)).and_then(|n| n.pressed) {
+            s.set(false);
+        }
+        let node = self.hit(x, y)?;
+        if Some(node) != pressed {
+            return None;
+        }
+        self.node(node).on_click.clone()
+    }
+
+    pub fn set_focus(&mut self, node: Option<NodeId>) {
+        if node == self.focused {
+            return;
+        }
+        for (id, on) in [(self.focused, false), (node, true)] {
+            if let Some(s) = id.and_then(|id| self.get(id)).and_then(|n| n.focus) {
+                s.set(on);
+            }
+        }
+        self.focused = node;
+    }
+
+    // Painting.
+
+    /// For each rectangle of `region`, everything shown that paints under it, bottom first.
+    pub(crate) fn batches(&self, region: &Region) -> Vec<Batch> {
+        self.batches_for(None, region)
+    }
+
+    /// For each rectangle of `region`, everything shown that paints under it in `surface` (a
+    /// layer's root, or the window's), bottom first.
+    pub(crate) fn batches_for(&self, surface: Option<NodeId>, region: &Region) -> Vec<Batch> {
+        let start = match surface {
+            None => self.root.filter(|&r| self.node(r).placed).map(|r| (r, self.placed(r, &self.root_ctx()))),
+            Some(l) => self.get(l).filter(|n| n.shown).and_then(|_| self.placed_of(l)).map(|p| (l, p)),
+        };
+        region
+            .rects()
+            .iter()
+            .map(|&scissor| {
+                let mut instances = Vec::new();
+                let mut thumbs: Vec<Instance> = Vec::new();
+                if let Some((id, p)) = &start {
+                    self.paint_walk(*id, p, &scissor, &mut instances, &mut thumbs);
+                }
+                // Scrollbars go above what they scroll.
+                instances.extend(thumbs);
+                Batch { scissor, instances }
+            })
+            .collect()
+    }
+
+    fn paint_walk(&self, id: NodeId, p: &Placed, scissor: &Rect, out: &mut Vec<Instance>, thumbs: &mut Vec<Instance>) {
+        let n = self.node(id);
+        if !n.visible || p.alpha <= INVISIBLE {
+            return;
+        }
+        let mut reach = n.sub.translate(p.local.x, p.local.y).cover(self.scale);
+        if let Some(c) = p.clip {
+            reach = reach.intersect(&c);
+        }
+        if !reach.intersects(scissor) {
+            return;
+        }
+        self.count(|v| v.painted += 1);
+        self.emit(id, p, scissor, out, thumbs);
+        let ctx = self.child_ctx(id, p);
+        let range = match n.list {
+            Some(_) => {
+                let r = reach.intersect(scissor);
+                self.list_range(id, r.y0 as f32 / self.scale - p.local.y, r.y1 as f32 / self.scale - p.local.y)
+            }
+            None => 0..n.children.len(),
+        };
+        for &c in &n.children[range] {
+            let cn = self.node(c);
+            // A layer paints into its own surface.
+            if cn.layer.is_some() || !cn.placed {
+                continue;
+            }
+            let cp = self.placed(c, &ctx);
+            self.paint_walk(c, &cp, scissor, out, thumbs);
+        }
+    }
+
+    // For tests and tools.
+
+    /// Where it is, logical pixels, as of the last layout pass.
+    pub fn bounds(&self, id: NodeId) -> LRect {
+        self.placed_of(id).map_or(LRect::default(), |p| p.bounds)
+    }
+
+    /// The pixels it paints itself, in its surface, where it is now.
+    pub fn extent(&self, id: NodeId) -> Rect {
+        self.placed_of(id).map_or(Rect::EMPTY, |p| self.own_extent(id, &p))
+    }
+
+    pub fn is_shown(&self, id: NodeId) -> bool {
+        self.node(id).shown
+    }
+
+    /// The first text node, in paint order, whose text is `text`.
+    pub fn find_text(&self, text: &str) -> Option<NodeId> {
+        fn walk(ui: &Ui, id: NodeId, text: &str) -> Option<NodeId> {
+            let n = ui.node(id);
+            if matches!(&n.kind, Kind::Text(t) if t.text == text) {
+                return Some(id);
+            }
+            n.children.iter().find_map(|&c| walk(ui, c, text))
+        }
+        walk(self, self.root?, text)
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len() - self.free.len()
+    }
+}
+
+/// What `glyphs` cover, relative to their text origin.
+fn glyph_bounds(glyphs: &[Instance]) -> Rect {
+    glyphs.iter().fold(Rect::EMPTY, |acc, g| acc.union(&g.bounds()))
+}
+
+/// The offset a node is placed with: a layer's in whole logical pixels, as the compositor
+/// places it.
+fn applied_offset(n: &Node) -> (f32, f32) {
+    if n.layer.is_some() { (n.offset.0.round(), n.offset.1.round()) } else { n.offset }
+}
+
+/// The width to break lines at: none if the box holds the unbroken text (a box exactly as wide
+/// as its text must not wrap its last word over a rounding error).
+fn wrap_width(box_width: f32, natural: f32) -> Option<f32> {
+    if box_width + 0.5 >= natural { None } else { Some(box_width.max(0.0)) }
+}
+
+fn block_natural(block: &TextBlock) -> f32 {
+    if block.broken_at.is_none() { block.size.0 } else { 0.0 }
+}
+
+fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taffy::Size<Option<f32>>, available: taffy::Size<AvailableSpace>) -> taffy::Size<f32> {
+    if let (Some(width), Some(height)) = (known.width, known.height) {
+        return taffy::Size { width, height };
+    }
+    let block = t.block.get_or_insert_with(|| {
+        let block = text.shape(&t.text, t.size, t.color, scale);
+        t.natural = block.size.0;
+        block
+    });
+    let limit = known.width.or(match available.width {
+        AvailableSpace::Definite(w) => Some(w),
+        AvailableSpace::MinContent => Some(0.0),
+        AvailableSpace::MaxContent => None,
+    });
+    let size = TextSystem::size_at(block, limit.and_then(|w| wrap_width(w * scale, t.natural)));
+    taffy::Size { width: known.width.unwrap_or(size.0 / scale), height: known.height.unwrap_or(size.1 / scale) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reactive::{self, flush};
+    use taffy::{Dimension, FlexDirection, LengthPercentage};
+
+    fn ui() -> Ui {
+        Ui::new(1.25, (1000, 800))
+    }
+
+    /// A column that doesn't stretch its children, so that they keep their measured width.
+    fn column(ui: &mut Ui, gap: f32, children: &[NodeId]) -> NodeId {
+        let style = Style {
+            flex_direction: FlexDirection::Column,
+            align_items: taffy::AlignItems::START,
+            gap: taffy::Size { width: LengthPercentage::length(gap), height: LengthPercentage::length(gap) },
+            ..Style::default()
+        };
+        let id = ui.new_box(BoxStyle::default(), style);
+        ui.set_children(id, children);
+        id
+    }
+
+    fn row(ui: &mut Ui, gap: f32, children: &[NodeId]) -> NodeId {
+        let style = Style {
+            flex_direction: FlexDirection::Row,
+            gap: taffy::Size { width: LengthPercentage::length(gap), height: LengthPercentage::length(gap) },
+            ..Style::default()
+        };
+        let id = ui.new_box(BoxStyle::default(), style);
+        ui.set_children(id, children);
+        id
+    }
+
+    fn sized_box(ui: &mut Ui, w: f32, h: f32, color: u32) -> NodeId {
+        let style = Style { size: taffy::Size { width: Dimension::length(w), height: Dimension::length(h) }, ..Style::default() };
+        ui.new_box(BoxStyle { background: Some(rgb(color)), ..BoxStyle::default() }, style)
+    }
+
+    /// What of an extent lies in the test window: damage is clipped to it.
+    fn clipped(r: Rect) -> Rect {
+        r.intersect(&Rect::new(0, 0, 1000, 800))
+    }
+
+    /// Whether `region` touches what `id` painted, before or after.
+    fn touches(region: &Region, extent: Rect) -> bool {
+        region.rects().iter().any(|r| r.intersects(&extent))
+    }
+
+    #[test]
+    fn a_column_stacks_its_children_and_text_measures_itself() {
+        let mut ui = ui();
+        let a = ui.new_text("Hello", 16.0, rgb(0xffffff));
+        let b = ui.new_text("A longer line of text", 16.0, rgb(0xffffff));
+        let col = column(&mut ui, 10.0, &[a, b]);
+        ui.set_root(col);
+        assert!(ui.layout());
+        let (ra, rb) = (ui.bounds(a), ui.bounds(b));
+        assert!(ra.h > 10.0 && ra.h < 40.0, "{ra:?}");
+        assert!(rb.w > ra.w * 2.0, "the longer text is wider: {ra:?} {rb:?}");
+        assert!((rb.y - (ra.y + ra.h + 10.0)).abs() < 0.01, "b is a gap below a: {ra:?} {rb:?}");
+    }
+
+    #[test]
+    fn a_row_puts_its_children_side_by_side() {
+        let mut ui = ui();
+        let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+        let b = sized_box(&mut ui, 30.0, 20.0, 0x00ff00);
+        let r = row(&mut ui, 8.0, &[a, b]);
+        ui.set_root(r);
+        ui.layout();
+        assert_eq!(ui.bounds(b).x, ui.bounds(a).x + 40.0 + 8.0);
+    }
+
+    #[test]
+    fn nothing_dirty_means_no_layout() {
+        let mut ui = ui();
+        let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+        ui.set_root(a);
+        assert!(ui.layout());
+        ui.take_damage();
+        assert!(!ui.layout());
+        assert!(!ui.has_damage());
+    }
+
+    #[test]
+    fn a_paint_change_damages_only_its_node() {
+        let mut ui = ui();
+        let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+        let b = sized_box(&mut ui, 40.0, 20.0, 0x00ff00);
+        let col = column(&mut ui, 10.0, &[a, b]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        ui.set_background(b, Some(rgb(0x0000ff)));
+        assert!(!ui.needs_layout());
+        let d = ui.take_damage();
+        assert_eq!(d.rects(), &[clipped(ui.extent(b))]);
+    }
+
+    #[test]
+    fn new_text_of_the_same_size_damages_only_the_label() {
+        let mut ui = ui();
+        let above = ui.new_text("Title", 20.0, rgb(0xffffff));
+        let label = ui.new_text("Clicked 1 times", 15.0, rgb(0xffffff));
+        let after = sized_box(&mut ui, 50.0, 20.0, 0xff0000);
+        let r = row(&mut ui, 8.0, &[label, after]);
+        let col = column(&mut ui, 10.0, &[above, r]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        let before = ui.extent(label);
+        ui.set_text(label, "Clicked 2 times");
+        ui.layout();
+        let d = ui.take_damage();
+        assert!(touches(&d, before), "the label repaints: {d:?}");
+        assert!(!touches(&d, ui.extent(above)), "the title doesn't: {d:?}");
+        assert!(!touches(&d, ui.extent(after)) || ui.bounds(after).x != 0.0, "the box after it repaints only if it moved");
+    }
+
+    #[test]
+    fn wider_text_moves_the_siblings_after_it_and_only_them() {
+        let mut ui = ui();
+        let above = ui.new_text("Title", 20.0, rgb(0xffffff));
+        let label = ui.new_text("Spin", 15.0, rgb(0xffffff));
+        let after = sized_box(&mut ui, 50.0, 20.0, 0xff0000);
+        let r = row(&mut ui, 8.0, &[label, after]);
+        let col = column(&mut ui, 10.0, &[above, r]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        let (before_label, before_after) = (ui.extent(label), ui.extent(after));
+        ui.set_text(label, "Spinning around");
+        assert!(!ui.has_damage(), "nothing until layout");
+        ui.layout();
+        let d = ui.take_damage();
+        assert!(ui.extent(after).x0 > before_after.x0, "the box moved right");
+        for e in [ui.extent(label), before_after, ui.extent(after)] {
+            assert!(touches(&d, e), "{e:?} not in {d:?}");
+        }
+        assert!(!touches(&d, before_label), "\"Spin\" stays as it was, and isn't repainted: {d:?}");
+        assert!(!touches(&d, ui.extent(above)), "the title doesn't move: {d:?}");
+    }
+
+    #[test]
+    fn a_hidden_container_hides_its_children_and_says_so() {
+        let mut ui = ui();
+        let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+        let inner = column(&mut ui, 0.0, &[a]);
+        let col = column(&mut ui, 0.0, &[inner]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        let s = reactive::root().child();
+        let shown = s.run(|| ui.shown_signal(a));
+        ui.set_visible(inner, false);
+        assert!(!ui.is_shown(a));
+        assert!(!shown.get_untracked());
+        assert_eq!(ui.take_damage().rects(), &[clipped(ui.extent(a))]);
+        let everything = Region::from_rect(Rect::new(0, 0, 1000, 800));
+        assert!(ui.batches(&everything)[0].instances.is_empty());
+        // Hidden, a paint change damages nothing.
+        ui.set_background(a, Some(rgb(0x00ff00)));
+        assert!(!ui.has_damage());
+        s.dispose();
+    }
+
+    #[test]
+    fn removing_a_node_damages_where_it_was_and_moves_what_followed() {
+        let mut ui = ui();
+        let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+        let b = sized_box(&mut ui, 40.0, 20.0, 0x00ff00);
+        let col = column(&mut ui, 0.0, &[a, b]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        let (gone, b_before) = (ui.extent(a), ui.extent(b));
+        ui.remove(a);
+        ui.layout();
+        let d = ui.take_damage();
+        assert!(touches(&d, gone) && touches(&d, b_before));
+        assert_eq!(ui.bounds(b).y, 0.0);
+        assert!(!ui.is_alive(a));
+    }
+
+    #[test]
+    fn hover_follows_the_pointer_between_nodes() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+            let b = sized_box(&mut ui, 40.0, 20.0, 0x00ff00);
+            let col = column(&mut ui, 0.0, &[a, b]);
+            ui.set_root(col);
+            let (ha, hb) = (reactive::signal(false), reactive::signal(false));
+            ui.set_hover_signal(a, ha);
+            ui.set_hover_signal(b, hb);
+            ui.layout();
+            ui.pointer_move(5.0, 5.0);
+            assert!(ha.get_untracked() && !hb.get_untracked());
+            ui.pointer_move(5.0, 25.0);
+            assert!(!ha.get_untracked() && hb.get_untracked());
+            ui.pointer_leave();
+            assert!(!hb.get_untracked());
+        });
+        s.dispose();
+        flush();
+    }
+
+    #[test]
+    fn a_click_needs_press_and_release_on_the_same_node() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+            let b = sized_box(&mut ui, 40.0, 20.0, 0x00ff00);
+            let col = column(&mut ui, 0.0, &[a, b]);
+            ui.set_root(col);
+            let handler: Handler = Rc::new(RefCell::new(|| {}));
+            ui.set_on_click(a, handler.clone(), Scope::current());
+            ui.set_on_click(b, handler, Scope::current());
+            ui.layout();
+            ui.press(5.0, 5.0);
+            assert!(ui.release(5.0, 6.0).is_some());
+            ui.press(5.0, 5.0);
+            assert!(ui.release(5.0, 25.0).is_none(), "released over another node");
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_hidden_node_takes_no_pointer_input() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let a = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+            let col = column(&mut ui, 0.0, &[a]);
+            ui.set_root(col);
+            ui.set_on_click(a, Rc::new(RefCell::new(|| {})), Scope::current());
+            ui.layout();
+            assert_eq!(ui.hit(5.0, 5.0), Some(a));
+            ui.set_visible(col, false);
+            assert_eq!(ui.hit(5.0, 5.0), None);
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_press_moves_the_focus_and_a_press_elsewhere_clears_it() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let field = sized_box(&mut ui, 100.0, 30.0, 0x333333);
+            let col = column(&mut ui, 0.0, &[field]);
+            ui.set_root(col);
+            let focus = reactive::signal(false);
+            ui.set_focus_signal(field, focus);
+            ui.layout();
+            ui.press(10.0, 10.0);
+            assert!(focus.get_untracked());
+            ui.press(500.0, 500.0);
+            assert!(!focus.get_untracked());
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_spinner_step_damages_only_the_spinner() {
+        let mut ui = ui();
+        let title = ui.new_text("Title", 20.0, rgb(0xffffff));
+        let style = Style { size: taffy::Size { width: Dimension::length(22.0), height: Dimension::length(22.0) }, ..Style::default() };
+        let sp = ui.new_spinner(rgb(0x6ea8fe), style);
+        let col = column(&mut ui, 10.0, &[title, sp]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        ui.set_spinner_step(sp, 3);
+        assert_eq!(ui.take_damage().rects(), &[clipped(ui.extent(sp))]);
+    }
+
+    /// A title, then a 100-tall scroll area holding ten 40-tall boxes (400 of content).
+    fn scrolling() -> (Ui, NodeId, NodeId, Vec<NodeId>) {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let title = sized_box(&mut ui, 200.0, 30.0, 0xffffff);
+        let boxes: Vec<NodeId> = (0..10).map(|i| sized_box(&mut ui, 200.0, 40.0, 0x100000 * i)).collect();
+        let content = column(&mut ui, 0.0, &boxes);
+        let style = Style { size: taffy::Size { width: Dimension::length(200.0), height: Dimension::length(100.0) }, ..Style::default() };
+        let area = ui.new_scroll(style, Axes::VERTICAL);
+        ui.set_children(area, &[content]);
+        let col = column(&mut ui, 0.0, &[title, area]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        (ui, title, area, boxes)
+    }
+
+    #[test]
+    fn an_area_following_its_end_starts_there_and_stays_while_its_content_grows() {
+        let (mut ui, _, area, boxes) = scrolling();
+        ui.set_follow_end(area, true);
+        let content = ui.node(area).children[0];
+        ui.mark_dirty(area);
+        ui.layout();
+        assert_eq!(ui.scroll_offset(area), 300.0, "content 400, viewport 100: at the end");
+        let mut all = boxes.clone();
+        let grow = |ui: &mut Ui, all: &mut Vec<NodeId>| {
+            all.push(sized_box(ui, 200.0, 40.0, 0x00ff00));
+            ui.set_children(content, all);
+            ui.layout();
+        };
+        grow(&mut ui, &mut all);
+        assert_eq!(ui.scroll_offset(area), 340.0, "it follows");
+        ui.scroll_by(area, -50.0);
+        grow(&mut ui, &mut all);
+        assert_eq!(ui.scroll_offset(area), 290.0, "scrolled away, it stays where it was");
+        ui.scroll_by(area, 10_000.0);
+        grow(&mut ui, &mut all);
+        assert_eq!(ui.scroll_offset(area), 420.0, "back at the end, it follows again");
+    }
+
+    #[test]
+    fn following_survives_content_that_shrinks_then_grows() {
+        let (mut ui, _, area, boxes) = scrolling();
+        ui.set_follow_end(area, true);
+        let content = ui.node(area).children[0];
+        ui.mark_dirty(area);
+        ui.layout();
+        // Shorter: the view is past the new end, and would spring back to it.
+        ui.set_children(content, &boxes[..8]);
+        ui.layout();
+        let now = Instant::now();
+        ui.tick(now + std::time::Duration::from_millis(16));
+        // Then longer again, mid-spring, as a stream does.
+        let mut more = boxes.clone();
+        more.push(sized_box(&mut ui, 200.0, 40.0, 0x00ff00));
+        ui.set_children(content, &more);
+        ui.layout();
+        ui.tick(now + std::time::Duration::from_secs(2));
+        ui.layout();
+        assert_eq!(ui.scroll_offset(area), 340.0, "at the end: content 440, viewport 100");
+        more.push(sized_box(&mut ui, 200.0, 40.0, 0x00ff00));
+        ui.set_children(content, &more);
+        ui.layout();
+        assert_eq!(ui.scroll_offset(area), 380.0, "and still following");
+    }
+
+    #[test]
+    fn scrolling_moves_the_content_and_stops_at_its_ends() {
+        let (mut ui, _, area, boxes) = scrolling();
+        assert_eq!(ui.bounds(boxes[0]).y, 30.0);
+        assert!(ui.scroll_by(area, 50.0));
+        ui.layout();
+        assert_eq!(ui.bounds(boxes[0]).y, -20.0);
+        ui.scroll_by(area, 10_000.0);
+        ui.layout();
+        assert_eq!(ui.scroll_offset(area), 300.0, "content 400, viewport 100");
+        assert!(!ui.scroll_by(area, 5.0), "already at the end");
+        ui.scroll_by(area, -10_000.0);
+        assert_eq!(ui.scroll_offset(area), 0.0);
+    }
+
+    #[test]
+    fn scrolling_damages_only_the_scroll_area() {
+        let (mut ui, title, area, _) = scrolling();
+        ui.scroll_by(area, 25.0);
+        ui.layout();
+        let d = ui.take_damage();
+        assert!(!d.is_empty());
+        let viewport = ui.bounds(area).snap(1.0).outset(AA);
+        for r in d.rects() {
+            assert_eq!(r.intersect(&viewport), *r, "{r:?} is outside the scroll area {viewport:?}");
+        }
+        assert!(!touches(&d, ui.extent(title)));
+    }
+
+    #[test]
+    fn what_is_scrolled_out_of_view_paints_nothing_and_damages_nothing() {
+        let (mut ui, _, _, boxes) = scrolling();
+        let hidden = boxes[5];
+        assert!(ui.extent(hidden).is_empty(), "below the viewport: {:?}", ui.extent(hidden));
+        ui.set_background(hidden, Some(rgb(0x00ff00)));
+        assert!(!ui.has_damage());
+        let everything = Region::from_rect(Rect::new(0, 0, 400, 400));
+        let drawn = ui.batches(&everything)[0].instances.len();
+        assert_eq!(drawn, 1 + 3 + 1, "the title, the three boxes at least partly in view, and the scrollbar");
+    }
+
+    #[test]
+    fn a_box_cut_by_the_scroll_area_is_drawn_only_inside_it() {
+        let (ui, _, area, boxes) = scrolling();
+        // Box 2 spans 110..150; the area ends at 130.
+        let everything = Region::from_rect(Rect::new(0, 0, 400, 400));
+        let batch = &ui.batches(&everything)[0];
+        let cut = batch.instances.iter().find(|i| i.rect[1] == 110.0).expect("box 2");
+        assert_eq!(cut.bounds().y1, 130);
+        assert_eq!(ui.extent(boxes[2]).y1, ui.bounds(area).snap(1.0).y1);
+    }
+
+    #[test]
+    fn the_pointer_reaches_only_what_is_in_view() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let (mut ui, _, area, boxes) = scrolling();
+            for &b in &boxes {
+                ui.set_on_click(b, Rc::new(RefCell::new(|| {})), Scope::current());
+            }
+            ui.layout();
+            assert_eq!(ui.hit(10.0, 140.0), None, "box 2 goes on below the area, but isn't there");
+            assert_eq!(ui.hit(10.0, 120.0), Some(boxes[2]));
+            ui.scroll_by(area, 40.0);
+            ui.layout();
+            assert_eq!(ui.hit(10.0, 120.0), Some(boxes[3]));
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_area_under_the_pointer() {
+        let (mut ui, _, area, _) = scrolling();
+        assert!(!ui.scroll_at(10.0, 10.0, 0.0, 30.0), "over the title, nothing scrolls");
+        assert!(ui.scroll_at(10.0, 60.0, 0.0, 30.0));
+        assert_eq!(ui.scroll_offset(area), 30.0);
+    }
+
+    fn sized(w: f32, h: f32) -> Style {
+        Style { size: taffy::Size { width: Dimension::length(w), height: Dimension::length(h) }, ..Style::default() }
+    }
+
+    #[test]
+    fn a_horizontal_area_scrolls_sideways_only() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let boxes: Vec<NodeId> = (0..10).map(|i| sized_box(&mut ui, 50.0, 40.0, 0x101010 * i)).collect();
+        let strip = row(&mut ui, 0.0, &boxes);
+        let area = ui.new_scroll(sized(200.0, 60.0), Axes::HORIZONTAL);
+        ui.set_children(area, &[strip]);
+        let col = column(&mut ui, 0.0, &[area]);
+        ui.set_root(col);
+        ui.layout();
+        assert!(ui.scroll_axis_by(area, Axis::X, 120.0));
+        assert!(!ui.scroll_by(area, 10.0), "it doesn't scroll vertically");
+        ui.layout();
+        assert_eq!(ui.bounds(boxes[0]).x, -120.0);
+        ui.scroll_axis_by(area, Axis::X, 10_000.0);
+        assert_eq!(ui.scroll_offset_x(area), 300.0, "content 500, viewport 200");
+        // Out of view to the right, a box paints nothing.
+        ui.layout();
+        assert!(ui.extent(boxes[0]).is_empty());
+    }
+
+    #[test]
+    fn an_area_can_scroll_both_ways() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let rows: Vec<NodeId> = (0..6)
+            .map(|_| {
+                let cells: Vec<NodeId> = (0..6).map(|i| sized_box(&mut ui, 60.0, 60.0, 0x202020 * i)).collect();
+                row(&mut ui, 0.0, &cells)
+            })
+            .collect();
+        let grid = column(&mut ui, 0.0, &rows);
+        let area = ui.new_scroll(sized(200.0, 200.0), Axes::BOTH);
+        ui.set_children(area, &[grid]);
+        let col = column(&mut ui, 0.0, &[area]);
+        ui.set_root(col);
+        ui.layout();
+        ui.scroll_finger(100.0, 100.0, 30.0, 40.0, 0);
+        assert_eq!((ui.scroll_offset_x(area), ui.scroll_offset(area)), (30.0, 40.0));
+    }
+
+    /// An outer area 150 tall holding an inner one 60 tall (200 of content), then a 200 box.
+    fn nested() -> (Ui, NodeId, NodeId) {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let items: Vec<NodeId> = (0..5).map(|i| sized_box(&mut ui, 100.0, 40.0, 0x300000 * i)).collect();
+        let inner_content = column(&mut ui, 0.0, &items);
+        let inner = ui.new_scroll(sized(100.0, 60.0), Axes::VERTICAL);
+        ui.set_children(inner, &[inner_content]);
+        let filler = sized_box(&mut ui, 100.0, 200.0, 0x00ff00);
+        let outer_content = column(&mut ui, 0.0, &[inner, filler]);
+        let outer = ui.new_scroll(sized(200.0, 150.0), Axes::VERTICAL);
+        ui.set_children(outer, &[outer_content]);
+        let col = column(&mut ui, 0.0, &[outer]);
+        ui.set_root(col);
+        ui.layout();
+        (ui, outer, inner)
+    }
+
+    #[test]
+    fn a_gesture_moves_the_inner_area_while_it_can() {
+        let (mut ui, outer, inner) = nested();
+        ui.scroll_finger(50.0, 30.0, 0.0, 20.0, 0);
+        assert_eq!((ui.scroll_offset(inner), ui.scroll_offset(outer)), (20.0, 0.0));
+    }
+
+    #[test]
+    fn an_inner_area_at_its_end_hands_the_next_gesture_to_the_outer() {
+        let (mut ui, outer, inner) = nested();
+        ui.scroll_by(inner, 1000.0);
+        ui.layout();
+        ui.scroll_finger(50.0, 30.0, 0.0, 20.0, 0);
+        assert_eq!(ui.scroll_offset(outer), 20.0);
+        assert_eq!(ui.scroll_offset(inner), 140.0, "the inner one stays at its end");
+        // Back the other way, the inner one can move again, but this gesture stays with the outer.
+        ui.scroll_finger(50.0, 30.0, 0.0, -10.0, 10);
+        assert_eq!((ui.scroll_offset(inner), ui.scroll_offset(outer)), (140.0, 10.0));
+        ui.scroll_finger_end(20, Instant::now());
+        // A new gesture upward goes to the inner one.
+        ui.layout();
+        ui.scroll_finger(50.0, 20.0, 0.0, -10.0, 300);
+        assert_eq!(ui.scroll_offset(inner), 130.0);
+    }
+
+    #[test]
+    fn a_gesture_attached_to_the_inner_area_stretches_it_rather_than_moving_on() {
+        let (mut ui, outer, inner) = nested();
+        ui.scroll_finger(50.0, 30.0, 0.0, 100.0, 0);
+        ui.scroll_finger(50.0, 30.0, 0.0, 100.0, 10);
+        assert!(ui.scroll_offset(inner) > 140.0, "past its end: {}", ui.scroll_offset(inner));
+        assert_eq!(ui.scroll_offset(outer), 0.0);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_outer_area_once_the_inner_is_at_its_end() {
+        let (mut ui, outer, inner) = nested();
+        ui.scroll_by(inner, 1000.0);
+        let now = Instant::now();
+        assert!(ui.scroll_wheel(50.0, 30.0, 0.0, 48.0, now));
+        ui.tick(now + std::time::Duration::from_secs(2));
+        assert_eq!((ui.scroll_offset(inner), ui.scroll_offset(outer)), (140.0, 48.0));
+    }
+
+    #[test]
+    fn across_a_sideways_strip_vertical_swipes_move_the_page() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let cells: Vec<NodeId> = (0..10).map(|i| sized_box(&mut ui, 50.0, 40.0, 0x101010 * i)).collect();
+        let cells_row = row(&mut ui, 0.0, &cells);
+        let strip = ui.new_scroll(sized(200.0, 40.0), Axes::HORIZONTAL);
+        ui.set_children(strip, &[cells_row]);
+        let filler = sized_box(&mut ui, 100.0, 400.0, 0x00ff00);
+        let page_content = column(&mut ui, 0.0, &[strip, filler]);
+        let page = ui.new_scroll(sized(300.0, 200.0), Axes::VERTICAL);
+        ui.set_children(page, &[page_content]);
+        let col = column(&mut ui, 0.0, &[page]);
+        ui.set_root(col);
+        ui.layout();
+        // The page moves 10 up: the strip (0..40) is still under the pointer, at -10..30.
+        ui.scroll_finger(50.0, 20.0, 0.0, 10.0, 0);
+        ui.scroll_finger(50.0, 20.0, 25.0, 0.0, 10);
+        assert_eq!((ui.scroll_offset(page), ui.scroll_offset_x(strip)), (10.0, 25.0));
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_in_proportion() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let (mut ui, _, area, boxes) = scrolling();
+            let clicked = Rc::new(std::cell::Cell::new(false));
+            let c = clicked.clone();
+            ui.set_on_click(boxes[0], Rc::new(RefCell::new(move || c.set(true))), Scope::current());
+            ui.layout();
+            // The area is 200 × 100 at y 30, with 400 of content: a thumb 25 long, 75 to travel.
+            ui.press(195.0, 40.0);
+            ui.pointer_move(195.0, 40.0 + 37.5);
+            assert_eq!(ui.scroll_offset(area), 150.0);
+            ui.pointer_move(195.0, 1000.0);
+            assert_eq!(ui.scroll_offset(area), 300.0, "it stops at the end");
+            assert!(ui.release(195.0, 1000.0).is_none());
+            assert!(!clicked.get());
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_click_on_the_track_glides_a_page_toward_it() {
+        let (mut ui, _, area, _) = scrolling();
+        ui.press(195.0, 120.0);
+        ui.release(195.0, 120.0);
+        assert!(ui.animating());
+        ui.tick(Instant::now() + std::time::Duration::from_secs(2));
+        assert_eq!(ui.scroll_offset(area), 87.5);
+    }
+
+    #[test]
+    fn hovering_the_scrollbar_widens_it_and_damages_only_the_area() {
+        let (mut ui, title, area, _) = scrolling();
+        let everything = Region::from_rect(Rect::new(0, 0, 400, 400));
+        let width = |ui: &Ui| {
+            let b = ui.batches(&everything);
+            let t = b[0].instances.last().unwrap();
+            t.rect[2] - t.rect[0]
+        };
+        let narrow = width(&ui);
+        ui.pointer_move(195.0, 40.0);
+        assert!(width(&ui) > narrow);
+        let d = ui.take_damage();
+        assert!(!d.is_empty() && !touches(&d, ui.extent(title)));
+        ui.pointer_move(50.0, 40.0);
+        assert_eq!(width(&ui), narrow);
+        let _ = area;
+    }
+
+    #[test]
+    fn text_can_have_a_background() {
+        let mut ui = ui();
+        let t = ui.new_text("Chip", 15.0, rgb(0xffffff));
+        let col = column(&mut ui, 0.0, &[t]);
+        ui.set_root(col);
+        ui.layout();
+        let glyphs = ui.batches(&Region::from_rect(Rect::new(0, 0, 1000, 800)))[0].instances.len();
+        ui.take_damage();
+        ui.set_background(t, Some(rgb(0x343844)));
+        assert!(ui.has_damage());
+        let batch = &ui.batches(&Region::from_rect(Rect::new(0, 0, 1000, 800)))[0];
+        assert_eq!(batch.instances.len(), glyphs + 1);
+        assert_eq!(batch.instances[0].params[2], 0.0, "the background first, under the glyphs");
+    }
+
+    #[test]
+    fn text_is_drawn_inside_its_padding() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let plain = ui.new_text("Chip", 15.0, rgb(0xffffff));
+        let padded = ui.new_text("Chip", 15.0, rgb(0xffffff));
+        ui.update_style(padded, |s| s.padding = taffy::Rect { left: LengthPercentage::length(14.0), right: LengthPercentage::length(14.0), top: LengthPercentage::length(8.0), bottom: LengthPercentage::length(8.0) });
+        let r = row(&mut ui, 0.0, &[plain]);
+        let r2 = row(&mut ui, 0.0, &[padded]);
+        let col = column(&mut ui, 0.0, &[r, r2]);
+        ui.set_root(col);
+        ui.layout();
+        let (a, b) = (ui.extent(plain), ui.extent(padded));
+        let (pa, pb) = (ui.bounds(plain), ui.bounds(padded));
+        assert_eq!(b.x0 - pb.x as i32, a.x0 - pa.x as i32 + 14, "the glyphs start 14 in");
+        assert_eq!(b.y0 - pb.y as i32, a.y0 - pa.y as i32 + 8, "and 8 down");
+        assert_eq!(pb.w, pa.w + 28.0);
+    }
+
+    #[test]
+    fn padded_text_wraps_at_its_content_width() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let t = ui.new_text("one two three four five six seven", 15.0, rgb(0xffffff));
+        // 160 wide with 40 of padding on each side: 80 for the text, which is wider than that.
+        ui.update_style(t, |s| {
+            s.size.width = Dimension::length(160.0);
+            s.padding = taffy::Rect { left: LengthPercentage::length(40.0), right: LengthPercentage::length(40.0), top: LengthPercentage::length(0.0), bottom: LengthPercentage::length(0.0) };
+        });
+        let col = column(&mut ui, 0.0, &[t]);
+        ui.set_root(col);
+        ui.layout();
+        let ink = ui.extent(t);
+        assert!(ink.x0 >= 40 && ink.x1 <= 120, "the text stays within the padding: {ink:?}");
+    }
+
+    /// A title, then a 200×100 layer at (0, 30) holding a label and a box, then a footer.
+    fn layered() -> (Ui, NodeId, NodeId, NodeId) {
+        let mut ui = Ui::new(1.25, (500, 500));
+        let title = sized_box(&mut ui, 200.0, 30.0, 0xffffff);
+        let label = ui.new_text("In a layer", 15.0, rgb(0xffffff));
+        let inner = sized_box(&mut ui, 50.0, 20.0, 0xff0000);
+        let panel = ui.new_box(BoxStyle { background: Some(rgb(0x343844)), ..BoxStyle::default() }, sized(200.0, 100.0));
+        ui.set_children(panel, &[label, inner]);
+        ui.set_layer(panel, true);
+        let footer = sized_box(&mut ui, 200.0, 30.0, 0x00ff00);
+        let col = column(&mut ui, 0.0, &[title, panel, footer]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        ui.take_layer_damage(panel);
+        ui.take_layer_changed(panel);
+        (ui, panel, label, inner)
+    }
+
+    #[test]
+    fn a_layer_paints_in_its_own_surface_at_its_own_origin() {
+        let (ui, panel, _, _) = layered();
+        let info = ui.layer_info(panel).unwrap();
+        assert_eq!((info.position, info.size, info.buffer), ((0, 30), (200, 100), (250, 125)));
+        let everything = Region::from_rect(Rect::new(0, 0, 1000, 1000));
+        let in_layer = &ui.batches_for(Some(panel), &everything)[0].instances;
+        assert!(in_layer.len() > 2, "its background, its label's glyphs and its box");
+        assert_eq!(in_layer[0].rect[..2], [0.0, 0.0], "its background starts at its own origin");
+        let in_window = &ui.batches(&everything)[0].instances;
+        assert_eq!(in_window.len(), 2, "the window has only the title and the footer");
+    }
+
+    #[test]
+    fn a_change_inside_a_layer_damages_the_layer_not_the_window() {
+        let (mut ui, panel, _, inner) = layered();
+        ui.set_background(inner, Some(rgb(0x0000ff)));
+        assert!(ui.take_damage().is_empty());
+        assert!(!ui.take_layer_damage(panel).is_empty());
+        assert!(!ui.take_layer_changed(panel), "where it is didn't change");
+    }
+
+    #[test]
+    fn moving_a_layer_repaints_nothing() {
+        let (mut ui, panel, label, _) = layered();
+        ui.set_offset(panel, (40.4, 7.6));
+        ui.layout();
+        assert!(ui.take_damage().is_empty(), "nothing in the window");
+        assert!(ui.take_layer_damage(panel).is_empty(), "nothing in the layer");
+        assert!(ui.take_layer_changed(panel));
+        assert_eq!(ui.layer_info(panel).unwrap().position, (40, 38), "whole logical pixels");
+        assert_eq!(ui.bounds(label).x, 40.0, "and the pointer finds things where they now are");
+    }
+
+    #[test]
+    fn fading_a_layer_repaints_nothing() {
+        let (mut ui, panel, _, _) = layered();
+        ui.set_opacity(panel, 0.5);
+        ui.layout();
+        assert!(ui.take_damage().is_empty() && ui.take_layer_damage(panel).is_empty());
+        assert!(ui.take_layer_changed(panel));
+        assert_eq!(ui.layer_info(panel).unwrap().alpha, 0.5);
+    }
+
+    #[test]
+    fn a_scroll_area_crops_a_layer_inside_it() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let panel = sized_box(&mut ui, 200.0, 100.0, 0x343844);
+        ui.set_layer(panel, true);
+        let filler = sized_box(&mut ui, 200.0, 400.0, 0x00ff00);
+        let content = column(&mut ui, 0.0, &[panel, filler]);
+        let area = ui.new_scroll(sized(200.0, 150.0), Axes::VERTICAL);
+        ui.set_children(area, &[content]);
+        let col = column(&mut ui, 0.0, &[area]);
+        ui.set_root(col);
+        ui.layout();
+        assert_eq!(ui.layer_info(panel).unwrap().source, None, "all of it shows");
+        ui.scroll_by(area, 40.0);
+        ui.layout();
+        let info = ui.layer_info(panel).unwrap();
+        assert_eq!((info.position, info.size), ((0, 0), (200, 60)), "its top 40 are scrolled away");
+        assert_eq!(info.source, Some((0.0, 40.0, 200.0, 60.0)));
+        ui.scroll_by(area, 200.0);
+        ui.layout();
+        assert_eq!(ui.layer_info(panel).unwrap().alpha, 0.0, "scrolled out of view, it is hidden");
+    }
+
+    #[test]
+    fn the_pointer_doesnt_reach_what_a_layers_crop_hides() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = Ui::new(1.0, (400, 400));
+            let button = sized_box(&mut ui, 50.0, 20.0, 0xff0000);
+            let panel = ui.new_box(BoxStyle::default(), sized(200.0, 100.0));
+            ui.set_children(panel, &[button]);
+            ui.set_layer(panel, true);
+            ui.set_on_click(button, Rc::new(RefCell::new(|| {})), Scope::current());
+            let filler = sized_box(&mut ui, 200.0, 400.0, 0x00ff00);
+            let content = column(&mut ui, 0.0, &[panel, filler]);
+            let area = ui.new_scroll(sized(200.0, 150.0), Axes::VERTICAL);
+            ui.set_children(area, &[content]);
+            let title = sized_box(&mut ui, 200.0, 30.0, 0xffffff);
+            let col = column(&mut ui, 0.0, &[title, area]);
+            ui.set_root(col);
+            ui.layout();
+            assert_eq!(ui.hit(10.0, 40.0), Some(button));
+            ui.scroll_by(area, 15.0);
+            ui.layout();
+            // The button now spans 15..35 in the window, but the area starts at 30.
+            assert_eq!(ui.hit(10.0, 20.0), None);
+            assert_eq!(ui.hit(10.0, 32.0), Some(button));
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn removing_a_layer_says_so() {
+        let (mut ui, panel, _, _) = layered();
+        ui.remove(panel);
+        ui.layout();
+        assert_eq!(ui.take_removed_layers(), vec![panel]);
+        assert!(ui.layers().is_empty());
+    }
+
+    /// A column of `n` rows, each a row box holding a 20×20 box and a 100×20 one, 20 tall in all;
+    /// the last row's second child is a text instead. Returns the column and the rows.
+    fn long_list(ui: &mut Ui, n: usize) -> (NodeId, Vec<NodeId>) {
+        let rows: Vec<NodeId> = (0..n)
+            .map(|i| {
+                let a = sized_box(ui, 20.0, 20.0, 0x202020);
+                let b = if i == n - 1 { ui.new_text("streaming", 15.0, rgb(0xffffff)) } else { sized_box(ui, 100.0, 20.0, 0x404040) };
+                row(ui, 0.0, &[a, b])
+            })
+            .collect();
+        let list = column(ui, 0.0, &rows);
+        (list, rows)
+    }
+
+    #[test]
+    fn scrolling_places_nothing() {
+        let (mut ui, _, area, _) = scrolling();
+        ui.take_visits();
+        ui.scroll_by(area, 25.0);
+        ui.layout();
+        let v = ui.take_visits();
+        assert_eq!((v.placed, v.moved), (0, 0), "{v:?}");
+        assert_eq!(ui.take_damage().rects(), &[ui.bounds(area).snap(1.0)], "exactly the viewport");
+    }
+
+    #[test]
+    fn painting_skips_what_is_outside_the_damage() {
+        let mut ui = ui();
+        let (list, rows) = long_list(&mut ui, 1000);
+        ui.set_root(list);
+        ui.layout();
+        ui.take_damage();
+        let first = ui.node(rows[10]).children[0];
+        ui.set_background(first, Some(rgb(0xff0000)));
+        let d = ui.take_damage();
+        ui.take_visits();
+        let batches = ui.batches(&d);
+        assert_eq!(batches[0].instances.len(), 1, "the one box");
+        let v = ui.take_visits();
+        assert!(v.painted <= 4, "the root, the row and the box, not the other 999 rows: {v:?}");
+    }
+
+    #[test]
+    fn hit_testing_skips_what_is_away_from_the_pointer() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = ui();
+            let (list, rows) = long_list(&mut ui, 1000);
+            for &r in &rows {
+                ui.set_on_click(r, Rc::new(RefCell::new(|| {})), Scope::current());
+            }
+            ui.set_root(list);
+            ui.layout();
+            ui.take_visits();
+            assert_eq!(ui.hit(50.0, 10.0 * 20.0 + 5.0), Some(rows[10]));
+            let v = ui.take_visits();
+            assert!(v.hit <= 4, "the root, the row and its box under the point: {v:?}");
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn streaming_into_the_last_row_places_only_its_path() {
+        let mut ui = ui();
+        let (list, rows) = long_list(&mut ui, 1000);
+        ui.set_root(list);
+        ui.layout();
+        ui.take_damage();
+        let label = ui.node(rows[999]).children[1];
+        ui.take_visits();
+        ui.set_text(label, "streaming a longer text");
+        ui.layout();
+        let v = ui.take_visits();
+        assert!(v.placed <= 3 && v.moved == 0, "the list, the row and the label: {v:?}");
+    }
+
+    #[test]
+    fn an_inserted_row_moves_the_rows_after_it_without_entering_them() {
+        let mut ui = ui();
+        let (list, mut rows) = long_list(&mut ui, 100);
+        ui.set_root(list);
+        ui.layout();
+        ui.take_damage();
+        let (before_2, before_10) = (ui.extent(ui.node(rows[2]).children[0]), ui.extent(ui.node(rows[10]).children[0]));
+        let (a, b) = (sized_box(&mut ui, 20.0, 20.0, 0x00ff00), sized_box(&mut ui, 50.0, 20.0, 0x00ff00));
+        let new = row(&mut ui, 0.0, &[a, b]);
+        rows.insert(5, new);
+        ui.set_children(list, &rows);
+        ui.take_visits();
+        ui.layout();
+        let v = ui.take_visits();
+        assert_eq!(v.moved, 95, "the 95 rows after it, each moved whole: {v:?}");
+        assert!(v.placed <= 4, "the list, the new row and its two boxes: {v:?}");
+        let d = ui.take_damage();
+        let after_10 = ui.extent(ui.node(rows[11]).children[0]);
+        assert_eq!(after_10.y0, before_10.y0 + 25, "a row lower: 20 logical at 1.25");
+        assert!(touches(&d, before_10) && touches(&d, after_10) && touches(&d, ui.extent(b)), "{d:?}");
+        assert!(!touches(&d, before_2), "what is above it stays: {d:?}");
+        let everything = Region::from_rect(Rect::new(0, 0, 1000, 800));
+        let drawn = &ui.batches(&everything)[0].instances;
+        assert!(drawn.iter().any(|i| i.bounds() == after_10), "and paints at its new place");
+    }
+
+    #[test]
+    fn nested_areas_clip_by_both_viewports() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let items: Vec<NodeId> = (0..5).map(|i| sized_box(&mut ui, 100.0, 40.0, 0x300000 * i)).collect();
+        let inner_content = column(&mut ui, 0.0, &items);
+        let inner = ui.new_scroll(sized(100.0, 60.0), Axes::VERTICAL);
+        ui.set_children(inner, &[inner_content]);
+        let filler = sized_box(&mut ui, 100.0, 300.0, 0x00ff00);
+        let outer_content = column(&mut ui, 0.0, &[inner, filler]);
+        let outer = ui.new_scroll(sized(200.0, 150.0), Axes::VERTICAL);
+        ui.set_children(outer, &[outer_content]);
+        let title = sized_box(&mut ui, 200.0, 50.0, 0xffffff);
+        let col = column(&mut ui, 0.0, &[title, outer]);
+        ui.set_root(col);
+        ui.layout();
+        // The outer area starts at 50; scrolled 30, the inner one spans 20..80, its first item
+        // 20..60, of which the outer viewport shows 50..60.
+        ui.scroll_by(outer, 30.0);
+        ui.layout();
+        assert_eq!(ui.extent(items[0]), Rect::new(0, 50, 100, 10));
+        // Scrolled 10 more inside, the second item (40..80 in the inner content) is at 50..90:
+        // the inner viewport (20..80) shows 50..80 of it.
+        ui.scroll_by(inner, 10.0);
+        assert_eq!(ui.extent(items[1]), Rect::new(0, 50, 100, 30));
+        assert_eq!(ui.bounds(items[1]).y, 50.0);
+    }
+
+    #[test]
+    fn a_transparent_subtree_paints_nothing_and_is_not_entered() {
+        let mut ui = ui();
+        let (list, _) = long_list(&mut ui, 100);
+        let col = column(&mut ui, 0.0, &[list]);
+        ui.set_root(col);
+        ui.layout();
+        ui.set_opacity(list, 0.0);
+        let everything = Region::from_rect(Rect::new(0, 0, 1000, 800));
+        ui.take_visits();
+        assert!(ui.batches(&everything)[0].instances.is_empty());
+        assert_eq!(ui.take_visits().painted, 1, "only the root");
+    }
+
+    #[test]
+    fn a_resize_rewraps_text_though_no_node_was_marked() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let t = ui.new_text("one two three four five six seven eight nine ten eleven twelve", 15.0, rgb(0xffffff));
+        let col = column(&mut ui, 0.0, &[t]);
+        ui.set_root(col);
+        ui.layout();
+        let tall = ui.bounds(t).h;
+        ui.resize(1.0, (150, 400));
+        ui.layout();
+        assert!(ui.bounds(t).h > tall, "wrapped onto more lines: {} then {}", tall, ui.bounds(t).h);
+    }
+
+    #[test]
+    fn scrolled_out_content_is_not_entered_to_paint() {
+        let (ui, _, _, _) = scrolling();
+        let everything = Region::from_rect(Rect::new(0, 0, 400, 400));
+        ui.take_visits();
+        ui.batches(&everything);
+        assert_eq!(ui.take_visits().painted, 7, "the column, the title, the area, its content and the three boxes in view");
+    }
+
+    #[test]
+    fn beside_a_layer_the_pointer_still_reaches_only_what_is_in_view() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = Ui::new(1.0, (400, 400));
+            let panel = sized_box(&mut ui, 200.0, 40.0, 0x343844);
+            ui.set_layer(panel, true);
+            let tall = sized_box(&mut ui, 200.0, 400.0, 0x00ff00);
+            ui.set_on_click(tall, Rc::new(RefCell::new(|| {})), Scope::current());
+            let content = column(&mut ui, 0.0, &[panel, tall]);
+            let area = ui.new_scroll(sized(200.0, 150.0), Axes::VERTICAL);
+            ui.set_children(area, &[content]);
+            let col = column(&mut ui, 0.0, &[area]);
+            ui.set_root(col);
+            ui.layout();
+            assert_eq!(ui.hit(10.0, 100.0), Some(tall));
+            assert_eq!(ui.hit(10.0, 200.0), None, "below the area, though the box goes on");
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_sibling_stretched_by_wider_text_repaints_at_its_new_width() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let label = ui.new_text("Spin", 15.0, rgb(0xffffff));
+        let bar = ui.new_box(BoxStyle { background: Some(rgb(0xff0000)), ..BoxStyle::default() }, sized_h(10.0));
+        // A column that stretches its children: the bar is as wide as the label.
+        let col = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, align_self: Some(taffy::AlignItems::START), ..Style::default() });
+        ui.set_children(col, &[label, bar]);
+        let root = column(&mut ui, 0.0, &[col]);
+        ui.set_root(root);
+        ui.layout();
+        ui.take_damage();
+        let narrow = ui.extent(bar);
+        ui.set_text(label, "Spinning around and around");
+        ui.layout();
+        let wide = ui.extent(bar);
+        assert!(wide.x1 > narrow.x1 + 50, "{narrow:?} {wide:?}");
+        assert!(touches(&ui.take_damage(), Rect { x0: narrow.x1, ..wide }), "the part it grew into repaints");
+    }
+
+    fn sized_h(h: f32) -> Style {
+        Style { size: taffy::Size { width: Dimension::auto(), height: Dimension::length(h) }, ..Style::default() }
+    }
+
+    #[test]
+    fn text_painting_past_its_box_is_damaged_whole_when_it_moves() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let spacer = sized_box(&mut ui, 50.0, 10.0, 0x202020);
+        // A box far smaller than its text: the glyphs spill out of it.
+        let t = ui.new_text("Overflowing", 30.0, rgb(0xffffff));
+        ui.update_style(t, |s| s.size = taffy::Size { width: Dimension::length(10.0), height: Dimension::length(5.0) });
+        let col = column(&mut ui, 0.0, &[spacer, t]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        let before = ui.extent(t);
+        assert!(before.x1 > 30 && before.y1 > 20, "it spills: {before:?}");
+        ui.update_style(spacer, |s| s.size.height = Dimension::length(60.0));
+        ui.layout();
+        let d = ui.take_damage();
+        for e in [before, ui.extent(t)] {
+            let covered: i64 = d.rects().iter().map(|r| r.intersect(&e).area()).sum();
+            assert!(covered >= e.area(), "all of {e:?} in {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_node_moved_to_another_parent_paints_there() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let x = sized_box(&mut ui, 40.0, 20.0, 0xff0000);
+        let a = column(&mut ui, 0.0, &[x]);
+        // Its height kept, so that the other parent doesn't move when it empties.
+        ui.update_style(a, |s| s.size.height = Dimension::length(20.0));
+        let b = column(&mut ui, 0.0, &[]);
+        ui.update_style(b, |s| s.margin.top = taffy::LengthPercentageAuto::length(100.0));
+        let col = column(&mut ui, 0.0, &[a, b]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        let before = ui.extent(x);
+        ui.set_children(a, &[]);
+        ui.set_children(b, &[x]);
+        ui.layout();
+        let d = ui.take_damage();
+        let after = ui.extent(x);
+        assert!(after.y0 > before.y0, "{before:?} {after:?}");
+        assert!(touches(&d, before) && touches(&d, after), "{d:?}");
+    }
+
+    #[test]
+    fn a_list_row_moved_out_of_its_place_is_still_painted_and_reached_there() {
+        let s = reactive::root().child();
+        s.run(|| {
+            let mut ui = Ui::new(1.0, (400, 400));
+            let boxes: Vec<NodeId> = (0..10).map(|i| sized_box(&mut ui, 100.0, 20.0, 0x101010 * (i + 1))).collect();
+            let list = ui.new_list(Style::default());
+            ui.set_children(list, &boxes);
+            let col = column(&mut ui, 0.0, &[list]);
+            ui.set_root(col);
+            ui.set_on_click(boxes[2], Rc::new(RefCell::new(|| {})), Scope::current());
+            // Row 2 (40..60) drawn 100 lower, over rows 7 and 8.
+            ui.set_offset(boxes[2], (0.0, 100.0));
+            ui.layout();
+            assert_eq!(ui.bounds(boxes[2]).y, 140.0);
+            let strip = Region::from_rect(Rect::new(0, 145, 400, 150));
+            let drawn = &ui.batches(&strip)[0].instances;
+            assert!(drawn.iter().any(|i| i.color == rgb(0x303030)), "row 2 is drawn where it moved");
+            assert_eq!(ui.hit(10.0, 147.0), Some(boxes[2]));
+            assert_eq!(ui.hit(10.0, 47.0), None, "and not where it was");
+        });
+        s.dispose();
+    }
+
+    #[test]
+    fn a_row_moved_then_removed_before_layout_is_no_trouble() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let boxes: Vec<NodeId> = (0..3).map(|_| sized_box(&mut ui, 100.0, 20.0, 0x202020)).collect();
+        let list = ui.new_list(Style::default());
+        ui.set_children(list, &boxes);
+        let col = column(&mut ui, 0.0, &[list]);
+        ui.set_root(col);
+        ui.layout();
+        ui.set_offset(boxes[1], (0.0, 5.0));
+        ui.remove(boxes[1]);
+        ui.layout();
+        assert_eq!(ui.bounds(boxes[2]).y, 20.0);
+    }
+
+    #[test]
+    fn a_lists_new_padding_moves_its_rows() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let boxes: Vec<NodeId> = (0..3).map(|_| sized_box(&mut ui, 100.0, 20.0, 0x202020)).collect();
+        let list = ui.new_list(Style::default());
+        ui.set_children(list, &boxes);
+        let col = column(&mut ui, 0.0, &[list]);
+        ui.set_root(col);
+        ui.layout();
+        let y2 = ui.bounds(boxes[2]).y;
+        // Only from the top: its width, and so its rows' layout, stays.
+        ui.update_style(list, |s| s.padding.top = LengthPercentage::length(30.0));
+        ui.layout();
+        assert_eq!(ui.bounds(boxes[2]).y, y2 + 30.0);
+    }
+
+    #[test]
+    fn splicing_children_replaces_only_that_range() {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let boxes: Vec<NodeId> = (0..5).map(|i| sized_box(&mut ui, 100.0, 20.0, 0x101010 * (i + 1))).collect();
+        let col = column(&mut ui, 0.0, &boxes);
+        ui.set_root(col);
+        ui.layout();
+        let tall = sized_box(&mut ui, 100.0, 50.0, 0xff0000);
+        ui.splice_children(col, 1..3, &[tall]);
+        ui.layout();
+        assert!(!ui.is_alive(boxes[1]) || ui.node(boxes[1]).parent.is_none(), "replaced: detached");
+        assert_eq!(ui.bounds(tall).y, 20.0);
+        assert_eq!(ui.bounds(boxes[3]).y, 70.0, "after the 20 of box 0 and the 50 of the new one");
+        assert_eq!(ui.node(col).children, vec![boxes[0], tall, boxes[3], boxes[4]]);
+    }
+
+    #[test]
+    fn content_growing_below_the_view_repaints_only_the_scrollbar() {
+        let (mut ui, _, area, boxes) = scrolling();
+        let content = ui.node(area).children[0];
+        let more = sized_box(&mut ui, 200.0, 40.0, 0x00ff00);
+        let mut all = boxes.clone();
+        all.push(more);
+        ui.set_children(content, &all);
+        ui.layout();
+        let d = ui.take_damage();
+        let bar = Rect::new(200 - 12, 30, 12, 100);
+        assert!(!d.is_empty());
+        for r in d.rects() {
+            assert_eq!(r.intersect(&bar), *r, "{r:?} is outside the scrollbar {bar:?}");
+        }
+    }
+
+    /// A text per row in a list of 200 rows, 20 tall each, in a 100-tall scroll area at the top
+    /// of the window (logical 400 × 400): rows 0 to 4 show.
+    fn text_rows() -> (Ui, NodeId, Vec<NodeId>) {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let texts: Vec<NodeId> = (0..200)
+            .map(|i| {
+                let t = ui.new_text(&format!("row {i}"), 15.0, rgb(0xffffff));
+                ui.update_style(t, |s| s.size.height = Dimension::length(20.0));
+                t
+            })
+            .collect();
+        let list = ui.new_list(Style::default());
+        ui.set_children(list, &texts);
+        let area = ui.new_scroll(sized(300.0, 100.0), Axes::VERTICAL);
+        ui.set_children(area, &[list]);
+        let col = column(&mut ui, 0.0, &[area]);
+        ui.set_root(col);
+        ui.layout();
+        ui.take_damage();
+        (ui, area, texts)
+    }
+
+    fn glyphs(ui: &Ui, id: NodeId) -> usize {
+        match &ui.node(id).kind {
+            Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized).map_or(0, |b| b.glyphs.len()),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn only_texts_in_view_get_glyph_quads() {
+        let (mut ui, area, texts) = text_rows();
+        assert!(glyphs(&ui, texts[0]) > 0 && glyphs(&ui, texts[4]) > 0, "in view");
+        assert_eq!(glyphs(&ui, texts[10]), 0, "below the area");
+        assert_eq!(glyphs(&ui, texts[199]), 0);
+        // Rows 5 to 9 are laid out (near the view) but never drawn: scrolled into view, they get
+        // their glyphs.
+        assert_eq!(glyphs(&ui, texts[7]), 0);
+        ui.scroll_by(area, 60.0);
+        ui.layout();
+        assert!(glyphs(&ui, texts[5]) > 0 && glyphs(&ui, texts[7]) > 0, "scrolled into view");
+        let everything = Region::from_rect(Rect::new(0, 0, 400, 400));
+        let drawn = ui.batches(&everything)[0].instances.len();
+        assert!(drawn > 5 * 4, "their glyphs are drawn: {drawn}");
+    }
+
+    #[test]
+    fn rows_never_laid_out_stand_at_the_average_of_those_that_were() {
+        // 200 rows of 20, opened at the end (rows above it were stacked before any was laid
+        // out): laid out or estimated, the list measures 4,000, and the scrollbar is right.
+        let mut ui = Ui::new(1.0, (400, 400));
+        let texts: Vec<NodeId> = (0..200)
+            .map(|i| {
+                let t = ui.new_text(&format!("row {i}"), 15.0, rgb(0xffffff));
+                ui.update_style(t, |s| s.size.height = Dimension::length(20.0));
+                t
+            })
+            .collect();
+        let list = ui.new_list(Style::default());
+        ui.set_children(list, &texts);
+        let area = ui.new_scroll(sized(300.0, 100.0), Axes::VERTICAL);
+        ui.set_follow_end(area, true);
+        ui.set_children(area, &[list]);
+        let col = column(&mut ui, 0.0, &[area]);
+        ui.set_root(col);
+        ui.layout();
+        assert_eq!(ui.scroll_offset(area), 4000.0 - 100.0);
+        assert!(ui.bounds(texts[0]).h == 0.0, "the first rows were never laid out");
+    }
+
+    #[test]
+    fn rows_never_laid_out_follow_the_average_as_it_changes() {
+        // Rows 20 tall, then rows 60 tall: scrolled from the top to the end, the average rises, and
+        // every row never laid out stands at it.
+        let (mut ui, area, texts) = text_rows();
+        for &t in &texts[100..] {
+            ui.update_style(t, |s| s.size.height = Dimension::length(60.0));
+        }
+        ui.layout();
+        ui.scroll_by(area, 1e7);
+        ui.layout();
+        ui.scroll_by(area, 1e7);
+        ui.layout();
+        let list = ui.node(texts[0]).parent.unwrap();
+        let estimate = ui.node(list).list.as_deref().unwrap().estimate();
+        assert!(estimate > 21.0, "rows of 60 were laid out: {estimate}");
+        let never: Vec<_> = texts.iter().filter(|&&t| !ui.node(t).row_known).collect();
+        assert!(!never.is_empty());
+        for &&t in &never {
+            assert_eq!(ui.node(t).row_h, estimate);
+        }
+    }
+
+    #[test]
+    fn a_scroll_alone_gives_glyphs_to_what_it_brings_into_view() {
+        // Eight rows (160 tall) in a 100-tall area: all near the view, all laid out at once; rows
+        // 5 to 7, below the view, never drawn. Scrolling lays out nothing new.
+        let mut ui = Ui::new(1.0, (400, 400));
+        let texts: Vec<NodeId> = (0..8)
+            .map(|i| {
+                let t = ui.new_text(&format!("row {i}"), 15.0, rgb(0xffffff));
+                ui.update_style(t, |s| s.size.height = Dimension::length(20.0));
+                t
+            })
+            .collect();
+        let list = ui.new_list(Style::default());
+        ui.set_children(list, &texts);
+        let area = ui.new_scroll(sized(300.0, 100.0), Axes::VERTICAL);
+        ui.set_children(area, &[list]);
+        let col = column(&mut ui, 0.0, &[area]);
+        ui.set_root(col);
+        ui.layout();
+        assert_eq!(glyphs(&ui, texts[6]), 0);
+        ui.take_visits();
+        ui.scroll_by(area, 60.0);
+        ui.layout();
+        assert_eq!(ui.take_visits().rows, 0, "nothing new laid out");
+        assert!(glyphs(&ui, texts[6]) > 0, "scrolled into view");
+    }
+
+    #[test]
+    fn a_text_brought_into_view_without_being_laid_out_gets_its_glyphs() {
+        let (mut ui, _, texts) = text_rows();
+        // Laid out (near the view) but below it, then moved into view by an offset (its row's
+        // place is the same: it is moved whole).
+        assert_eq!(glyphs(&ui, texts[8]), 0);
+        ui.set_offset(texts[8], (0.0, -140.0));
+        ui.layout();
+        assert!(glyphs(&ui, texts[8]) > 0, "moved into view");
+        // Placed in view fully transparent: no glyphs until it fades in.
+        let faded = ui.new_text("faded", 15.0, rgb(0xffffff));
+        ui.set_opacity(faded, 0.0);
+        let list = ui.node(texts[0]).parent.unwrap();
+        ui.splice_children(list, 1..1, &[faded]);
+        ui.layout();
+        assert_eq!(glyphs(&ui, faded), 0, "transparent: nothing to draw");
+        ui.set_opacity(faded, 1.0);
+        ui.layout();
+        assert!(glyphs(&ui, faded) > 0, "faded in");
+        // Hidden while placed in view, then shown.
+        let hidden = ui.new_text("hidden", 15.0, rgb(0xffffff));
+        ui.set_visible(hidden, false);
+        ui.splice_children(list, 1..1, &[hidden]);
+        ui.layout();
+        assert_eq!(glyphs(&ui, hidden), 0);
+        ui.set_visible(hidden, true);
+        ui.layout();
+        assert!(glyphs(&ui, hidden) > 0, "shown");
+    }
+
+    #[test]
+    fn recoloring_a_text_in_view_damages_its_ink_not_an_estimate() {
+        let (mut ui, _, texts) = text_rows();
+        ui.set_text_color(texts[2], rgb(0xff0000));
+        let d = ui.take_damage();
+        assert_eq!(d.rects(), &[ui.extent(texts[2])]);
+        assert!(!touches(&d, ui.extent(texts[1])) && !touches(&d, ui.extent(texts[3])), "{d:?}");
+    }
+
+    #[test]
+    fn damage_of_text_never_drawn_still_covers_its_ink() {
+        // A text out of view has no glyph quads: what it may paint is estimated, generously.
+        let (mut ui, _, texts) = text_rows();
+        // Below the view, near enough to be laid out: shaped, never drawn.
+        let t = texts[8];
+        // Marks stacked above a capital reach far over the line: the estimate must still hold them.
+        ui.set_text(t, "A\u{30a}\u{301}\u{308}\u{30a}\u{301} q\u{323}\u{324}\u{325}");
+        ui.layout();
+        let Kind::Text(tn) = &ui.node(t).kind else { unreachable!() };
+        let estimate = text_ink(tn, 1.0);
+        let mut copy = TextSystem::new();
+        let mut block = copy.shape(&tn.text, tn.size, tn.color, 1.0);
+        TextSystem::break_lines(&mut block, tn.block.as_ref().unwrap().broken_at);
+        copy.rasterize(&mut block);
+        assert_eq!(block.ink.intersect(&estimate), block.ink, "{:?} within {estimate:?}", block.ink);
+    }
+
+    #[test]
+    fn a_layer_is_cropped_to_the_window_and_hidden_outside_it() {
+        let (mut ui, panel, _, _) = layered();
+        // The window is 400 logical wide (500 at 1.25); the panel 200, moved 300 right: half out.
+        ui.set_offset(panel, (300.0, 0.0));
+        ui.layout();
+        let info = ui.layer_info(panel).unwrap();
+        assert_eq!((info.position, info.size), ((300, 30), (100, 100)));
+        assert_eq!(info.source, Some((0.0, 0.0, 125.0, 125.0)));
+        // Entirely to the left of the window: not shown at all.
+        ui.set_offset(panel, (-260.0, 0.0));
+        ui.layout();
+        assert_eq!(ui.layer_info(panel).unwrap().alpha, 0.0);
+    }
+}

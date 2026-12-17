@@ -1,0 +1,382 @@
+//! Views: descriptions of UI that build their nodes once. A property is a constant, a signal or
+//! a closure; a dynamic one becomes an effect that sets that one property of that one node when
+//! what it reads changes. Nothing else reruns.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use taffy::{AlignItems, Dimension, JustifyContent, LengthPercentage, Style};
+
+use crate::motion::{self, Animatable, Transition};
+use crate::reactive::{self, Scope, Signal, Timer};
+use crate::ui::{Color, Handler, NodeId, Ui, rgb};
+
+/// Colors and sizes the widgets use.
+#[derive(Clone, Debug)]
+pub struct Theme {
+    pub background: Color,
+    pub text: Color,
+    pub dim: Color,
+    pub accent: Color,
+    pub button: Color,
+    pub button_hover: Color,
+    pub button_pressed: Color,
+    pub font_size: f32,
+}
+
+impl Default for Theme {
+    fn default() -> Theme {
+        Theme {
+            background: rgb(0x1e2026),
+            text: rgb(0xe6e8ee),
+            dim: rgb(0x8a8f9c),
+            accent: rgb(0x6ea8fe),
+            button: rgb(0x343844),
+            button_hover: rgb(0x444a59),
+            button_pressed: rgb(0x2a2d36),
+            font_size: 15.0,
+        }
+    }
+}
+
+/// What views build with: the tree, the theme, and the reactive runtime.
+pub struct Cx {
+    pub(crate) ui: Rc<RefCell<Ui>>,
+    pub(crate) theme: Rc<Theme>,
+}
+
+impl Cx {
+    pub(crate) fn new(ui: Rc<RefCell<Ui>>, theme: Rc<Theme>) -> Cx {
+        Cx { ui, theme }
+    }
+
+    pub(crate) fn fork(&self) -> Cx {
+        Cx { ui: self.ui.clone(), theme: self.theme.clone() }
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// A signal owned by the current scope.
+    pub fn signal<T: 'static>(&self, value: T) -> Signal<T> {
+        reactive::signal(value)
+    }
+
+    /// An effect owned by the current scope; see `reactive::effect`.
+    pub fn effect(&self, f: impl FnMut() + 'static) {
+        reactive::effect(f)
+    }
+
+    pub fn interval(&self, period: Duration, f: impl FnMut() + 'static) -> Timer {
+        reactive::interval(period, f)
+    }
+
+    pub fn timeout(&self, delay: Duration, f: impl FnMut() + 'static) -> Timer {
+        reactive::timeout(delay, f)
+    }
+
+    /// A signal that follows `target` (a value, signal or closure) by `transition`: see
+    /// `motion::animated`.
+    pub fn animated<T: Animatable>(&self, target: impl IntoProp<T>, transition: Transition) -> Signal<T> {
+        motion::animated(target.into_prop(), transition)
+    }
+}
+
+/// Any view, its type erased: for choosing between views of different types.
+pub struct AnyView(Box<dyn FnOnce(&mut Cx) -> NodeId>);
+
+impl AnyView {
+    pub fn new(view: impl View + 'static) -> AnyView {
+        AnyView(Box::new(move |cx| view.build(cx)))
+    }
+}
+
+impl View for AnyView {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        (self.0)(cx)
+    }
+}
+
+/// Something that builds nodes, once.
+pub trait View {
+    fn build(self, cx: &mut Cx) -> NodeId;
+}
+
+/// Children: a tuple of views, or a `Vec` of one kind.
+pub trait ViewSeq {
+    fn build_seq(self, cx: &mut Cx) -> Vec<NodeId>;
+}
+
+impl<V: View> ViewSeq for Vec<V> {
+    fn build_seq(self, cx: &mut Cx) -> Vec<NodeId> {
+        self.into_iter().map(|v| v.build(cx)).collect()
+    }
+}
+
+macro_rules! view_tuples {
+    ($($name:ident)+) => {
+        impl<$($name: View),+> ViewSeq for ($($name,)+) {
+            #[allow(non_snake_case)]
+            fn build_seq(self, cx: &mut Cx) -> Vec<NodeId> {
+                let ($($name,)+) = self;
+                vec![$($name.build(cx)),+]
+            }
+        }
+    };
+}
+
+view_tuples!(A);
+view_tuples!(A B);
+view_tuples!(A B C);
+view_tuples!(A B C D);
+view_tuples!(A B C D E);
+view_tuples!(A B C D E F);
+view_tuples!(A B C D E F G);
+view_tuples!(A B C D E F G H);
+view_tuples!(A B C D E F G H I);
+view_tuples!(A B C D E F G H I J);
+view_tuples!(A B C D E F G H I J K);
+view_tuples!(A B C D E F G H I J K L);
+
+// Properties.
+
+/// A property's value: fixed, or worked out again whenever what it reads changes.
+pub enum Prop<T> {
+    Const(T),
+    Dyn(Rc<dyn Fn() -> T>),
+}
+
+impl<T: 'static> Prop<T> {
+    /// Calls `apply` with the value now and, if dynamic, again whenever it changes.
+    pub fn bind(self, mut apply: impl FnMut(T) + 'static) {
+        match self {
+            Prop::Const(v) => apply(v),
+            Prop::Dyn(f) => reactive::effect(move || apply(f())),
+        }
+    }
+
+    /// The value now, without depending on it.
+    pub fn get_untracked(&self) -> T
+    where
+        T: Clone,
+    {
+        match self {
+            Prop::Const(v) => v.clone(),
+            Prop::Dyn(f) => reactive::untrack(|| f()),
+        }
+    }
+}
+
+/// What a builder method takes for a property: a value, a signal, or a closure.
+pub trait IntoProp<T> {
+    fn into_prop(self) -> Prop<T>;
+}
+
+impl<T, F, R> IntoProp<T> for F
+where
+    F: Fn() -> R + 'static,
+    R: Into<T>,
+{
+    fn into_prop(self) -> Prop<T> {
+        Prop::Dyn(Rc::new(move || self().into()))
+    }
+}
+
+impl<T: Clone + 'static> IntoProp<T> for Signal<T> {
+    fn into_prop(self) -> Prop<T> {
+        Prop::Dyn(Rc::new(move || self.get()))
+    }
+}
+
+impl IntoProp<String> for &str {
+    fn into_prop(self) -> Prop<String> {
+        Prop::Const(self.to_owned())
+    }
+}
+
+impl IntoProp<String> for String {
+    fn into_prop(self) -> Prop<String> {
+        Prop::Const(self)
+    }
+}
+
+impl IntoProp<f32> for f32 {
+    fn into_prop(self) -> Prop<f32> {
+        Prop::Const(self)
+    }
+}
+
+impl IntoProp<bool> for bool {
+    fn into_prop(self) -> Prop<bool> {
+        Prop::Const(self)
+    }
+}
+
+impl IntoProp<(f32, f32)> for (f32, f32) {
+    fn into_prop(self) -> Prop<(f32, f32)> {
+        Prop::Const(self)
+    }
+}
+
+impl IntoProp<Color> for Color {
+    fn into_prop(self) -> Prop<Color> {
+        Prop::Const(self)
+    }
+}
+
+// Modifiers every view takes.
+
+pub(crate) enum Modifier {
+    /// Changes the node's Taffy style: layout class.
+    Layout(Box<dyn FnOnce(&mut Style)>),
+    Background(Prop<Color>),
+    Border(f32, Prop<Color>),
+    Radius(f32),
+    Visible(Prop<bool>),
+    Offset(Prop<(f32, f32)>),
+    Opacity(Prop<f32>),
+    Layer,
+    OnClick(Handler),
+}
+
+/// A view with one modifier applied after it's built.
+pub struct Styled<V> {
+    inner: V,
+    modifier: Modifier,
+}
+
+impl<V: View> View for Styled<V> {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = self.inner.build(cx);
+        let ui = cx.ui.clone();
+        match self.modifier {
+            Modifier::Layout(f) => ui.borrow_mut().update_style(id, f),
+            Modifier::Background(p) => p.bind(move |c| ui.borrow_mut().set_background(id, Some(c))),
+            Modifier::Border(width, p) => p.bind(move |c| ui.borrow_mut().set_border(id, width, c)),
+            Modifier::Radius(r) => ui.borrow_mut().set_radius(id, r),
+            Modifier::Visible(p) => p.bind(move |v| ui.borrow_mut().set_visible(id, v)),
+            Modifier::Offset(p) => p.bind(move |o| ui.borrow_mut().set_offset(id, o)),
+            Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
+            Modifier::Layer => ui.borrow_mut().set_layer(id, true),
+            Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
+        }
+        id
+    }
+}
+
+fn lp(v: f32) -> LengthPercentage {
+    LengthPercentage::length(v)
+}
+
+fn styled<V>(inner: V, modifier: Modifier) -> Styled<V> {
+    Styled { inner, modifier }
+}
+
+/// Builder methods for every view.
+pub trait ViewExt: View + Sized {
+    fn layout(self, f: impl FnOnce(&mut Style) + 'static) -> Styled<Self> {
+        styled(self, Modifier::Layout(Box::new(f)))
+    }
+
+    fn padding(self, all: f32) -> Styled<Self> {
+        self.layout(move |s| s.padding = taffy::Rect { left: lp(all), right: lp(all), top: lp(all), bottom: lp(all) })
+    }
+
+    fn padding_xy(self, x: f32, y: f32) -> Styled<Self> {
+        self.layout(move |s| s.padding = taffy::Rect { left: lp(x), right: lp(x), top: lp(y), bottom: lp(y) })
+    }
+
+    fn gap(self, gap: f32) -> Styled<Self> {
+        self.layout(move |s| s.gap = taffy::Size { width: lp(gap), height: lp(gap) })
+    }
+
+    fn size(self, w: f32, h: f32) -> Styled<Self> {
+        self.layout(move |s| s.size = taffy::Size { width: Dimension::length(w), height: Dimension::length(h) })
+    }
+
+    fn width(self, w: f32) -> Styled<Self> {
+        self.layout(move |s| s.size.width = Dimension::length(w))
+    }
+
+    fn height(self, h: f32) -> Styled<Self> {
+        self.layout(move |s| s.size.height = Dimension::length(h))
+    }
+
+    fn min_width(self, w: f32) -> Styled<Self> {
+        self.layout(move |s| s.min_size.width = taffy::LengthPercentageAuto::length(w))
+    }
+
+    fn max_width(self, w: f32) -> Styled<Self> {
+        self.layout(move |s| s.max_size.width = taffy::LengthPercentageAuto::length(w))
+    }
+
+    /// Takes this share of the space left in its row or column.
+    fn grow(self, factor: f32) -> Styled<Self> {
+        self.layout(move |s| s.flex_grow = factor)
+    }
+
+    /// Children centered across the main axis (vertically in a row).
+    fn align_center(self) -> Styled<Self> {
+        self.layout(|s| s.align_items = AlignItems::CENTER)
+    }
+
+    /// Children kept at the start across the main axis instead of stretched.
+    fn align_start(self) -> Styled<Self> {
+        self.layout(|s| s.align_items = AlignItems::START)
+    }
+
+    fn justify_center(self) -> Styled<Self> {
+        self.layout(|s| s.justify_content = JustifyContent::CENTER)
+    }
+
+    fn justify_between(self) -> Styled<Self> {
+        self.layout(|s| s.justify_content = JustifyContent::SPACE_BETWEEN)
+    }
+
+    fn background(self, color: impl IntoProp<Color>) -> Styled<Self> {
+        styled(self, Modifier::Background(color.into_prop()))
+    }
+
+    /// A border drawn inside the box; it takes no space.
+    fn border(self, width: f32, color: impl IntoProp<Color>) -> Styled<Self> {
+        styled(self, Modifier::Border(width, color.into_prop()))
+    }
+
+    fn radius(self, radius: f32) -> Styled<Self> {
+        styled(self, Modifier::Radius(radius))
+    }
+
+    /// Hidden, it keeps its space and paints nothing, nor does anything under it.
+    fn visible(self, visible: impl IntoProp<bool>) -> Styled<Self> {
+        styled(self, Modifier::Visible(visible.into_prop()))
+    }
+
+    /// Moves it (and what it holds) by `dx`, `dy` logical pixels, without taking or giving up
+    /// layout space: nothing is laid out again. Animate it with `cx.animated`. On a `.layer()`
+    /// the compositor moves it, in whole logical pixels, with nothing redrawn.
+    fn offset(self, offset: impl IntoProp<(f32, f32)>) -> Styled<Self> {
+        styled(self, Modifier::Offset(offset.into_prop()))
+    }
+
+    /// Its opacity, 0 to 1, multiplied into what it holds. Fully transparent, it paints nothing
+    /// (but still takes pointer input). On a `.layer()` the compositor applies it.
+    fn opacity(self, opacity: impl IntoProp<f32>) -> Styled<Self> {
+        styled(self, Modifier::Opacity(opacity.into_prop()))
+    }
+
+    /// Renders it, and what it holds, into a surface of its own that the compositor places,
+    /// fades and crops: moving or fading it then redraws nothing. It floats above everything
+    /// that isn't in a layer, and costs a swapchain; use it for large things that move.
+    fn layer(self) -> Styled<Self> {
+        styled(self, Modifier::Layer)
+    }
+
+    /// Runs `f` on a click: pressed and released over it.
+    fn on_click(self, f: impl FnMut() + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnClick(Rc::new(RefCell::new(f))))
+    }
+}
+
+impl<V: View> ViewExt for V {}

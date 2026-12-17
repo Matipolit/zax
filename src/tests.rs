@@ -1,0 +1,812 @@
+//! The public API, headless: views built through `Driver`, input in, exact damage out.
+
+use std::time::{Duration, Instant};
+
+use crate::damage::Region;
+use crate::geom::Rect;
+use crate::reactive;
+use crate::ui::NodeId;
+use crate::{Cx, Driver, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
+
+/// The demo's window, as the design's target code writes it.
+fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
+    let count = cx.signal(0);
+    let spinning = cx.signal(spin);
+    column((
+        text("zax").size(24.0),
+        text("Only what changes is drawn, and only when it changes.").dim(),
+        row((
+            button("Click me").on_click(move || count.update(|c| *c += 1)),
+            text(move || format!("Clicked {} times", count.get())),
+        ))
+        .gap(16.0)
+        .align_center(),
+        row((
+            button(move || if spinning.get() { "Stop" } else { "Spin" }).on_click(move || spinning.update(|s| *s = !*s)),
+            spinner().visible(spinning),
+        ))
+        .gap(16.0)
+        .align_center(),
+        text_field().placeholder("Click to focus; the caret blinks").autofocus(focus),
+    ))
+    .padding(24.0)
+    .gap(12.0)
+    .align_start()
+}
+
+fn driver(spin: bool, focus: bool) -> Driver {
+    let d = Driver::new(1.25, (1000, 800), Theme::default(), move |cx| demo(cx, spin, focus));
+    d.ui.borrow_mut().take_damage();
+    d
+}
+
+fn node(d: &Driver, text: &str) -> NodeId {
+    d.ui.borrow().find_text(text).unwrap_or_else(|| panic!("no text {text:?}"))
+}
+
+/// Moves the pointer to the middle of the text's box.
+fn point_at(d: &mut Driver, text: &str) {
+    let b = d.ui.borrow().bounds(node(d, text));
+    d.pointer_move(b.x + b.w / 2.0, b.y + b.h / 2.0);
+}
+
+fn click(d: &mut Driver, text: &str) {
+    point_at(d, text);
+    d.press();
+    d.release();
+    d.update();
+}
+
+fn damage(d: &mut Driver) -> Region {
+    d.update();
+    d.ui.borrow_mut().take_damage()
+}
+
+fn touches(region: &Region, r: Rect) -> bool {
+    region.rects().iter().any(|x| x.intersects(&r))
+}
+
+fn extent(d: &Driver, text: &str) -> Rect {
+    d.ui.borrow().extent(node(d, text))
+}
+
+#[test]
+fn the_demo_lays_out_as_rows_and_a_column() {
+    let d = driver(false, false);
+    let ui = d.ui.borrow();
+    let title = ui.bounds(node(&d, "zax"));
+    let click_me = ui.bounds(node(&d, "Click me"));
+    let label = ui.bounds(node(&d, "Clicked 0 times"));
+    assert_eq!((title.x, title.y), (24.0, 24.0));
+    assert!(click_me.y > title.y + title.h, "the button row is below the title");
+    assert!(label.x > click_me.x + click_me.w, "the label is right of the button");
+}
+
+#[test]
+fn a_click_on_the_counter_damages_the_button_and_the_label_only() {
+    let mut d = driver(false, false);
+    point_at(&mut d, "Click me");
+    damage(&mut d);
+    let (title, field, spin) = (extent(&d, "zax"), extent(&d, "Click to focus; the caret blinks"), extent(&d, "Spin"));
+    let before = extent(&d, "Clicked 0 times");
+    d.press();
+    d.release();
+    let region = damage(&mut d);
+    assert!(touches(&region, before), "the label: {region:?}");
+    assert!(touches(&region, extent(&d, "Clicked 1 times")));
+    for other in [title, field, spin] {
+        assert!(!touches(&region, other), "{other:?} was damaged: {region:?}");
+    }
+}
+
+#[test]
+fn hovering_a_button_damages_only_that_button() {
+    let mut d = driver(false, false);
+    let label = extent(&d, "Clicked 0 times");
+    point_at(&mut d, "Click me");
+    let region = damage(&mut d);
+    assert!(touches(&region, extent(&d, "Click me")));
+    assert!(!touches(&region, label));
+    assert!(!touches(&region, extent(&d, "Spin")));
+    // Moving within the button changes nothing.
+    let b = d.ui.borrow().bounds(node(&d, "Click me"));
+    d.pointer_move(b.x + 1.0, b.y + 1.0);
+    assert!(damage(&mut d).is_empty());
+}
+
+#[test]
+fn an_idle_window_does_nothing() {
+    let mut d = driver(false, false);
+    assert_eq!(d.next_deadline(), None, "no timer runs");
+    assert!(damage(&mut d).is_empty());
+    assert!(!d.ui.borrow_mut().layout());
+}
+
+#[test]
+fn a_hidden_spinner_runs_no_timer_and_a_shown_one_does() {
+    let mut d = driver(false, false);
+    assert_eq!(d.next_deadline(), None);
+    click(&mut d, "Spin");
+    assert!(d.next_deadline().is_some(), "spinning");
+    click(&mut d, "Stop");
+    assert_eq!(d.next_deadline(), None, "stopped");
+}
+
+#[test]
+fn a_spinner_step_damages_only_the_spinner() {
+    let mut d = driver(true, false);
+    d.pointer_leave();
+    damage(&mut d);
+    let now = d.next_deadline().unwrap() + Duration::from_millis(100);
+    assert_eq!(d.run_timers(now), 1);
+    let region = damage(&mut d);
+    assert!(!region.is_empty());
+    for other in ["zax", "Stop", "Clicked 0 times", "Click to focus; the caret blinks"] {
+        assert!(!touches(&region, extent(&d, other)), "{other} was damaged: {region:?}");
+    }
+    // The spinner's box is small: less than 40×40 physical pixels.
+    assert!(region.area() < 40 * 40, "{region:?}");
+}
+
+#[test]
+fn focusing_the_field_starts_the_caret_and_clicking_elsewhere_stops_it() {
+    let mut d = driver(false, false);
+    assert_eq!(d.next_deadline(), None);
+    click(&mut d, "Click to focus; the caret blinks");
+    assert!(d.next_deadline().is_some(), "the caret blinks");
+    d.pointer_move(900.0 / 1.25, 700.0 / 1.25);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(d.next_deadline(), None, "unfocused, nothing blinks");
+}
+
+#[test]
+fn a_caret_blink_damages_only_the_caret() {
+    let mut d = driver(false, true);
+    damage(&mut d);
+    let now = d.next_deadline().unwrap() + Duration::from_millis(1);
+    d.run_timers(now);
+    let region = damage(&mut d);
+    assert!(!region.is_empty());
+    assert!(region.area() < 10 * 40, "a caret's sliver: {region:?}");
+    assert!(!touches(&region, extent(&d, "Clicked 0 times")));
+}
+
+#[test]
+fn autofocus_starts_focused() {
+    let d = driver(false, true);
+    assert!(d.next_deadline().is_some());
+}
+
+#[test]
+fn dropping_the_driver_frees_everything_it_made() {
+    let before = reactive::counts();
+    let d = driver(true, true);
+    assert_ne!(reactive::counts(), before);
+    drop(d);
+    assert_eq!(reactive::counts(), before);
+}
+
+// for_each
+
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    id: u32,
+    text: String,
+}
+
+fn rows(items: &[(u32, &str)]) -> Vec<Row> {
+    items.iter().map(|(id, t)| Row { id: *id, text: (*t).to_owned() }).collect()
+}
+
+fn list_driver(items: Vec<Row>) -> (Driver, Signal<Vec<Row>>) {
+    let mut list = None;
+    let d = Driver::new(1.0, (800, 600), Theme::default(), |cx| {
+        let items = cx.signal(items);
+        list = Some(items);
+        for_each(items, |r: &Row| r.id, |r: Signal<Row>| text(move || r.with(|r| r.text.clone())))
+    });
+    d.ui.borrow_mut().take_damage();
+    (d, list.unwrap())
+}
+
+#[test]
+fn a_list_builds_a_view_per_item_in_order() {
+    let (d, _) = list_driver(rows(&[(1, "one"), (2, "two"), (3, "three")]));
+    let ui = d.ui.borrow();
+    let ys: Vec<f32> = ["one", "two", "three"].iter().map(|t| ui.bounds(ui.find_text(t).unwrap()).y).collect();
+    assert!(ys[0] < ys[1] && ys[1] < ys[2], "{ys:?}");
+}
+
+#[test]
+fn appending_to_a_list_keeps_the_items_it_had() {
+    let (mut d, list) = list_driver(rows(&[(1, "one"), (2, "two")]));
+    let (one, two) = (node(&d, "one"), node(&d, "two"));
+    let (e1, e2) = (extent(&d, "one"), extent(&d, "two"));
+    list.update(|v| v.extend(rows(&[(3, "three")])));
+    let region = damage(&mut d);
+    assert_eq!((node(&d, "one"), node(&d, "two")), (one, two), "not rebuilt");
+    assert!(!touches(&region, e1) && !touches(&region, e2), "kept items aren't repainted: {region:?}");
+    assert!(touches(&region, extent(&d, "three")));
+}
+
+#[test]
+fn removing_an_item_disposes_what_it_made_and_moves_what_followed() {
+    let (mut d, list) = list_driver(rows(&[(1, "one"), (2, "two"), (3, "three")]));
+    let before = reactive::counts();
+    let y3 = d.ui.borrow().bounds(node(&d, "three")).y;
+    let gone = node(&d, "two");
+    list.update(|v| v.retain(|r| r.id != 2));
+    damage(&mut d);
+    assert!(!d.ui.borrow().is_alive(gone));
+    assert!(d.ui.borrow().bounds(node(&d, "three")).y < y3, "three moved up");
+    let after = reactive::counts();
+    assert!(after.0 < before.0 && after.1 < before.1, "its signal and effect went: {before:?} → {after:?}");
+}
+
+#[test]
+fn reordering_a_list_moves_its_items_without_rebuilding_them() {
+    let (mut d, list) = list_driver(rows(&[(1, "one"), (2, "two")]));
+    let (one, two) = (node(&d, "one"), node(&d, "two"));
+    list.set(rows(&[(2, "two"), (1, "one")]));
+    damage(&mut d);
+    let ui = d.ui.borrow();
+    assert_eq!((ui.find_text("one"), ui.find_text("two")), (Some(one), Some(two)));
+    assert!(ui.bounds(two).y < ui.bounds(one).y);
+}
+
+#[test]
+fn a_changed_item_updates_in_place_and_alone() {
+    let (mut d, list) = list_driver(rows(&[(1, "one"), (2, "two")]));
+    let one = node(&d, "one");
+    let e2 = extent(&d, "two");
+    list.update(|v| v[0].text = "uno".into());
+    let region = damage(&mut d);
+    assert_eq!(node(&d, "uno"), one, "the same node, new text");
+    assert!(!touches(&region, e2), "the other item isn't touched: {region:?}");
+    // An equal value reruns nothing.
+    list.update(|_| {});
+    assert!(damage(&mut d).is_empty());
+}
+
+#[test]
+fn a_spinners_first_step_is_one_step_after_it_starts() {
+    let built = Instant::now();
+    let d = driver(true, false);
+    let first = d.next_deadline().unwrap();
+    let step = Duration::from_nanos(1_000_000_000 / 12);
+    assert!(first >= built + step && first <= Instant::now() + step, "{:?} after building", first - built);
+}
+
+// scroll
+
+/// A 300-tall window: a header, then a scroll area filling the rest, holding 50 rows.
+fn scroll_driver() -> Driver {
+    let d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let items = cx.signal((0..50u32).map(|i| Row { id: i, text: format!("Row {i}") }).collect::<Vec<_>>());
+        column((text("Header"), scroll(for_each(items, |r: &Row| r.id, |r: Signal<Row>| text(move || r.with(|r| r.text.clone())))).grow(1.0)))
+    });
+    d.ui.borrow_mut().take_damage();
+    d
+}
+
+#[test]
+fn the_wheel_scrolls_the_list_and_leaves_the_header_alone() {
+    let mut d = scroll_driver();
+    let header = extent(&d, "Header");
+    let y0 = d.ui.borrow().bounds(node(&d, "Row 0")).y;
+    d.pointer_move(50.0, 150.0);
+    assert!(d.scroll(48.0));
+    let region = damage(&mut d);
+    assert_eq!(d.ui.borrow().bounds(node(&d, "Row 0")).y, y0 - 48.0);
+    assert!(!region.is_empty() && !touches(&region, header), "{region:?}");
+    // Over the header, the wheel scrolls nothing.
+    d.pointer_move(10.0, 5.0);
+    assert!(!d.scroll(48.0));
+}
+
+#[test]
+fn a_row_scrolled_out_of_view_changes_nothing_on_screen() {
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let items = cx.signal((0..50u32).map(|i| Row { id: i, text: format!("Row {i}") }).collect::<Vec<_>>());
+        LIST.with(|l| l.set(Some(items)));
+        column((text("Header"), scroll(for_each(items, |r: &Row| r.id, |r: Signal<Row>| text(move || r.with(|r| r.text.clone())))).grow(1.0)))
+    });
+    d.ui.borrow_mut().take_damage();
+    let items = LIST.with(|l| l.get()).unwrap();
+    items.update(|v| v[40].text = "Row forty".into());
+    assert!(damage(&mut d).is_empty(), "row 40 is far below the window");
+    items.update(|v| v[1].text = "Row one".into());
+    assert!(!damage(&mut d).is_empty(), "row 1 is in view");
+}
+
+thread_local! {
+    static LIST: std::cell::Cell<Option<Signal<Vec<Row>>>> = const { std::cell::Cell::new(None) };
+}
+
+// Scrolling physics, end to end.
+
+fn row0_y(d: &Driver) -> f32 {
+    d.ui.borrow().bounds(node(d, "Row 0")).y
+}
+
+/// Steps animations every 16 ms from `from` until they stop; returns how many frames it took.
+fn settle(d: &mut Driver, from: Instant) -> usize {
+    let mut frames = 0;
+    while d.animating() && frames < 1000 {
+        frames += 1;
+        d.animate(from + Duration::from_millis(16 * frames as u64));
+        d.update();
+    }
+    frames
+}
+
+#[test]
+fn a_touchpad_swipe_flings_on_and_then_goes_quiet() {
+    let mut d = scroll_driver();
+    d.pointer_move(50.0, 150.0);
+    let y0 = row0_y(&d);
+    for i in 0..8 {
+        d.scroll_finger(12.0, i * 10);
+    }
+    d.update();
+    let swiped = y0 - row0_y(&d);
+    let now = Instant::now();
+    d.scroll_stop(80, now);
+    assert!(d.animating(), "it flings");
+    let frames = settle(&mut d, now);
+    assert!(frames > 10 && frames < 1000, "{frames} frames");
+    assert!(y0 - row0_y(&d) > swiped * 2.0, "it went on well past the swipe");
+    // At rest: no frames wanted, no timers, nothing damaged.
+    damage(&mut d);
+    assert!(!d.animating());
+    assert_eq!(d.next_deadline(), None);
+    assert!(damage(&mut d).is_empty());
+}
+
+#[test]
+fn pulling_past_the_top_stretches_and_springs_back() {
+    let mut d = scroll_driver();
+    d.pointer_move(50.0, 150.0);
+    let y0 = row0_y(&d);
+    d.scroll_finger(-100.0, 0);
+    d.update();
+    let stretched = row0_y(&d) - y0;
+    assert!(stretched > 20.0 && stretched < 100.0, "the rubber band gives less than the push: {stretched}");
+    let header = extent(&d, "Header");
+    damage(&mut d);
+    let now = Instant::now();
+    d.scroll_stop(200, now);
+    d.animate(now + Duration::from_millis(16));
+    let region = damage(&mut d);
+    assert!(!touches(&region, header), "the bounce stays in the scroll area: {region:?}");
+    settle(&mut d, now);
+    assert_eq!(row0_y(&d), y0, "back at the top");
+}
+
+#[test]
+fn a_wheel_notch_glides_and_lands() {
+    let mut d = scroll_driver();
+    d.pointer_move(50.0, 150.0);
+    let y0 = row0_y(&d);
+    let now = Instant::now();
+    assert!(d.scroll_wheel(48.0, now));
+    d.animate(now + Duration::from_millis(16));
+    d.update();
+    let first = y0 - row0_y(&d);
+    assert!(first > 5.0 && first < 48.0, "moving at once, not there yet: {first}");
+    let frames = settle(&mut d, now);
+    assert_eq!(y0 - row0_y(&d), 48.0);
+    assert!(frames < 30, "landed in {frames} frames");
+}
+
+#[test]
+fn a_touch_catches_a_fling() {
+    let mut d = scroll_driver();
+    d.pointer_move(50.0, 150.0);
+    for i in 0..8 {
+        d.scroll_finger(12.0, i * 10);
+    }
+    let now = Instant::now();
+    d.scroll_stop(80, now);
+    d.animate(now + Duration::from_millis(100));
+    d.hold(now + Duration::from_millis(100));
+    d.update();
+    let caught = row0_y(&d);
+    assert!(!d.animating());
+    d.hold_end(now + Duration::from_millis(150));
+    d.animate(now + Duration::from_millis(300));
+    d.update();
+    assert_eq!(row0_y(&d), caught);
+}
+
+#[test]
+fn a_swipe_stays_with_its_list_when_the_pointer_drifts() {
+    let mut d = scroll_driver();
+    d.pointer_move(50.0, 150.0);
+    let y0 = row0_y(&d);
+    d.scroll_finger(20.0, 0);
+    d.pointer_move(10.0, 5.0);
+    d.scroll_finger(20.0, 10);
+    d.update();
+    assert_eq!(y0 - row0_y(&d), 40.0);
+}
+
+// Animation through the public API.
+
+use crate::{Transition, motion::Animatable};
+
+/// A title, then a 100×40 panel shown or not (by opacity, or by offset), then a footer.
+fn panel_driver(by_offset: bool) -> (Driver, Signal<bool>) {
+    let mut open = None;
+    let d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let shown = cx.signal(true);
+        open = Some(shown);
+        let opacity = cx.animated(move || if shown.get() { 1.0f32 } else { 0.0 }, Transition::spring());
+        let offset = cx.animated(move || if shown.get() { (0.0f32, 0.0f32) } else { (150.0, 0.0) }, Transition::spring());
+        let panel = text("Panel").width(100.0).height(40.0).background(crate::rgb(0x343844));
+        let panel: Box<dyn FnOnce() -> crate::view::AnyView> = if by_offset {
+            Box::new(move || crate::view::AnyView::new(panel.offset(offset)))
+        } else {
+            Box::new(move || crate::view::AnyView::new(panel.opacity(opacity)))
+        };
+        column((text("Title"), panel(), text("Footer"))).align_start()
+    });
+    d.ui.borrow_mut().take_damage();
+    (d, open.unwrap())
+}
+
+fn settle_at(d: &mut Driver, from: Instant) -> usize {
+    let mut frames = 0;
+    while d.animating() && frames < 1000 {
+        frames += 1;
+        d.animate(from + Duration::from_millis(16 * frames as u64));
+        d.update();
+    }
+    frames
+}
+
+#[test]
+fn fading_a_view_out_animates_it_and_then_paints_nothing() {
+    let (mut d, open) = panel_driver(false);
+    let (title, footer, panel) = (extent(&d, "Title"), extent(&d, "Footer"), extent(&d, "Panel"));
+    open.set(false);
+    d.update();
+    assert!(d.animating());
+    let now = Instant::now();
+    d.animate(now + Duration::from_millis(60));
+    let region = damage(&mut d);
+    assert!(touches(&region, panel) && !touches(&region, title) && !touches(&region, footer), "{region:?}");
+    let frames = settle_at(&mut d, now);
+    assert!(frames > 3 && frames < 100, "{frames}");
+    assert!(d.ui.borrow().extent(node(&d, "Panel")).is_empty(), "fully faded, it paints nothing");
+    damage(&mut d);
+    assert!(!d.animating() && damage(&mut d).is_empty());
+}
+
+#[test]
+fn sliding_a_view_moves_it_without_touching_its_neighbours() {
+    let (mut d, open) = panel_driver(true);
+    let (footer, x0) = (extent(&d, "Footer"), d.ui.borrow().bounds(node(&d, "Panel")).x);
+    open.set(false);
+    d.update();
+    let now = Instant::now();
+    d.animate(now + Duration::from_millis(60));
+    let region = damage(&mut d);
+    let x = d.ui.borrow().bounds(node(&d, "Panel")).x;
+    assert!(x > x0 && x < x0 + 150.0, "partway: {x}");
+    assert!(!touches(&region, footer), "{region:?}");
+    settle_at(&mut d, now);
+    assert_eq!(d.ui.borrow().bounds(node(&d, "Panel")).x, x0 + 150.0);
+    assert_eq!(extent(&d, "Footer"), footer, "the footer never moved: an offset doesn't take layout space");
+}
+
+#[test]
+fn an_animated_color_fades_through_linear_light() {
+    let black: crate::Color = [0.0, 0.0, 0.0, 1.0];
+    let mid: Vec<f32> = black.channels().iter().zip([1.0f32, 1.0, 1.0, 1.0].channels()).map(|(a, b)| (a + b) / 2.0).collect();
+    assert!(crate::Color::from_channels(&mid)[0] > 0.7);
+}
+
+// Lists and rows.
+
+/// `n` rows of text, "row 0" to "row n-1", shown by `for_rows` with a gap of 10 and a padding of
+/// 8, in a window 300 wide.
+fn rows_driver(n: usize) -> (Driver, Rows<String>) {
+    let mut store = None;
+    let d = Driver::new(1.0, (300, 600), Theme::default(), |_| {
+        let rows = Rows::new((0..n).map(|i| format!("row {i}")));
+        store = Some(rows);
+        for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(10.0).padding(8.0)
+    });
+    d.ui.borrow_mut().take_damage();
+    d.ui.borrow().take_visits();
+    (d, store.unwrap())
+}
+
+fn y_of(d: &Driver, text: &str) -> f32 {
+    d.ui.borrow().bounds(node(d, text)).y
+}
+
+#[test]
+fn a_list_stacks_its_rows_inside_its_padding_with_its_gap() {
+    let (d, _) = rows_driver(3);
+    let ui = d.ui.borrow();
+    let b: Vec<_> = (0..3).map(|i| ui.bounds(ui.find_text(&format!("row {i}")).unwrap())).collect();
+    assert_eq!((b[0].x, b[0].y), (8.0, 8.0));
+    assert_eq!(b[1].y, b[0].y + b[0].h + 10.0);
+    assert_eq!(b[2].y, b[1].y + b[1].h + 10.0);
+    assert_eq!(b[0].w, 300.0 - 16.0, "a row fills the list's width");
+}
+
+#[test]
+fn changing_a_row_lays_out_that_row_alone() {
+    let (mut d, rows) = rows_driver(100);
+    let (e1, y6) = (extent(&d, "row 1"), y_of(&d, "row 6"));
+    rows.set(5, "row five".into());
+    let region = damage(&mut d);
+    let v = d.ui.borrow().take_visits();
+    assert_eq!(v.rows, 1, "{v:?}");
+    assert!(v.placed <= 3 && v.moved == 0, "{v:?}");
+    assert_eq!(y_of(&d, "row 6"), y6, "the same height: nothing moved");
+    assert!(touches(&region, extent(&d, "row five")) && !touches(&region, e1), "{region:?}");
+}
+
+#[test]
+fn a_row_that_grows_moves_the_rows_after_it_whole() {
+    let (mut d, rows) = rows_driver(20);
+    let (y5, y15) = (y_of(&d, "row 5"), y_of(&d, "row 15"));
+    rows.set(10, "a row long enough to wrap onto a second line in a list this narrow".into());
+    damage(&mut d);
+    let v = d.ui.borrow().take_visits();
+    assert_eq!((v.rows, v.moved), (1, 9), "the row laid out, the nine after it moved: {v:?}");
+    assert_eq!(y_of(&d, "row 5"), y5);
+    assert!(y_of(&d, "row 15") > y15 + 10.0);
+}
+
+#[test]
+fn inserting_and_removing_rows_builds_and_frees_only_those() {
+    let (mut d, rows) = rows_driver(50);
+    let (nodes, counts) = (d.ui.borrow().node_count(), reactive::counts());
+    let y30 = y_of(&d, "row 30");
+    rows.insert(25, "new".into());
+    damage(&mut d);
+    let v = d.ui.borrow().take_visits();
+    assert_eq!((v.rows, v.moved), (1, 25), "{v:?}");
+    assert_eq!(d.ui.borrow().node_count(), nodes + 1);
+    assert!(y_of(&d, "row 30") > y30);
+    assert!(y_of(&d, "row 24") < y_of(&d, "new") && y_of(&d, "new") < y_of(&d, "row 25"), "between row 24 and row 25");
+    rows.remove(25);
+    damage(&mut d);
+    assert!(d.ui.borrow().find_text("new").is_none());
+    assert_eq!(y_of(&d, "row 30"), y30, "back where it was");
+    assert_eq!(d.ui.borrow().node_count(), nodes);
+    assert_eq!(reactive::counts(), counts, "the row's signal and its view's effect are gone");
+}
+
+#[test]
+fn a_list_in_a_row_of_a_list_grows_that_row() {
+    let mut inner_rows = None;
+    let mut d = Driver::new(1.0, (300, 600), Theme::default(), |_| {
+        let inner = Rows::new(["a".to_owned()]);
+        inner_rows = Some(inner);
+        let outer = Rows::new([0u32, 1, 2]);
+        for_rows(outer, move |r: Signal<u32>| {
+            let content = if r.get_untracked() == 1 { crate::AnyView::new(for_rows(inner, |s: Signal<String>| text(move || s.get()))) } else { crate::AnyView::new(text(format!("outer {}", r.get_untracked()))) };
+            column((content,))
+        })
+    });
+    damage(&mut d);
+    let inner = inner_rows.unwrap();
+    let y2 = y_of(&d, "outer 2");
+    inner.push("b".into());
+    inner.push("c".into());
+    damage(&mut d);
+    assert!(y_of(&d, "c") > y_of(&d, "b") && y_of(&d, "b") > y_of(&d, "a"));
+    assert!(y_of(&d, "outer 2") > y2 + 20.0, "the row holding the inner list grew: {} → {}", y2, y_of(&d, "outer 2"));
+}
+
+#[test]
+fn a_narrower_window_lays_out_every_row_again() {
+    let (mut d, rows) = rows_driver(30);
+    rows.set(3, "a row long enough to wrap onto more lines when the window narrows".into());
+    damage(&mut d);
+    d.ui.borrow().take_visits();
+    let h = d.ui.borrow().bounds(node(&d, "a row long enough to wrap onto more lines when the window narrows")).h;
+    d.resize(1.0, (150, 600));
+    let v = d.ui.borrow().take_visits();
+    assert_eq!(v.rows, 30, "{v:?}");
+    assert!(d.ui.borrow().bounds(node(&d, "a row long enough to wrap onto more lines when the window narrows")).h > h);
+}
+
+#[test]
+fn a_spinner_scrolled_out_of_view_runs_no_timer() {
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows: Vec<_> = (0..30).map(|i| text(format!("filler {i}"))).collect();
+        scroll(column((column(rows), spinner()))).grow(1.0)
+    });
+    damage(&mut d);
+    assert_eq!(d.next_deadline(), None, "below the fold: no timer");
+    d.pointer_move(100.0, 100.0);
+    d.scroll(10_000.0);
+    damage(&mut d);
+    assert!(d.next_deadline().is_some(), "scrolled into view, it turns");
+    d.scroll(-10_000.0);
+    damage(&mut d);
+    assert_eq!(d.next_deadline(), None, "and stops again when scrolled away");
+}
+
+#[test]
+fn a_spinner_pushed_out_of_view_by_layout_runs_no_timer() {
+    let mut tall = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |cx: &mut Cx| {
+        let grow = cx.signal(false);
+        tall = Some(grow);
+        let long = "words enough to wrap ".repeat(60);
+        scroll(column((text(move || if grow.get() { long.clone() } else { String::new() }), spinner()))).grow(1.0)
+    });
+    damage(&mut d);
+    assert!(d.next_deadline().is_some(), "in view, it turns");
+    tall.unwrap().set(true);
+    damage(&mut d);
+    assert_eq!(d.next_deadline(), None, "pushed below the fold by text that grew above it, it stops");
+}
+
+// Lists in scroll areas: only rows near the view are laid out.
+
+/// 500 rows of uneven height (one to four lines: estimates are wrong), shown by `for_rows` in a
+/// scroll area 200 tall, in a window 300 wide; `follow`: the area follows its end.
+fn long_rows(follow: bool) -> (Driver, Rows<String>) {
+    let mut store = None;
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..500).map(|i| format!("row {i} {}", "and more words to wrap ".repeat(i % 4 * 2))));
+        store = Some(rows);
+        let area = scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0));
+        if follow { crate::AnyView::new(area.follow_end().grow(1.0)) } else { crate::AnyView::new(area.grow(1.0)) }
+    });
+    d.ui.borrow_mut().take_damage();
+    (d, store.unwrap())
+}
+
+fn row_text(i: usize) -> String {
+    format!("row {i} {}", "and more words to wrap ".repeat(i % 4 * 2))
+}
+
+fn screen_y(d: &Driver, i: usize) -> f32 {
+    y_of(d, &row_text(i))
+}
+
+#[test]
+fn a_long_list_lays_out_only_the_rows_near_the_view() {
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..500).map(row_text));
+        scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0)).grow(1.0)
+    });
+    let v = d.ui.borrow().take_visits();
+    assert!(v.rows < 40, "a few viewports' worth, not 500: {v:?}");
+    let ui = d.ui.borrow();
+    assert!(ui.find_text(&row_text(0)).is_some_and(|n| ui.is_alive(n)));
+    assert_eq!(ui.bounds(ui.find_text(&row_text(0)).unwrap()).y, 0.0);
+}
+
+#[test]
+fn scrolling_through_a_long_list_keeps_what_shows_still() {
+    let (mut d, _) = long_rows(false);
+    d.pointer_move(100.0, 100.0);
+    // Far down: rows there are laid out, those above stay estimates.
+    d.scroll(6000.0);
+    damage(&mut d);
+    // A row showing now, wherever estimates put it.
+    let shown = (0..500).find(|&i| d.ui.borrow().find_text(&row_text(i)).is_some_and(|n| {
+        let ui = d.ui.borrow();
+        let b = ui.bounds(n);
+        ui.is_shown(n) && b.y >= 0.0 && b.y + b.h <= 200.0 && b.h > 0.0
+    }));
+    let i = shown.expect("a row shows");
+    // Upward in steps: rows above come near and are laid out (their estimates made good), and
+    // each step moves what shows by the step, no more.
+    for _ in 0..20 {
+        let before = screen_y(&d, i);
+        d.scroll(-37.0);
+        damage(&mut d);
+        let moved = screen_y(&d, i) - before;
+        assert!((moved - 37.0).abs() < 0.01, "row {i} moved {moved} for a scroll of 37");
+    }
+    // At the top, the first row is at the top.
+    d.scroll(-1e7);
+    damage(&mut d);
+    assert_eq!(screen_y(&d, 0), 0.0);
+}
+
+#[test]
+fn a_list_following_its_end_opens_on_its_last_rows() {
+    let (d, _) = long_rows(true);
+    let ui = d.ui.borrow();
+    let last = ui.bounds(ui.find_text(&row_text(499)).unwrap());
+    assert!((last.y + last.h - 200.0).abs() < 0.01, "the last row ends at the bottom: {last:?}");
+    let v = ui.take_visits();
+    assert!(v.rows < 40, "{v:?}");
+}
+
+#[test]
+fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
+    let (mut d, _) = long_rows(false);
+    d.pointer_move(100.0, 100.0);
+    for _ in 0..30 {
+        d.scroll(400.0);
+        damage(&mut d);
+    }
+    d.ui.borrow().take_visits();
+    d.resize(1.0, (200, 200));
+    let v = d.ui.borrow().take_visits();
+    assert!(v.rows < 40, "not every row laid out so far: {v:?}");
+}
+
+#[test]
+fn a_spinner_in_a_row_never_laid_out_runs_no_timer() {
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows = Rows::new(0..300u32);
+        let list = for_rows(rows, |r: Signal<u32>| {
+            let i = r.get_untracked();
+            if i == 299 { crate::AnyView::new(spinner()) } else { crate::AnyView::new(text(format!("filler {i}"))) }
+        });
+        scroll(list).grow(1.0)
+    });
+    assert_eq!(d.next_deadline(), None);
+}
+
+#[test]
+fn a_glide_through_rows_coming_near_moves_what_shows_smoothly_and_lands() {
+    let (mut d, _) = long_rows(false);
+    d.pointer_move(100.0, 100.0);
+    d.scroll(6000.0);
+    damage(&mut d);
+    let i = (0..500)
+        .find(|&i| {
+            let ui = d.ui.borrow();
+            ui.find_text(&row_text(i)).is_some_and(|n| ui.is_shown(n) && ui.bounds(n).h > 0.0 && ui.bounds(n).y >= 0.0 && ui.bounds(n).y < 150.0)
+        })
+        .expect("a row shows");
+    let start = screen_y(&d, i);
+    let t0 = Instant::now();
+    // Ten notches up: 480 logical.
+    assert!(d.scroll_wheel(-480.0, t0));
+    let mut last = start;
+    for k in 1..=60 {
+        d.animate(t0 + Duration::from_millis(10 * k));
+        damage(&mut d);
+        let y = screen_y(&d, i);
+        assert!(y >= last - 0.01, "frame {k}: row {i} went back up, {last} → {y}");
+        last = y;
+    }
+    assert!((last - start - 480.0).abs() < 0.01, "it lands 480 lower on screen: {start} → {last}");
+}
+
+#[test]
+fn a_row_growing_above_the_view_moves_nothing_on_screen_and_repaints_nothing_there() {
+    let (mut d, rows) = long_rows(false);
+    d.pointer_move(100.0, 100.0);
+    d.scroll(3000.0);
+    damage(&mut d);
+    let shown: Vec<usize> = (0..500)
+        .filter(|&i| {
+            let ui = d.ui.borrow();
+            ui.find_text(&row_text(i)).is_some_and(|n| ui.bounds(n).h > 0.0 && ui.bounds(n).y >= 0.0 && ui.bounds(n).y + ui.bounds(n).h <= 200.0)
+        })
+        .collect();
+    let ys: Vec<f32> = shown.iter().map(|&i| screen_y(&d, i)).collect();
+    // A row above the view, all of it (laid out: it is near), grows by several lines.
+    let above = (0..shown[0])
+        .rev()
+        .find(|&i| {
+            let ui = d.ui.borrow();
+            ui.find_text(&row_text(i)).is_some_and(|n| ui.bounds(n).h > 0.0 && ui.bounds(n).y + ui.bounds(n).h < -10.0)
+        })
+        .expect("a row laid out above the view");
+    rows.set(above, format!("{} {}", row_text(above), "grown ".repeat(40)));
+    let region = damage(&mut d);
+    assert_eq!(shown.iter().map(|&i| screen_y(&d, i)).collect::<Vec<_>>(), ys, "what shows stays");
+    let view = Rect::new(0, 0, 300 - 12, 200);
+    assert!(region.rects().iter().all(|r| r.intersect(&view).is_empty()), "only the scrollbar repaints: {region:?}");
+}
