@@ -98,20 +98,26 @@ pub(crate) fn geometry(b: &TextBlock, p: Pos, w: f32) -> BoundingBox {
     BoundingBox::new(g.x0, g.y0 + para.y as f64, g.x1, g.y1 + para.y as f64)
 }
 
-/// A character (or word) to the left; at a paragraph's start, the end of the one before.
+/// A character (or word) to the left; at a paragraph's start, the end of the one before. (Within
+/// a paragraph a move can keep its byte: from a wrapped line's start to the end of the line
+/// before. Only the start of the paragraph is its edge.)
 pub(crate) fn left(b: &TextBlock, p: Pos, word: bool) -> Pos {
     let (i, c) = local(b, p);
+    if c.index() == 0 && i > 0 {
+        return para_end(b, i - 1);
+    }
     let layout = &b.paras[i].layout;
-    let n = if word { c.previous_visual_word(layout) } else { c.previous_visual(layout) };
-    if n.index() == c.index() && i > 0 { para_end(b, i - 1) } else { global(b, i, n) }
+    global(b, i, if word { c.previous_visual_word(layout) } else { c.previous_visual(layout) })
 }
 
 /// A character (or word) to the right; at a paragraph's end, the start of the next.
 pub(crate) fn right(b: &TextBlock, p: Pos, word: bool) -> Pos {
     let (i, c) = local(b, p);
+    if c.index() >= b.paras[i].range.len() && i + 1 < b.paras.len() {
+        return para_start(b, i + 1);
+    }
     let layout = &b.paras[i].layout;
-    let n = if word { c.next_visual_word(layout) } else { c.next_visual(layout) };
-    if n.index() == c.index() && i + 1 < b.paras.len() { para_start(b, i + 1) } else { global(b, i, n) }
+    global(b, i, if word { c.next_visual_word(layout) } else { c.next_visual(layout) })
 }
 
 /// A line up or down, at `x`, in whichever paragraph is there; past the first line the text's

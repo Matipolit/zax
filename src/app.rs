@@ -500,7 +500,8 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     // buffer at its next refresh, so the wait for the callback would only add up to a refresh.
     // ZAX_STATS=1 also says how long each such input took to reach the screen.
     // ZAX_PACED_INPUT=1 waits for the callback as everything else does, for comparing.
-    let paced_input = std::env::var_os("ZAX_PACED_INPUT").is_some();
+    // Under FIFO a present while a frame is queued can block: there, input waits too.
+    let paced_input = std::env::var_os("ZAX_PACED_INPUT").is_some() || main.target.present_mode != ash::vk::PresentModeKHR::MAILBOX;
     let mut in_flight: Vec<(Instant, Instant)> = Vec::new();
     let mut waited_on: Option<Instant> = None;
     loop {
@@ -683,7 +684,12 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
         }
         let layer_work = ids.iter().any(|&id| layers.contains_key(&id) && ui.layer_pending(id));
         let work = ui.has_damage() || !erase.is_empty() || layer_work || popup_work;
-        if (!win.state.frame_pending || (urgent && !paced_input)) && work {
+        let draw = (!win.state.frame_pending || (urgent && !paced_input)) && work;
+        if urgent && !draw && !win.state.frame_pending {
+            // The input changed nothing on screen: nothing to time.
+            waited_on = None;
+        }
+        if draw {
             gpu.upload_atlas(&mut ui.text.atlas)?;
             // The frame callback and the presentation feedback ride on the window's commit.
             win.request_frame();

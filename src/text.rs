@@ -474,10 +474,13 @@ impl TextSystem {
     /// paragraphs was, for damage.
     pub fn reshape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32, old: Option<TextBlock>) -> (TextBlock, Vec<Ghost>) {
         let wanted = split_paras(text, spans);
-        let old = old.filter(|b| b.style == *style && b.scale == scale);
+        // Set otherwise (another colour, size or scale), nothing is kept; what it painted still is
+        // told, all of it gone.
+        let reusable = old.as_ref().is_some_and(|b| b.style == *style && b.scale == scale);
+        let old_em = old.as_ref().map_or(0, |b| b.em);
         let mut old_paras: Vec<Option<Para>> = old.map_or(Vec::new(), |b| b.paras.into_iter().map(Some).collect());
         let same = |p: &Para, w: &Wanted| p.text == text[w.0.clone()] && p.spans == w.1;
-        let n = wanted.len().min(old_paras.len());
+        let n = if reusable { wanted.len().min(old_paras.len()) } else { 0 };
         let prefix = (0..n).take_while(|&i| same(old_paras[i].as_ref().unwrap(), &wanted[i])).count();
         let suffix = (0..n - prefix).take_while(|&i| same(old_paras[old_paras.len() - 1 - i].as_ref().unwrap(), &wanted[wanted.len() - 1 - i])).count();
         let em = spans.iter().filter_map(|(_, s)| s.size).fold(style.size, f32::max);
@@ -491,7 +494,7 @@ impl TextSystem {
             .map(|(i, p)| {
                 let p = p.as_mut().unwrap();
                 let (glyphs, decor) = if kept(i) { (Vec::new(), Vec::new()) } else { (std::mem::take(&mut p.glyphs), std::mem::take(&mut p.decor)) };
-                Ghost { id: p.id, y: p.y, reach: p.reach(em), glyphs, decor, rasterized: p.rasterized }
+                Ghost { id: p.id, y: p.y, reach: p.reach(old_em), glyphs, decor, rasterized: p.rasterized }
             })
             .collect();
         let (old_len, total) = (old_paras.len(), wanted.len());

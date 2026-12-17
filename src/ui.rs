@@ -2578,10 +2578,11 @@ fn block_natural(block: &TextBlock) -> f32 {
 }
 
 fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taffy::Size<Option<f32>>, available: taffy::Size<AvailableSpace>) -> taffy::Size<f32> {
+    // Shaped first, whatever Taffy knows: a changed text's shape says what it painted before.
+    ensure_block(text, t, scale);
     if let (Some(width), Some(height)) = (known.width, known.height) {
         return taffy::Size { width, height };
     }
-    ensure_block(text, t, scale);
     let block = t.block.as_mut().unwrap();
     let limit = known.width.or(match available.width {
         AvailableSpace::Definite(w) => Some(w),
@@ -2687,6 +2688,34 @@ mod tests {
         let lint = ui.design_lint(SIZES);
         assert!(lint.iter().any(|l| l.contains("gap 2 is off the 4 px grid")), "{lint:?}");
         assert!(lint.iter().any(|l| l.contains("border 1.5")), "{lint:?}");
+    }
+
+    /// Whether `region` covers every pixel of `r`.
+    fn covers(region: &Region, r: Rect) -> bool {
+        let inside: i64 = region.rects().iter().map(|x| x.intersect(&r).area()).sum();
+        inside >= r.area()
+    }
+
+    #[test]
+    fn a_new_text_and_a_new_colour_together_repaint_the_old_glyphs() {
+        for change in 0..2 {
+            let mut ui = ui();
+            let t = ui.new_text("Connecting to the server", 15.0, rgb(0xffffff));
+            let root = column(&mut ui, 0.0, &[t]);
+            ui.set_root(root);
+            ui.layout();
+            let before = ui.extent(t);
+            ui.take_damage();
+            ui.set_text(t, "OK");
+            if change == 0 {
+                ui.set_text_color(t, rgb(0x00ff00));
+            } else {
+                ui.set_font_size(t, 13.0);
+            }
+            ui.layout();
+            let d = ui.take_damage();
+            assert!(covers(&d, clipped(before)), "change {change}: the old text {before:?} is repainted: {:?}", d.rects());
+        }
     }
 
     #[test]

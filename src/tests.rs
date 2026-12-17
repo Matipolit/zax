@@ -2226,3 +2226,46 @@ fn a_click_shows_the_caret_whatever_the_blinks_phase() {
     let carets: Vec<_> = instances(&d, extent(&d, "hello world").outset(4)).into_iter().filter(|i| i.color == accent).collect();
     assert_eq!(carets.len(), 1, "the caret shows where clicked");
 }
+
+#[test]
+fn arrows_through_a_wrapped_paragraph_go_a_character_at_a_time() {
+    let text = "x\naaaa bbbb cccc";
+    let mut value = None;
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
+        let v = cx.signal(text.to_owned());
+        value = Some(v);
+        column((editor(v).multiline().width(48.0),)).padding(20.0).align_start()
+    });
+    d.update();
+    let id = edit_at(&mut d, text, 16..16);
+    let wrapped = d.ui.borrow().position_of(id, 7).unwrap().y > d.ui.borrow().position_of(id, 2).unwrap().y;
+    assert!(wrapped, "the second paragraph wraps");
+    // A press moves a character, or only to the other side of a wrap (the same byte, the end of
+    // the line before): never further, and never out of the paragraph before its start.
+    let mut at = 16;
+    for _ in 0..30 {
+        if at == 2 {
+            break;
+        }
+        press_key(&mut d, KeyEvent::key(Key::Left));
+        let now = sel(&d, id).start;
+        assert!(now == at || now + 1 == at, "left from {at} went to {now}");
+        at = now;
+    }
+    assert_eq!(at, 2, "the paragraph's start");
+    press_key(&mut d, KeyEvent::key(Key::Left));
+    assert_eq!(sel(&d, id), 1..1, "then over the break");
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    assert_eq!(sel(&d, id), 2..2, "and back");
+    at = 2;
+    for _ in 0..30 {
+        if at == 16 {
+            break;
+        }
+        press_key(&mut d, KeyEvent::key(Key::Right));
+        let now = sel(&d, id).start;
+        assert!(now == at || now == at + 1, "right from {at} went to {now}");
+        at = now;
+    }
+    assert_eq!(at, 16);
+}

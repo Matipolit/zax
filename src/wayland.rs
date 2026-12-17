@@ -414,9 +414,13 @@ impl Window {
     }
 
     /// Asks for a frame callback, committed by the next present.
+    /// One callback outstanding at a time: a frame drawn while one is (input, drawn at once)
+    /// rides on it, which the compositor sends when it next wants a frame.
     pub fn request_frame(&mut self) {
-        self.surface.frame(&self.qh, ());
-        self.state.frame_pending = true;
+        if !self.state.frame_pending {
+            self.surface.frame(&self.qh, ());
+            self.state.frame_pending = true;
+        }
     }
 
     /// Asks when the next commit (`committed`, the present about to happen) reaches the screen.
@@ -767,6 +771,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             wl_pointer::Event::Leave { .. } => state.input.push(Input::Leave),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.input.push(Input::Motion(surface_x as f32, surface_y as f32)),
             wl_pointer::Event::Button { button, state: WEnum::Value(s), serial, time } => {
+                // A press or a release (a click lands on it) is waited for.
                 state.input_time = time;
                 if s == wl_pointer::ButtonState::Pressed {
                     state.serial = serial;
@@ -807,8 +812,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             wl_keyboard::Event::Enter { .. } => state.input.push(Input::KeyboardFocus(true)),
             wl_keyboard::Event::Leave { .. } => state.input.push(Input::KeyboardFocus(false)),
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(s), time } => {
-                state.input_time = time;
                 if s == wl_keyboard::KeyState::Pressed {
+                    state.input_time = time;
                     state.serial = serial;
                     if let Some((event, repeats)) = state.keyboard.as_mut().and_then(|k| k.press(key)) {
                         state.input.push(Input::Key { code: key, event, repeats });
