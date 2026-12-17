@@ -1,13 +1,12 @@
-//! Selecting and editing text: an edit state on a text node, moving through the node's own
-//! Parley layout. Its marks (the selection's rectangles under the glyphs, the caret over them)
+//! Selecting and editing text: an edit state on a text node, moving through its paragraphs'
+//! Parley layouts (`caret.rs`). Its marks (the selection's rectangles under the glyphs, the caret over them)
 //! are quads relative to the text's origin, like its glyphs; a change damages the marks it
 //! replaces and the ones it draws, nothing else. Marks show only while the text has the focus.
 
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::{Affinity, Cursor, Selection};
-
+use super::caret::{self, Pos, Sel};
 use super::{Color, CursorShape, Kind, NodeId, Placed, Ui, INVISIBLE};
 use crate::reactive::Signal;
 use crate::text::{SpanStyle, TextSystem};
@@ -24,7 +23,7 @@ pub enum EditMode {
 
 pub(super) struct EditState {
     pub(super) mode: EditMode,
-    pub(super) selection: Selection,
+    pub(super) selection: Sel,
     caret_color: Color,
     selection_color: Color,
     /// The blink's phase: the caret shows while focused and on.
@@ -69,7 +68,7 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Selection::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, value: None, activity: None, styler: None, styled_line: None }));
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, value: None, activity: None, styler: None, styled_line: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -95,15 +94,15 @@ impl Ui {
 
     /// Its selection, in bytes of its text (empty: the caret).
     pub fn selection(&self, id: NodeId) -> Option<Range<usize>> {
-        self.edit_state(id).map(|e| e.selection.text_range())
+        self.edit_state(id).map(|e| e.selection.range())
     }
 
     /// Selects `range` of its text (bytes, at character boundaries), the caret at its end.
     pub fn set_selection(&mut self, id: NodeId, range: Range<usize>) {
-        let Some(layout) = self.layout_of(id) else { return };
-        let anchor = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
-        let focus = Cursor::from_byte_index(layout, range.end, Affinity::Upstream);
-        self.select(id, Selection::new(anchor, focus));
+        let Some(b) = self.block_of(id) else { return };
+        let anchor = caret::snap(b, Pos { at: range.start, aff: parley::Affinity::Downstream });
+        let focus = caret::snap(b, Pos::at(range.end));
+        self.select(id, Sel { anchor, focus, h: None });
     }
 
     /// The text selected, if any.
@@ -117,9 +116,14 @@ impl Ui {
 
     /// Where a caret before byte `at` of its text stands: logical, in the window.
     pub fn position_of(&self, id: NodeId, at: usize) -> Option<LRect> {
-        let layout = self.layout_of(id)?;
+        self.place_of(id, Pos { at, aff: parley::Affinity::Downstream })
+    }
+
+    /// Where a caret at `pos` stands: logical, in the window.
+    fn place_of(&self, id: NodeId, pos: Pos) -> Option<LRect> {
+        let b = self.block_of(id)?;
         let p = self.placed_of(id)?;
-        let g = Cursor::from_byte_index(layout, at, Affinity::Downstream).geometry(layout, 1.0);
+        let g = caret::geometry(b, pos, 1.0);
         let (ox, oy) = Self::text_origin(self.node(id), &p, self.scale);
         let s = self.scale;
         let x = (ox as f32 + g.x0 as f32 * p.zoom) / s + p.surface_origin.0;
@@ -127,10 +131,10 @@ impl Ui {
         Some(LRect::new(x, y, (g.x1 - g.x0) as f32 * p.zoom / s, (g.y1 - g.y0) as f32 * p.zoom / s))
     }
 
-    /// Its Parley layout, once shaped.
-    pub(super) fn layout_of(&self, id: NodeId) -> Option<&parley::Layout<crate::text::Brush>> {
+    /// Its shape, once shaped.
+    pub(super) fn block_of(&self, id: NodeId) -> Option<&crate::text::TextBlock> {
         match &self.get(id)?.kind {
-            Kind::Text(t) => t.block.as_ref().map(|b| &b.layout),
+            Kind::Text(t) => t.block.as_ref(),
             _ => None,
         }
     }
@@ -147,28 +151,32 @@ impl Ui {
     pub(super) fn edit_press(&mut self, id: NodeId, x: f32, y: f32, clicks: u8) {
         let Some((lx, ly)) = self.layout_point(id, x, y) else { return };
         let shift = self.mods.shift;
-        let Some(layout) = self.layout_of(id) else { return };
+        let Some(b) = self.block_of(id) else { return };
         let current = self.edit_state(id).map(|e| e.selection).unwrap_or_default();
         let selection = match clicks {
-            2 => Selection::word_from_point(layout, lx, ly),
-            3 => Selection::hard_line_from_point(layout, lx, ly),
-            _ if shift => current.shift_click_extension(layout, lx, ly),
-            _ => Selection::from_point(layout, lx, ly),
+            2 => caret::word_at(b, lx, ly),
+            3 => caret::para_at(b, ly),
+            _ if shift => current.moved(caret::from_point(b, lx, ly), true),
+            _ => Sel::caret(caret::from_point(b, lx, ly)),
         };
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = true;
         }
         self.select(id, selection);
+        // A click shows the caret at once, whatever the blink's phase.
+        self.edit_activity(id);
     }
 
     /// The pointer moved with a press on an editable text held: the selection follows it.
     pub(super) fn edit_drag(&mut self, x: f32, y: f32) -> bool {
         let Some(id) = self.pressed.filter(|&p| self.edit_state(p).is_some_and(|e| e.dragging)) else { return false };
         let Some((lx, ly)) = self.layout_point(id, x, y) else { return false };
-        let Some(layout) = self.layout_of(id) else { return false };
+        let Some(b) = self.block_of(id) else { return false };
         let current = self.edit_state(id).unwrap().selection;
-        let selection = current.extend_to_point(layout, lx, ly);
-        self.select(id, selection);
+        let selection = current.moved(caret::from_point(b, lx, ly), true);
+        if selection != current {
+            self.select(id, selection);
+        }
         true
     }
 
@@ -185,17 +193,12 @@ impl Ui {
             Kind::Text(t) => (t.edit.as_deref().unwrap().mode, t.text.len()),
             _ => return false,
         };
-        let Some(layout) = self.layout_of(id) else { return false };
+        let Some(b) = self.block_of(id) else { return false };
         let sel = self.edit_state(id).unwrap().selection;
         let m = ev.mods;
         let shift = m.shift;
-        let to = |i: usize| {
-            let c = Cursor::from_byte_index(layout, i, if i == 0 { Affinity::Downstream } else { Affinity::Upstream });
-            if shift { sel.extend(c) } else { Selection::from(c) }
-        };
         if ev.is(Key::Char('a'), Mods::CTRL) {
-            let all = Selection::new(Cursor::from_byte_index(layout, 0, Affinity::Downstream), Cursor::from_byte_index(layout, len, Affinity::Upstream));
-            self.select(id, all);
+            self.select(id, Sel { anchor: Pos { at: 0, aff: parley::Affinity::Downstream }, focus: Pos::at(len), h: None });
             return true;
         }
         let editable = matches!(mode, EditMode::Edit { .. });
@@ -205,7 +208,7 @@ impl Ui {
             let Some(text) = self.selected_text(id) else { return false };
             self.copy_request = Some(text);
             if cut {
-                self.apply_edit(id, sel.text_range(), "");
+                self.apply_edit(id, sel.range(), "");
             }
             return true;
         }
@@ -217,17 +220,24 @@ impl Ui {
         if m.alt || m.logo {
             return false;
         }
+        let range = sel.range();
+        let focus = sel.focus;
+        // A selection that a plain arrow collapses goes to its side.
+        let collapse = !sel.is_collapsed() && !shift && !m.ctrl;
         let moved = match ev.key {
-            Key::Left if m.ctrl => Some(sel.previous_visual_word(layout, shift)),
-            Key::Left => Some(sel.previous_visual(layout, shift)),
-            Key::Right if m.ctrl => Some(sel.next_visual_word(layout, shift)),
-            Key::Right => Some(sel.next_visual(layout, shift)),
-            Key::Up if multiline && !m.ctrl => Some(sel.previous_line(layout, shift)),
-            Key::Down if multiline && !m.ctrl => Some(sel.next_line(layout, shift)),
-            Key::Home if m.ctrl => Some(to(0)),
-            Key::Home => Some(sel.line_start(layout, shift)),
-            Key::End if m.ctrl => Some(to(len)),
-            Key::End => Some(sel.line_end(layout, shift)),
+            Key::Left if collapse => Some(Sel::caret(Pos { at: range.start, aff: parley::Affinity::Downstream })),
+            Key::Right if collapse => Some(Sel::caret(Pos::at(range.end))),
+            Key::Left => Some(sel.moved(caret::left(b, focus, m.ctrl), shift)),
+            Key::Right => Some(sel.moved(caret::right(b, focus, m.ctrl), shift)),
+            Key::Up | Key::Down if multiline && !m.ctrl => {
+                let x = sel.h.unwrap_or(caret::geometry(b, focus, 0.0).x0 as f32);
+                let to = caret::vertical(b, focus, x, ev.key == Key::Down);
+                Some(Sel { h: Some(x), ..sel.moved(to, shift) })
+            }
+            Key::Home if m.ctrl => Some(sel.moved(Pos { at: 0, aff: parley::Affinity::Downstream }, shift)),
+            Key::Home => Some(sel.moved(caret::line_edge(b, focus, false), shift)),
+            Key::End if m.ctrl => Some(sel.moved(Pos::at(len), shift)),
+            Key::End => Some(sel.moved(caret::line_edge(b, focus, true), shift)),
             _ => None,
         };
         if let Some(s) = moved {
@@ -235,24 +245,14 @@ impl Ui {
             self.edit_activity(id);
             return true;
         }
-        let range = sel.text_range();
-        let focus = sel.focus();
         let text = match &self.node(id).kind {
             Kind::Text(t) => t.text.as_str(),
             _ => return false,
         };
         let change: Option<(Range<usize>, String)> = match ev.key {
             Key::Backspace | Key::Delete if !range.is_empty() => Some((range, String::new())),
-            Key::Backspace if m.ctrl => Some((focus.previous_logical_word(layout).index().min(range.start)..range.start, String::new())),
-            Key::Delete if m.ctrl => Some((range.end..focus.next_logical_word(layout).index().max(range.end), String::new())),
-            Key::Backspace => focus.logical_clusters(layout)[0].map(|c| {
-                let r = c.text_range();
-                // A line break or an emoji goes whole; anything else a character at a time, so
-                // an accent typed after its letter goes alone.
-                let start = if c.is_hard_line_break() || c.is_emoji() { r.start } else { text[..r.end].char_indices().next_back().map_or(r.start, |(i, _)| i) };
-                (start..r.end, String::new())
-            }),
-            Key::Delete => focus.logical_clusters(layout)[1].map(|c| (c.text_range(), String::new())),
+            Key::Backspace => caret::back_range(b, text, focus, m.ctrl).map(|r| (r, String::new())),
+            Key::Delete => caret::forward_range(b, focus, m.ctrl).map(|r| (r, String::new())),
             Key::Enter if multiline && !m.ctrl => Some((range, "\n".to_owned())),
             _ if !m.ctrl => ev.text.as_ref().map(|t| (range, if multiline { t.clone() } else { t.replace(['\n', '\r'], " ") })),
             _ => None,
@@ -304,23 +304,17 @@ impl Ui {
         };
         self.replace_text(id, text, spans);
         self.shape_now(id, wrap);
-        let Some(layout) = self.layout_of(id) else { return };
+        let Some(b) = self.block_of(id) else { return };
         let len = match &self.node(id).kind {
             Kind::Text(t) => t.text.len(),
             _ => return,
         };
         let sel = self.edit_state(id).unwrap().selection;
+        // Kept within the new text, on its characters' edges.
+        let keep = |p: Pos| caret::snap(b, Pos { at: p.at.min(len), ..p });
         let selection = match caret {
-            Some(at) => Selection::from_byte_index(layout, at.min(len), Affinity::Downstream),
-            None => {
-                let r = sel.text_range();
-                let clamp = |i: usize| i.min(len);
-                if r.end <= len {
-                    sel.refresh(layout)
-                } else {
-                    Selection::new(Cursor::from_byte_index(layout, clamp(r.start), Affinity::Downstream), Cursor::from_byte_index(layout, len, Affinity::Upstream))
-                }
-            }
+            Some(at) => Sel::caret(caret::snap(b, Pos { at: at.min(len), aff: parley::Affinity::Downstream })),
+            None => Sel { anchor: keep(sel.anchor), focus: keep(sel.focus), h: sel.h },
         };
         if let Some(e) = self.edit_state_mut(id) {
             e.selection = selection;
@@ -334,10 +328,8 @@ impl Ui {
         let Some((_, Some(node))) = self.nodes.get_mut(id.index as usize) else { return };
         let Kind::Text(t) = &mut node.kind else { return };
         if t.block.is_none() {
-            let mut block = self.text.shape(&t.text, &t.style, &t.spans, scale);
-            t.natural = block.size.0;
-            TextSystem::break_lines(&mut block, wrap);
-            t.block = Some(block);
+            super::ensure_block(&mut self.text, t, scale);
+            TextSystem::break_lines(t.block.as_mut().unwrap(), wrap);
         }
     }
 
@@ -393,24 +385,24 @@ impl Ui {
         let Some(id) = self.focused.filter(|&f| self.edit_state(f).is_some_and(|e| matches!(e.mode, EditMode::Edit { .. }))) else { return };
         let EditMode::Edit { multiline } = self.edit_state(id).unwrap().mode else { return };
         let text = if multiline { text.replace("\r\n", "\n") } else { text.replace("\r\n", " ").replace(['\n', '\r'], " ") };
-        let range = self.edit_state(id).unwrap().selection.text_range();
+        let range = self.edit_state(id).unwrap().selection.range();
         self.apply_edit(id, range, &text);
     }
 
     /// Where its caret is: logical, in the window.
     pub fn caret_rect(&self, id: NodeId) -> Option<LRect> {
-        let at = self.edit_state(id)?.selection.focus().index();
-        self.position_of(id, at)
+        let focus = self.edit_state(id)?.selection.focus;
+        self.place_of(id, focus)
     }
 
     /// Makes `selection` its own, and redraws its marks; with a styler, the caret's new line
     /// restyles the text.
-    fn select(&mut self, id: NodeId, selection: Selection) {
+    fn select(&mut self, id: NodeId, selection: Sel) {
         if let Some(e) = self.edit_state_mut(id) {
             e.selection = selection;
         }
         let line = match &self.node(id).kind {
-            Kind::Text(t) => t.edit.as_deref().filter(|e| e.styler.is_some()).map(|e| (hard_line(&t.text, e.selection.focus().index()), e.styled_line.clone())),
+            Kind::Text(t) => t.edit.as_deref().filter(|e| e.styler.is_some()).map(|e| (hard_line(&t.text, e.selection.focus.at), e.styled_line.clone())),
             _ => None,
         };
         if let Some((now, before)) = line
@@ -436,7 +428,7 @@ impl Ui {
     pub(super) fn restyle(&mut self, id: NodeId) {
         let (text, caret, old) = match &self.node(id).kind {
             Kind::Text(t) => match t.edit.as_deref() {
-                Some(e) if e.styler.is_some() => (t.text.clone(), e.selection.focus().index(), t.spans.clone()),
+                Some(e) if e.styler.is_some() => (t.text.clone(), e.selection.focus.at, t.spans.clone()),
                 _ => return,
             },
             _ => return,
@@ -450,7 +442,7 @@ impl Ui {
     /// Its text replaced from outside: styled, shaped once, its selection kept within it.
     pub(super) fn set_edit_text(&mut self, id: NodeId, text: &str) {
         // The old caret's byte, on a character of the new text.
-        let caret = text.floor_char_boundary(self.edit_state(id).map_or(0, |e| e.selection.focus().index()));
+        let caret = text.floor_char_boundary(self.edit_state(id).map_or(0, |e| e.selection.focus.at));
         let spans = self.spans_for(id, text, caret);
         self.change_text(id, text.to_owned(), spans, None);
         self.refresh_marks(id);
@@ -468,7 +460,7 @@ impl Ui {
     /// Its glyph quads as made (relative to its text's origin), for tests and tools.
     pub fn text_glyphs(&self, id: NodeId) -> Vec<Instance> {
         match &self.node(id).kind {
-            Kind::Text(t) => t.block.as_ref().map_or(Vec::new(), |b| b.glyphs.clone()),
+            Kind::Text(t) => t.block.as_ref().map_or(Vec::new(), |b| b.paras.iter().flat_map(|p| p.glyphs.iter().map(|g| g.offset(0, p.y as i32))).collect()),
             _ => Vec::new(),
         }
     }
@@ -481,17 +473,15 @@ impl Ui {
             let Some(n) = self.get(id) else { return };
             let Kind::Text(t) = &n.kind else { return };
             let (Some(e), Some(block)) = (t.edit.as_deref(), t.block.as_ref()) else { return };
-            let layout = &block.layout;
             let mut under = Vec::new();
             let mut over = Vec::new();
             if focused {
-                for (b, _) in e.selection.geometry(layout) {
-                    let r = Rect { x0: b.x0.floor() as i32, y0: b.y0.floor() as i32, x1: b.x1.ceil() as i32, y1: b.y1.ceil() as i32 };
+                for r in caret::rects(block, &e.selection) {
                     under.push(Instance::quad(r, e.selection_color, 0.0, 0.0));
                 }
                 if e.caret_on && matches!(e.mode, EditMode::Edit { .. }) {
                     let w = (2.0 * scale).round().max(1.0);
-                    let g = e.selection.focus().geometry(layout, w);
+                    let g = caret::geometry(block, e.selection.focus, w);
                     let x0 = g.x0.round() as i32;
                     let r = Rect { x0, y0: g.y0.floor() as i32, x1: x0 + w as i32, y1: g.y1.ceil() as i32 };
                     over.push(Instance::quad(r, e.caret_color, w / 2.0, 0.0));

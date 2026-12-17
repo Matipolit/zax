@@ -24,6 +24,7 @@ use crate::geom::{LRect, Rect};
 use crate::reactive::{Scope, Signal};
 use crate::render::{Batch, Instance};
 
+mod caret;
 mod editing;
 mod layers;
 mod lint;
@@ -40,7 +41,7 @@ use layers::LayerState;
 use lists::ListState;
 pub use scrolling::{Axes, Axis};
 use scrolling::{BarDrag, Gesture, ScrollState};
-use crate::text::{Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans};
+use crate::text::{Ghost, Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans};
 use crate::theme::Shadow;
 use crate::icons::Icon;
 use crate::keys::{KeyHandler, Mods};
@@ -99,23 +100,48 @@ struct TextNode {
     block: Option<TextBlock>,
     /// Its width unbroken, physical pixels: a box at least this wide doesn't wrap it.
     natural: f32,
-    /// The glyphs on screen (relative to its text origin) while its new text waits for the next
-    /// layout pass: that pass damages only where the two differ.
+    /// Its paragraphs as on screen while its new text waits for the next layout pass: that pass
+    /// damages only where the two differ.
     painted: Option<Painted>,
+    /// Its last shape, while its new text waits to be shaped: the paragraphs that stay the same
+    /// are kept from it, not shaped again.
+    stale: Option<TextBlock>,
+    /// It changed while on screen: its next shape says what its paragraphs were.
+    want_ghosts: bool,
     /// Set when it can be selected (and edited).
     edit: Option<Box<EditState>>,
 }
 
-/// A text's glyph quads and decorations as they are on screen, waiting for a new text's layout.
+/// A text's paragraphs as they are on screen, waiting for a new text's layout.
 struct Painted {
-    glyphs: Vec<Instance>,
-    decor: Vec<Instance>,
+    ghosts: Vec<Ghost>,
 }
 
 impl Painted {
+    /// What they painted, relative to the text's origin.
     fn bounds(&self) -> Rect {
-        glyph_bounds(&self.glyphs).union(&glyph_bounds(&self.decor))
+        self.ghosts.iter().fold(Rect::EMPTY, |r, g| r.union(&shift_y(g.reach, g.y)))
     }
+}
+
+/// A rect moved down by `y` (a paragraph's top).
+fn shift_y(r: Rect, y: f32) -> Rect {
+    let dy = y as i32;
+    if r.is_empty() { r } else { Rect { y0: r.y0 + dy, y1: r.y1 + dy, ..r } }
+}
+
+/// Shapes its text if it isn't, from its last shape's paragraphs where they still hold, and
+/// keeps what was on screen if it is to damage only what changed.
+fn ensure_block(text: &mut TextSystem, t: &mut TextNode, scale: f32) {
+    if t.block.is_some() {
+        return;
+    }
+    let (mut block, ghosts) = text.reshape(&t.text, &t.style, &t.spans, scale, t.stale.take());
+    if std::mem::take(&mut t.want_ghosts) && t.painted.is_none() {
+        t.painted = Some(Painted { ghosts });
+    }
+    t.natural = TextSystem::size_at(&mut block, None).0;
+    t.block = Some(block);
 }
 
 /// What a text's glyphs cover, physical pixels relative to its text origin: exact once its glyph
@@ -604,13 +630,13 @@ impl Ui {
 
     /// Text set as `style` says.
     pub fn new_styled_text(&mut self, text: &str, style: TextStyle) -> NodeId {
-        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, edit: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None })), Style::default())
     }
 
     /// Text made of `spans`, each styled its own way over `style`.
     pub fn new_rich(&mut self, spans: &[Span], style: TextStyle) -> NodeId {
         let (text, spans) = join_spans(spans);
-        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, edit: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None })), Style::default())
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
@@ -1284,10 +1310,13 @@ impl Ui {
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
                 t.text = text;
                 t.spans = spans;
-                // The glyphs on screen stay known until the next pass compares them with the new.
-                let old = t.block.take();
-                if placed && t.painted.is_none() {
-                    t.painted = old.map(|b| Painted { glyphs: b.glyphs, decor: b.decor });
+                // The old shape stays for the new one to keep what it can of; what was on screen
+                // stays known until the next pass compares it with the new.
+                if let Some(old) = t.block.take() {
+                    t.stale = Some(old);
+                }
+                if placed {
+                    t.want_ghosts = true;
                 }
             }
             self.layout_changed(id);
@@ -1557,8 +1586,10 @@ impl Ui {
         }
     }
 
-    /// Damages what changed of a text that stayed where it was: its glyphs from the first that
-    /// differs from `glyphs` (those on screen), and its decor if its box changed size.
+    /// Damages what changed of a text that stayed where it was, paragraph by paragraph: one kept
+    /// in its place is not touched; one kept but moved, where it was and is; one replaced in its
+    /// place (a key typed into it) from its first changed glyph on; any other, where it was and
+    /// where the new one is. Its decor too, if its box changed size.
     fn damage_text_change(&mut self, id: NodeId, old: &Placed, new: &Placed, painted: &Painted) {
         if !self.node(id).shown {
             return;
@@ -1566,25 +1597,59 @@ impl Ui {
         let scale = self.scale;
         let n = self.node(id);
         let Kind::Text(t) = &n.kind else { return };
-        let (now, decor): (&[Instance], &[Instance]) = t.block.as_ref().map_or((&[], &[]), |b| (&b.glyphs, &b.decor));
-        let glyphs = &painted.glyphs;
-        let same = glyphs.iter().zip(now).take_while(|(a, b)| a == b).count();
-        // Decorations (a line's code background or strike) each on their own: those that changed.
-        let gone = painted.decor.iter().filter(|q| !decor.contains(q)).fold(Rect::EMPTY, |r, q| r.union(&q.bounds()));
-        let came = decor.iter().filter(|q| !painted.decor.contains(q)).fold(Rect::EMPTY, |r, q| r.union(&q.bounds()));
-        let (before, after) = (glyph_bounds(&glyphs[same..]).union(&gone), glyph_bounds(&now[same..]).union(&came));
-        let d = &n.decor;
-        let decor = (d.background.is_some() || d.border > 0.0) && old.local != new.local;
-        let mut damage = [self.extent_with(id, old, before), self.extent_with(id, new, after)];
-        if !decor {
-            // Without a decor whose box changed, only the glyphs (extent_with adds the decor).
-            let (ox, oy) = Self::text_origin(n, new, scale);
-            damage = [before, after].map(|g| {
-                let g = g.scaled(new.zoom);
-                let r = if g.is_empty() { g } else { Rect { x0: g.x0 + ox, y0: g.y0 + oy, x1: g.x1 + ox, y1: g.y1 + oy } };
-                if new.alpha <= INVISIBLE { Rect::EMPTY } else { new.clip.map_or(r, |c| r.intersect(&c)) }
-            });
+        let Some(block) = t.block.as_ref() else { return };
+        let em = block.em;
+        let index: std::collections::HashMap<u64, usize> = block.paras.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let was: std::collections::HashSet<u64> = painted.ghosts.iter().map(|g| g.id).collect();
+        let mut rects: Vec<Rect> = Vec::new();
+        let mut gone: Vec<&Ghost> = Vec::new();
+        for g in &painted.ghosts {
+            match index.get(&g.id) {
+                Some(&i) if block.paras[i].y == g.y => {}
+                Some(&i) => {
+                    let p = &block.paras[i];
+                    rects.push(shift_y(g.reach, g.y));
+                    rects.push(shift_y(p.reach(em), p.y));
+                }
+                None => gone.push(g),
+            }
         }
+        let came: Vec<&crate::text::Para> = block.paras.iter().filter(|p| !was.contains(&p.id)).collect();
+        match (&gone[..], &came[..]) {
+            ([g], [p]) if g.y == p.y && g.rasterized && p.rasterized => {
+                let same = g.glyphs.iter().zip(&p.glyphs).take_while(|(a, b)| a == b).count();
+                // Decorations (a line's code background or strike) each on their own: those that
+                // changed.
+                let gone_decor = g.decor.iter().filter(|q| !p.decor.contains(q)).fold(Rect::EMPTY, |r, q| r.union(&q.bounds()));
+                let came_decor = p.decor.iter().filter(|q| !g.decor.contains(q)).fold(Rect::EMPTY, |r, q| r.union(&q.bounds()));
+                rects.push(shift_y(glyph_bounds(&g.glyphs[same..]).union(&gone_decor), g.y));
+                rects.push(shift_y(glyph_bounds(&p.glyphs[same..]).union(&came_decor), p.y));
+            }
+            _ => {
+                rects.extend(gone.iter().map(|g| shift_y(g.reach, g.y)));
+                rects.extend(came.iter().map(|p| shift_y(p.reach(em), p.y)));
+            }
+        }
+        let d = &n.decor;
+        if (d.background.is_some() || d.border > 0.0) && old.local != new.local {
+            // Its box changed size under the text: all of it, with what changed of the text.
+            let all = rects.iter().fold(Rect::EMPTY, |a, r| a.union(r));
+            let damage = [self.extent_with(id, old, all), self.extent_with(id, new, all)];
+            for r in damage {
+                self.damage_in(new.surface, r);
+            }
+            return;
+        }
+        let (ox, oy) = Self::text_origin(n, new, scale);
+        let damage: Vec<Rect> = rects
+            .into_iter()
+            .filter(|g| !g.is_empty())
+            .map(|g| {
+                let g = g.scaled(new.zoom);
+                let r = Rect { x0: g.x0 + ox, y0: g.y0 + oy, x1: g.x1 + ox, y1: g.y1 + oy };
+                if new.alpha <= INVISIBLE { Rect::EMPTY } else { new.clip.map_or(r, |c| r.intersect(&c)) }
+            })
+            .collect();
         for r in damage {
             self.damage_in(new.surface, r);
         }
@@ -1639,8 +1704,10 @@ impl Ui {
             // Inside its padding: wrapped at the width left between.
             let [left, _, right, _] = node.inset;
             let content_width = (node.size.0 - left - right).max(0.0);
-            let block = t.block.get_or_insert_with(|| self.text.shape(&t.text, &t.style, &t.spans, scale));
-            TextSystem::break_lines(block, wrap_width(content_width * scale, t.natural.max(block_natural(block))));
+            ensure_block(&mut self.text, t, scale);
+            let natural = t.natural;
+            let block = t.block.as_mut().unwrap();
+            TextSystem::break_lines(block, wrap_width(content_width * scale, natural.max(block_natural(block))));
             // Glyph quads come later: at once if it shows (`rasterize_if_in_view`), else once it
             // comes into view.
             if !block.rasterized {
@@ -1925,27 +1992,42 @@ impl Ui {
             Kind::Text(t) => {
                 if let Some(block) = &t.block {
                     let (ox, oy) = Self::text_origin(n, p, scale);
-                    let place = |q: &Instance| if p.zoom == 1.0 { q.offset(ox, oy) } else { q.scaled(p.zoom).offset_f(ox as f32, oy as f32) };
-                    for q in &block.decor {
-                        push(out, place(q));
+                    let zoom = p.zoom;
+                    // A quad relative to the text's origin, `dy` below it, where it is drawn.
+                    let place = |q: &Instance, dy: i32| if zoom == 1.0 { q.offset(ox, oy + dy) } else { q.offset(0, dy).scaled(zoom).offset_f(ox as f32, oy as f32) };
+                    // Only the paragraphs in the damage are gone through.
+                    let shows = |para: &crate::text::Para| {
+                        let r = shift_y(para.reach(block.em), para.y).scaled(zoom);
+                        let r = Rect { x0: r.x0 + ox, y0: r.y0 + oy, x1: r.x1 + ox, y1: r.y1 + oy };
+                        r.intersects(scissor) && clip.is_none_or(|c| r.intersects(&c))
+                    };
+                    // One paragraph (most texts): the scissor test per quad is enough.
+                    let single = block.paras.len() == 1;
+                    for para in block.paras.iter().filter(|para| single || shows(para)) {
+                        for q in &para.decor {
+                            push(out, place(q, para.y as i32));
+                        }
                     }
                     let edit = t.edit.as_deref();
                     for q in edit.map_or(&[][..], |e| &e.under) {
-                        push(out, place(q));
+                        push(out, place(q, 0));
                     }
                     if let Some((at, span)) = self.hovered_link
                         && at == id
                     {
                         let color = t.spans.get(span as usize).and_then(|(_, s)| s.color).unwrap_or(t.style.color);
                         for l in block.links.iter().filter(|l| l.span == span) {
-                            push(out, place(&Instance::quad(l.underline, color, 0.0, 0.0)));
+                            push(out, place(&Instance::quad(l.underline, color, 0.0, 0.0), 0));
                         }
                     }
-                    for g in &block.glyphs {
-                        push(out, if p.zoom == 1.0 { g.offset(ox, oy) } else { g.scaled(p.zoom).offset_f(ox as f32, oy as f32) });
+                    for para in block.paras.iter().filter(|para| single || shows(para)) {
+                        let dy = para.y as i32;
+                        for g in &para.glyphs {
+                            push(out, place(g, dy));
+                        }
                     }
                     for q in edit.map_or(&[][..], |e| &e.over) {
-                        push(out, place(q));
+                        push(out, place(q, 0));
                     }
                 }
             }
@@ -2499,11 +2581,8 @@ fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taff
     if let (Some(width), Some(height)) = (known.width, known.height) {
         return taffy::Size { width, height };
     }
-    let block = t.block.get_or_insert_with(|| {
-        let block = text.shape(&t.text, &t.style, &t.spans, scale);
-        t.natural = block.size.0;
-        block
-    });
+    ensure_block(text, t, scale);
+    let block = t.block.as_mut().unwrap();
     let limit = known.width.or(match available.width {
         AvailableSpace::Definite(w) => Some(w),
         AvailableSpace::MinContent => Some(0.0),
@@ -4091,7 +4170,7 @@ mod tests {
 
     fn glyphs(ui: &Ui, id: NodeId) -> usize {
         match &ui.node(id).kind {
-            Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized).map_or(0, |b| b.glyphs.len()),
+            Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized).map_or(0, |b| b.paras.iter().map(|p| p.glyphs.len()).sum()),
             _ => 0,
         }
     }

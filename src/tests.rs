@@ -2156,3 +2156,73 @@ fn the_widgets_keep_the_design_rules() {
     let lint = d.design_lint();
     assert!(lint.is_empty(), "{lint:#?}");
 }
+
+// Paragraphs.
+
+#[test]
+fn typing_into_one_paragraph_damages_that_paragraph_only() {
+    let (mut d, _, _) = edit_driver("first paragraph\nsecond one\nthird paragraph", true);
+    let id = edit_at(&mut d, "first paragraph\nsecond one\nthird paragraph", 26..26);
+    damage(&mut d);
+    let (first, third) = (d.ui.borrow().position_of(id, 0).unwrap(), d.ui.borrow().position_of(id, 30).unwrap());
+    typed(&mut d, "s");
+    let region = damage(&mut d);
+    assert!(!region.is_empty());
+    for (name, line) in [("first", first), ("third", third)] {
+        let r = crate::LRect::new(line.x, line.y + 2.0, 200.0, line.h - 4.0).cover(1.0);
+        assert!(!touches(&region, r), "the {name} paragraph is untouched: {region:?}");
+    }
+}
+
+#[test]
+fn arrows_step_over_a_line_break_between_paragraphs() {
+    let (mut d, _, _) = edit_driver("ab\ncd", true);
+    let id = edit_at(&mut d, "ab\ncd", 2..2);
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    assert_eq!(sel(&d, id), 3..3);
+    press_key(&mut d, KeyEvent::key(Key::Left));
+    assert_eq!(sel(&d, id), 2..2);
+    press_key(&mut d, KeyEvent::key(Key::Right).ctrl());
+    assert_eq!(sel(&d, id), 3..3, "a word move steps over it too");
+    press_key(&mut d, KeyEvent::key(Key::Left).shift());
+    assert_eq!(sel(&d, id), 2..3);
+}
+
+#[test]
+fn backspace_at_a_paragraphs_start_joins_it_to_the_one_before() {
+    let (mut d, value, _) = edit_driver("ab\ncd", true);
+    let id = edit_at(&mut d, "ab\ncd", 3..3);
+    press_key(&mut d, KeyEvent::key(Key::Backspace));
+    assert_eq!(value.get_untracked(), "abcd");
+    assert_eq!(sel(&d, id), 2..2);
+    typed(&mut d, "\n");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(value.get_untracked(), "ab\n\ncd");
+    d.ui.borrow_mut().set_selection(id, 2..2);
+    press_key(&mut d, KeyEvent::key(Key::Delete));
+    assert_eq!(value.get_untracked(), "ab\ncd");
+}
+
+#[test]
+fn a_selection_across_paragraphs_covers_each_and_the_break() {
+    let (mut d, _, _) = edit_driver("ab\ncd", true);
+    let id = edit_at(&mut d, "ab\ncd", 1..4);
+    let soft = Theme::default().accent_soft;
+    let e = extent(&d, "ab\ncd").outset(8);
+    let quads: Vec<_> = instances(&d, e).into_iter().filter(|i| i.color == soft).collect();
+    assert_eq!(quads.len(), 3, "b, the break, and c: {quads:?}");
+    assert_eq!(d.ui.borrow().selected_text(id).as_deref(), Some("b\nc"));
+}
+
+#[test]
+fn a_click_shows_the_caret_whatever_the_blinks_phase() {
+    let (mut d, _, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 3..3);
+    d.ui.borrow_mut().set_caret_on(id, false);
+    damage(&mut d);
+    let p = d.ui.borrow().position_of(id, 8).unwrap();
+    press_at(&mut d, (p.x, p.y + p.h / 2.0));
+    let accent = Theme::default().accent;
+    let carets: Vec<_> = instances(&d, extent(&d, "hello world").outset(4)).into_iter().filter(|i| i.color == accent).collect();
+    assert_eq!(carets.len(), 1, "the caret shows where clicked");
+}

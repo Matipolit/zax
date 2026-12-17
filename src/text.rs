@@ -323,29 +323,89 @@ impl Atlas {
     }
 }
 
-/// A laid-out piece of text, ready to paint: its glyphs as positioned quads relative to its
-/// origin, and the pixels they cover (ink included, which can pass the layout box).
-pub struct TextBlock {
+/// A paragraph: the text between two line breaks, shaped and broken on its own, so that a change
+/// to one paragraph shapes that one alone, and painting and damage go paragraph by paragraph.
+pub struct Para {
+    /// Its bytes in the text (its line break not included).
+    pub range: Range<usize>,
     pub layout: Layout<Brush>,
-    pub glyphs: Vec<Instance>,
-    /// Drawn under the glyphs: code backgrounds, underlines and strikes (relative to the origin).
-    pub decor: Vec<Instance>,
-    /// Where its links are, line by line.
-    pub links: Vec<LinkRect>,
-    /// By span: its background, and whether it is a link.
+    /// What it was shaped from: its text, and its spans (ranges within it).
+    text: String,
+    spans: Vec<(Range<usize>, SpanStyle)>,
+    /// Which of the whole text's spans each of its own is (links name the text's).
+    span_ids: Vec<u16>,
+    /// By its own span: a background, and whether it is a link.
     marks: Vec<(Option<[f32; 4]>, bool)>,
+    /// Its top, physical pixels below the text's origin, whole.
+    pub y: f32,
+    /// Its size as broken now, physical pixels.
+    pub size: (f32, f32),
+    broken_at: Option<f32>,
+    /// Its size at each width it was measured at.
+    measured: Vec<(Option<f32>, (f32, f32))>,
+    /// Glyph quads, decorations, links and what they cover, relative to its own origin.
+    pub glyphs: Vec<Instance>,
+    pub decor: Vec<Instance>,
+    links: Vec<LinkRect>,
+    pub ink: Rect,
+    pub rasterized: bool,
+    /// New whenever its glyphs may change (shaped, or broken anew): damage matches paragraphs by it.
+    pub id: u64,
+}
+
+impl Para {
+    /// What it may paint, relative to its own origin: its ink once its quads are made, before that
+    /// its box with `em` around it.
+    pub fn reach(&self, em: i32) -> Rect {
+        if self.rasterized { self.ink } else { Rect::new(-em, -em, self.size.0.ceil() as i32 + 2 * em, self.size.1.ceil() as i32 + 2 * em) }
+    }
+}
+
+/// A paragraph as it was before a text changed: for damage.
+pub struct Ghost {
+    pub id: u64,
+    pub y: f32,
+    /// What it painted, relative to its own origin.
+    pub reach: Rect,
+    /// Its quads, if it is gone (not kept for the new text).
+    pub glyphs: Vec<Instance>,
+    pub decor: Vec<Instance>,
+    /// Whether its quads were made (else `reach` is an estimate).
+    pub rasterized: bool,
+}
+
+/// A laid-out piece of text, ready to paint: its paragraphs, each laid out on its own and stacked.
+pub struct TextBlock {
+    pub paras: Vec<Para>,
+    style: TextStyle,
     /// Physical pixels per logical one, as shaped.
     scale: f32,
+    /// Its largest size, physical: what a paragraph's ink may pass its box by.
+    pub em: i32,
     /// Width and height of the layout box, physical pixels.
     pub size: (f32, f32),
-    /// What the glyphs cover, relative to the origin.
+    /// What its glyphs cover, relative to the origin (once rasterized).
     pub ink: Rect,
+    /// Where its links are, line by line, relative to the origin.
+    pub links: Vec<LinkRect>,
     /// The width its lines were last broken at, physical pixels; `None`: unbounded.
     pub broken_at: Option<f32>,
-    /// Whether `glyphs` match the current line breaks.
+    /// Whether every paragraph's quads match its line breaks.
     pub rasterized: bool,
     /// Its size at each width it was measured at: Taffy asks the same few several times a pass.
     measured: Vec<(Option<f32>, (f32, f32))>,
+}
+
+impl TextBlock {
+    /// The paragraph holding byte `at` (a line break belongs to the paragraph it ends).
+    pub fn para_at(&self, at: usize) -> usize {
+        self.paras.partition_point(|p| p.range.end < at).min(self.paras.len().saturating_sub(1))
+    }
+
+    /// The paragraph at `y` (physical, from the origin), the nearest if none is.
+    pub fn para_at_y(&self, y: f32) -> usize {
+        self.paras.partition_point(|p| p.y + p.size.1 <= y).min(self.paras.len().saturating_sub(1))
+    }
 }
 
 pub struct TextSystem {
@@ -353,8 +413,9 @@ pub struct TextSystem {
     layout_cx: LayoutContext<Brush>,
     scale_cx: ScaleContext,
     pub atlas: Atlas,
-    /// Texts shaped so far: for measuring and tests.
+    /// Paragraphs shaped so far: for measuring and tests.
     pub shaped: usize,
+    next_para: u64,
 }
 
 impl Default for TextSystem {
@@ -363,18 +424,118 @@ impl Default for TextSystem {
     }
 }
 
+/// A paragraph a text wants: its byte range, its spans (ranges within it) and which of the text's
+/// spans they are.
+type Wanted = (Range<usize>, Vec<(Range<usize>, SpanStyle)>, Vec<u16>);
+
+/// A text's paragraphs.
+fn split_paras(text: &str, spans: &[(Range<usize>, SpanStyle)]) -> Vec<Wanted> {
+    let mut paras: Vec<Wanted> = Vec::new();
+    let mut start = 0;
+    for (i, _) in text.match_indices('\n') {
+        paras.push((start..i, Vec::new(), Vec::new()));
+        start = i + 1;
+    }
+    paras.push((start..text.len(), Vec::new(), Vec::new()));
+    for (g, (r, s)) in spans.iter().enumerate() {
+        if r.is_empty() || *s == SpanStyle::default() {
+            continue;
+        }
+        let first = paras.partition_point(|p| p.0.end < r.start);
+        for p in &mut paras[first..] {
+            if p.0.start >= r.end {
+                break;
+            }
+            let (a, b) = (r.start.max(p.0.start), r.end.min(p.0.end));
+            if a < b {
+                p.1.push((a - p.0.start..b - p.0.start, s.clone()));
+                p.2.push(g as u16);
+            }
+        }
+    }
+    paras
+}
+
 impl TextSystem {
     pub fn new() -> TextSystem {
-        TextSystem { font_cx: FontContext::new(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0 }
+        TextSystem { font_cx: FontContext::new(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0, next_para: 0 }
     }
 
     /// Shapes `text` once, set as `style` says with `spans` (byte ranges of it) styled their own
-    /// way; its lines are broken later, as often as the width changes.
+    /// way, a paragraph at a time; its lines are broken later, as often as the width changes.
     pub fn shape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32) -> TextBlock {
+        let mut block = self.reshape(text, style, spans, scale, None).0;
+        Self::break_lines(&mut block, None);
+        block
+    }
+
+    /// As `shape`, keeping the paragraphs of `old` (the same text's last shape) that are the same
+    /// in the new text: those before and after what changed. Also returns what each of the old
+    /// paragraphs was, for damage.
+    pub fn reshape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32, old: Option<TextBlock>) -> (TextBlock, Vec<Ghost>) {
+        let wanted = split_paras(text, spans);
+        let old = old.filter(|b| b.style == *style && b.scale == scale);
+        let mut old_paras: Vec<Option<Para>> = old.map_or(Vec::new(), |b| b.paras.into_iter().map(Some).collect());
+        let same = |p: &Para, w: &Wanted| p.text == text[w.0.clone()] && p.spans == w.1;
+        let n = wanted.len().min(old_paras.len());
+        let prefix = (0..n).take_while(|&i| same(old_paras[i].as_ref().unwrap(), &wanted[i])).count();
+        let suffix = (0..n - prefix).take_while(|&i| same(old_paras[old_paras.len() - 1 - i].as_ref().unwrap(), &wanted[wanted.len() - 1 - i])).count();
+        let em = spans.iter().filter_map(|(_, s)| s.size).fold(style.size, f32::max);
+        let em = (em * scale).ceil() as i32;
+        // What the old paragraphs were: those not kept give their quads up, for a diff.
+        let old_count = old_paras.len();
+        let kept = |i: usize| i < prefix || i >= old_count - suffix;
+        let ghosts: Vec<Ghost> = old_paras
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| {
+                let p = p.as_mut().unwrap();
+                let (glyphs, decor) = if kept(i) { (Vec::new(), Vec::new()) } else { (std::mem::take(&mut p.glyphs), std::mem::take(&mut p.decor)) };
+                Ghost { id: p.id, y: p.y, reach: p.reach(em), glyphs, decor, rasterized: p.rasterized }
+            })
+            .collect();
+        let (old_len, total) = (old_paras.len(), wanted.len());
+        let mut paras = Vec::with_capacity(total);
+        for (i, w) in wanted.into_iter().enumerate() {
+            let from_old = if i < prefix {
+                Some(i)
+            } else if i >= total - suffix {
+                Some(old_len - (total - i))
+            } else {
+                None
+            };
+            match from_old.and_then(|j| old_paras[j].take()) {
+                Some(mut p) => {
+                    // The same paragraph, maybe elsewhere in the text, its spans maybe numbered anew.
+                    p.range = w.0;
+                    if p.span_ids != w.2 {
+                        for l in &mut p.links {
+                            if let Some(k) = p.span_ids.iter().position(|&g| g == l.span) {
+                                l.span = w.2[k];
+                            }
+                        }
+                        p.span_ids = w.2;
+                    }
+                    paras.push(p);
+                }
+                None => {
+                    let p = self.shape_para(text, w, style, scale);
+                    paras.push(p);
+                }
+            }
+        }
+        // Not broken yet: kept paragraphs stay as they are broken until the layout pass says.
+        let block = TextBlock { paras, style: style.clone(), scale, em, size: (0.0, 0.0), ink: Rect::EMPTY, links: Vec::new(), broken_at: Some(-1.0), rasterized: false, measured: Vec::new() };
+        (block, ghosts)
+    }
+
+    /// Shapes one paragraph.
+    fn shape_para(&mut self, text: &str, (range, spans, span_ids): Wanted, style: &TextStyle, scale: f32) -> Para {
         fn family(name: &str, generic: GenericFamily) -> FontFamily<'_> {
             if name.is_empty() { generic.into() } else { FontFamily::List(Cow::Owned(vec![FontFamilyName::named(name), generic.into()])) }
         }
-        let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, scale, true);
+        let para_text = &text[range.clone()];
+        let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, para_text, scale, true);
         builder.push_default(StyleProperty::FontFamily(family(&style.family, GenericFamily::SansSerif)));
         builder.push_default(StyleProperty::FontSize(style.size));
         builder.push_default(StyleProperty::Brush(Brush { color: style.color, span: NO_SPAN, hidden: false }));
@@ -384,9 +545,6 @@ impl TextSystem {
         let mut marks = Vec::new();
         for (i, (range, s)) in spans.iter().enumerate() {
             let r = range.clone();
-            if *s == SpanStyle::default() || r.is_empty() {
-                continue;
-            }
             builder.push(StyleProperty::Brush(Brush { color: s.color.unwrap_or(style.color), span: i as u16, hidden: s.hidden }), r.clone());
             if s.hidden {
                 // No size and no advance, and no height in its line (an absolute line height
@@ -426,23 +584,75 @@ impl TextSystem {
                 marks[i] = (s.background, s.link.is_some());
             }
         }
-        let layout = builder.build(text);
+        let layout = builder.build(para_text);
         self.shaped += 1;
-        let mut block = TextBlock { layout, glyphs: Vec::new(), decor: Vec::new(), links: Vec::new(), marks, scale, size: (0.0, 0.0), ink: Rect::EMPTY, broken_at: Some(-1.0), rasterized: false, measured: Vec::new() };
-        Self::break_lines(&mut block, None);
-        block
+        self.next_para += 1;
+        Para {
+            range,
+            layout,
+            text: para_text.to_owned(),
+            spans,
+            span_ids,
+            marks,
+            y: 0.0,
+            size: (0.0, 0.0),
+            broken_at: Some(-1.0),
+            measured: Vec::new(),
+            glyphs: Vec::new(),
+            decor: Vec::new(),
+            links: Vec::new(),
+            ink: Rect::EMPTY,
+            rasterized: false,
+            id: self.next_para,
+        }
+    }
+
+    /// Breaks a paragraph's lines at `max_width`, unless they already are: a paragraph broken anew
+    /// is another to damage, and needs its quads made again.
+    fn break_para(p: &mut Para, max_width: Option<f32>) {
+        if p.broken_at == max_width {
+            return;
+        }
+        p.layout.break_all_lines(max_width);
+        p.size = (p.layout.width(), p.layout.height());
+        p.broken_at = max_width;
+        p.rasterized = false;
+        // Ids only grow: one past any, without the system at hand.
+        p.id = p.id.wrapping_add(1 << 40);
+        if !p.measured.iter().any(|(w, _)| *w == max_width) {
+            p.measured.push((max_width, p.size));
+        }
+    }
+
+    /// A paragraph's size broken at `max_width`, remembered per width.
+    fn para_size_at(p: &mut Para, max_width: Option<f32>) -> (f32, f32) {
+        if let Some(&(_, size)) = p.measured.iter().find(|(w, _)| *w == max_width) {
+            return size;
+        }
+        Self::break_para(p, max_width);
+        p.size
     }
 
     /// Breaks its lines at `max_width` physical pixels (`None`: never), unless they already are;
-    /// no reshaping.
+    /// no reshaping. Paragraphs already broken so keep their quads.
     pub fn break_lines(block: &mut TextBlock, max_width: Option<f32>) {
-        if block.broken_at == max_width {
-            return;
+        let mut y = 0.0f32;
+        let mut width = 0.0f32;
+        let mut changed = block.broken_at != max_width;
+        for p in &mut block.paras {
+            if p.broken_at != max_width {
+                Self::break_para(p, max_width);
+                changed = true;
+            }
+            p.y = y.round();
+            y += p.size.1;
+            width = width.max(p.size.0);
         }
-        block.layout.break_all_lines(max_width);
-        block.size = (block.layout.width(), block.layout.height());
+        block.size = (width, y);
         block.broken_at = max_width;
-        block.rasterized = false;
+        if changed {
+            block.rasterized = false;
+        }
     }
 
     /// Its size broken at `max_width` (physical pixels; `None`: never), remembered per width:
@@ -451,24 +661,57 @@ impl TextSystem {
         if let Some(&(_, size)) = block.measured.iter().find(|(w, _)| *w == max_width) {
             return size;
         }
-        Self::break_lines(block, max_width);
-        block.measured.push((max_width, block.size));
-        block.size
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        for p in &mut block.paras {
+            let s = Self::para_size_at(p, max_width);
+            w = w.max(s.0);
+            h += s.1;
+        }
+        // Measuring may have broken paragraphs elsewhere: they are broken back when laid out.
+        if block.paras.iter().any(|p| p.broken_at != block.broken_at) {
+            block.rasterized = false;
+        }
+        block.measured.push((max_width, (w, h)));
+        (w, h)
     }
 
-    /// Makes the glyph quads of `block` for its current line breaks, rasterizing any glyph the
-    /// atlas lacks.
+    /// Makes the glyph quads of the paragraphs of `block` that lack them for their line breaks,
+    /// rasterizing any glyph the atlas lacks; then its ink and links.
     pub fn rasterize(&mut self, block: &mut TextBlock) {
         if block.rasterized {
             return;
         }
+        let broken_at = block.broken_at;
+        if block.paras.iter().any(|p| p.broken_at != broken_at) {
+            Self::break_lines(block, broken_at);
+        }
         block.rasterized = true;
+        let scale = block.scale;
+        for p in &mut block.paras {
+            if !p.rasterized {
+                self.rasterize_para(p, scale);
+            }
+        }
+        let mut ink = Rect::EMPTY;
+        let mut links = Vec::new();
+        for p in &block.paras {
+            let dy = p.y as i32;
+            let shift = |r: Rect| if r.is_empty() { r } else { Rect { y0: r.y0 + dy, y1: r.y1 + dy, ..r } };
+            ink = ink.union(&shift(p.ink));
+            links.extend(p.links.iter().map(|l| LinkRect { rect: shift(l.rect), underline: shift(l.underline), span: l.span }));
+        }
+        block.ink = ink;
+        block.links = links;
+    }
+
+    /// Makes one paragraph's quads, relative to its own origin.
+    fn rasterize_para(&mut self, para: &mut Para, scale: f32) {
+        para.rasterized = true;
         let mut glyphs = Vec::new();
         let mut decor = Vec::new();
         let mut links = Vec::new();
         let mut ink = Rect::EMPTY;
-        let scale = block.scale;
-        for line in block.layout.lines() {
+        for line in para.layout.lines() {
             let lm = line.metrics();
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else { continue };
@@ -487,7 +730,7 @@ impl TextSystem {
                     let y = run.baseline() - offset;
                     row(y, y + size.max(1.0))
                 };
-                let (background, link) = block.marks.get(brush.span as usize).copied().unwrap_or((None, false));
+                let (background, link) = para.marks.get(brush.span as usize).copied().unwrap_or((None, false));
                 if let Some(bg) = background {
                     let pad = (2.0 * scale).round() as i32;
                     let r = Rect { x0: line_box.x0 - pad, x1: line_box.x1 + pad, ..line_box };
@@ -497,7 +740,7 @@ impl TextSystem {
                 if link {
                     // Its underline shows while hovered: its pixels count as the text's own.
                     let underline = bar(rm.underline_offset, rm.underline_size);
-                    links.push(LinkRect { rect: line_box, underline, span: brush.span });
+                    links.push(LinkRect { rect: line_box, underline, span: para.span_ids[brush.span as usize] });
                     ink = ink.union(&underline);
                 }
                 for (d, m) in [(&run.style().underline, (rm.underline_offset, rm.underline_size)), (&run.style().strikethrough, (rm.strikethrough_offset, rm.strikethrough_size))] {
@@ -576,10 +819,10 @@ impl TextSystem {
                 }
             }
         }
-        block.glyphs = glyphs;
-        block.decor = decor;
-        block.links = links;
-        block.ink = ink;
+        para.glyphs = glyphs;
+        para.decor = decor;
+        para.links = links;
+        para.ink = ink;
     }
 }
 
@@ -594,7 +837,7 @@ mod tests {
         let spans = vec![(0..text.len(), SpanStyle { weight: Some(weight), ..SpanStyle::default() })];
         let mut block = ts.shape(text, &style, &spans, 1.0);
         ts.rasterize(&mut block);
-        block.glyphs[0].uv
+        block.paras[0].glyphs[0].uv
     }
 
     #[test]
@@ -617,8 +860,56 @@ mod tests {
         ts.rasterize(&mut with);
         assert!((with.size.0 - shown.size.0).abs() < 0.01, "{:?} and {:?}", with.size, shown.size);
         assert_eq!(with.size.1, shown.size.1, "the line keeps its height");
-        assert_eq!(with.glyphs.len(), 2, "only a and b are drawn");
+        assert_eq!(with.paras[0].glyphs.len(), 2, "only a and b are drawn");
         assert_eq!(with.ink, shown.ink);
+    }
+
+    #[test]
+    fn a_change_in_one_paragraph_shapes_that_paragraph_alone() {
+        let mut ts = TextSystem::new();
+        let style = TextStyle { line: Some(20.0), ..TextStyle::plain(15.0, [1.0; 4]) };
+        let mut old = ts.shape("one\ntwo\nthree", &style, &[], 1.0);
+        TextSystem::break_lines(&mut old, Some(200.0));
+        ts.rasterize(&mut old);
+        let ids: Vec<u64> = old.paras.iter().map(|p| p.id).collect();
+        let before = ts.shaped;
+        let (mut new, ghosts) = ts.reshape("one\ntwo!\nthree", &style, &[], 1.0, Some(old));
+        assert_eq!(ts.shaped - before, 1, "the middle paragraph only");
+        assert_eq!((new.paras[0].id, new.paras[2].id), (ids[0], ids[2]), "the others are kept");
+        assert_ne!(new.paras[1].id, ids[1]);
+        assert_eq!(ghosts.len(), 3);
+        assert!(ghosts[1].rasterized && !ghosts[1].glyphs.is_empty(), "the replaced one gives its quads for a diff");
+        TextSystem::break_lines(&mut new, Some(200.0));
+        assert!(new.paras[0].rasterized && new.paras[2].rasterized, "kept paragraphs keep their quads");
+        assert_eq!(new.paras[2].range, 9..14);
+        assert_eq!(new.paras[2].y, 40.0);
+    }
+
+    #[test]
+    fn a_line_inserted_shapes_only_it_and_moves_what_follows() {
+        let mut ts = TextSystem::new();
+        let style = TextStyle { line: Some(20.0), ..TextStyle::plain(15.0, [1.0; 4]) };
+        let mut old = ts.shape("a\nb", &style, &[], 1.0);
+        TextSystem::break_lines(&mut old, None);
+        let ids: Vec<u64> = old.paras.iter().map(|p| p.id).collect();
+        let before = ts.shaped;
+        let (mut new, _) = ts.reshape("a\nnew\nb", &style, &[], 1.0, Some(old));
+        TextSystem::break_lines(&mut new, None);
+        assert_eq!(ts.shaped - before, 1);
+        assert_eq!((new.paras[0].id, new.paras[2].id), (ids[0], ids[1]));
+        assert_eq!(new.paras[2].y, 40.0);
+    }
+
+    #[test]
+    fn spans_across_paragraphs_are_split_and_keep_their_numbers() {
+        let mut ts = TextSystem::new();
+        let style = TextStyle::plain(15.0, [1.0; 4]);
+        let link = SpanStyle { link: Some("x".into()), ..SpanStyle::default() };
+        let mut b = ts.shape("ab\ncd", &style, &[(0..1, SpanStyle::default()), (1..5, link)], 1.0);
+        ts.rasterize(&mut b);
+        assert!(b.links.len() >= 2, "a link on each paragraph: {:?}", b.links);
+        assert!(b.links.iter().all(|l| l.span == 1));
+        assert!(b.links.iter().any(|l| l.rect.y0 >= b.paras[1].y as i32), "the second is on the second paragraph");
     }
 
     #[test]
