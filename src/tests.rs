@@ -6,7 +6,7 @@ use crate::damage::Region;
 use crate::geom::Rect;
 use crate::reactive;
 use crate::ui::NodeId;
-use crate::{Cx, Driver, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
+use crate::{AnyView, Cx, Driver, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
 
 /// The demo's window, as the design's target code writes it.
 fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
@@ -853,4 +853,134 @@ fn measuring_costs_at_most_one_more_pass() {
     assert_eq!(clip_h, text_h, "the clip box took the measured height");
     d.update();
     assert_eq!(d.ui.borrow_mut().take_visits().passes, 0);
+}
+
+// Styled text and links.
+
+fn rich_driver(spans: Vec<crate::Span>) -> (Driver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+    let clicked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = clicked.clone();
+    let d = Driver::new(1.25, (1000, 800), Theme::default(), move |_| {
+        column((crate::rich(spans).on_link(move |t: &str| log.borrow_mut().push(t.to_owned())),)).padding(20.0).align_start()
+    });
+    d.ui.borrow_mut().take_damage();
+    (d, clicked)
+}
+
+fn instances(d: &Driver, r: Rect) -> Vec<crate::render::Instance> {
+    let mut region = Region::new();
+    region.add(r);
+    d.ui.borrow().batches(&region).into_iter().flat_map(|b| b.instances).collect()
+}
+
+#[test]
+fn spans_take_their_own_weight_size_and_colour() {
+    let red = crate::rgb(0xff0000);
+    let (d, _) = rich_driver(vec![crate::span("a"), crate::span("B").bold().color(red), crate::span("c").size(30.0)]);
+    let t = node(&d, "aBc");
+    let inst = instances(&d, d.ui.borrow().extent(t));
+    let glyphs: Vec<_> = inst.iter().filter(|i| i.params[2] == 1.0).collect();
+    assert_eq!(glyphs.len(), 3);
+    assert_eq!(glyphs.iter().filter(|g| g.color == red).count(), 1, "the B is red");
+    assert!(d.ui.borrow().bounds(t).h >= 30.0, "the 30 px run sets the height");
+}
+
+#[test]
+fn inline_code_gets_a_background_behind_its_glyphs_and_inside_its_ink() {
+    let theme = Theme::default();
+    let (d, _) = rich_driver(vec![crate::span("call "), crate::span("f(x)").code(), crate::span(" now")]);
+    let t = node(&d, "call f(x) now");
+    let e = d.ui.borrow().extent(t);
+    let inst = instances(&d, e);
+    let bg = inst.iter().position(|i| i.params[2] == 0.0 && i.color == theme.sunken).expect("a code background");
+    let r = inst[bg].bounds();
+    assert_eq!(e.union(&r), e, "the extent holds the background");
+    let inside: Vec<usize> = inst.iter().enumerate().filter(|(_, i)| i.params[2] == 1.0 && r.union(&i.bounds()) == r).map(|(n, _)| n).collect();
+    assert_eq!(inside.len(), 4, "the four glyphs of f(x) sit on it");
+    assert!(inside.iter().all(|&n| n > bg), "drawn under them");
+}
+
+fn link_driver() -> (Driver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+    rich_driver(vec![crate::span("see "), crate::span("the docs").link("https://example.com"), crate::span(" for more")])
+}
+
+fn underlines(d: &Driver, link: crate::LRect) -> usize {
+    let theme = Theme::default();
+    let r = crate::LRect::new(link.x, link.y, link.w, link.h + 6.0).cover(1.25);
+    instances(d, r).iter().filter(|i| i.params[2] == 0.0 && i.color == theme.link && i.bounds().height() <= 3).count()
+}
+
+#[test]
+fn hovering_a_link_underlines_it_and_damages_only_the_link() {
+    let (mut d, _) = link_driver();
+    let t = node(&d, "see the docs for more");
+    let links = d.ui.borrow().link_bounds(t);
+    assert_eq!(links.len(), 1);
+    let l = links[0];
+    assert_eq!(underlines(&d, l), 0);
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    let region = damage(&mut d);
+    let allowed = crate::LRect::new(l.x, l.y, l.w, l.h + 6.0).cover(1.25).outset(2);
+    assert!(!region.rects().is_empty());
+    for r in region.rects() {
+        assert_eq!(allowed.union(r), allowed, "damage {r:?} is within the link {allowed:?}");
+    }
+    assert_eq!(underlines(&d, l), 1);
+    d.pointer_move(5.0, 5.0);
+    d.update();
+    assert_eq!(underlines(&d, l), 0);
+}
+
+#[test]
+fn clicking_a_link_calls_on_link_with_its_target() {
+    let (mut d, clicked) = link_driver();
+    let t = node(&d, "see the docs for more");
+    let l = d.ui.borrow().link_bounds(t)[0];
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(*clicked.borrow(), ["https://example.com"]);
+    d.press();
+    d.pointer_move(5.0, 5.0);
+    d.release();
+    d.update();
+    assert_eq!(clicked.borrow().len(), 1, "released elsewhere: no click");
+}
+
+#[test]
+fn a_link_in_a_scrolled_list_is_found_under_the_pointer() {
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |_| {
+        let rows = Rows::new(0..60);
+        column((scroll(for_rows(rows, |r: Signal<u32>| {
+            let i = r.get();
+            if i == 30 { AnyView::new(crate::rich(vec![crate::span("row 30 "), crate::span("link").link("x")])) } else { AnyView::new(text(format!("row {i}"))) }
+        }))
+        .grow(1.0),))
+        .height(300.0)
+    });
+    d.pointer_move(100.0, 100.0);
+    for _ in 0..40 {
+        d.scroll(20.0);
+        d.update();
+        let t = node(&d, "row 30 link");
+        let b = d.ui.borrow().bounds(t);
+        if b.h > 0.0 && b.y > 50.0 && b.y < 200.0 {
+            break;
+        }
+    }
+    let t = node(&d, "row 30 link");
+    let l = d.ui.borrow().link_bounds(t)[0];
+    assert!(l.y > 0.0 && l.y < 300.0, "in view: {l:?}");
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    d.update();
+    assert_eq!(d.ui.borrow().hovered_link(), Some((t, 1)));
+}
+
+#[test]
+fn text_uses_the_theme_font_and_line_height() {
+    let theme = Theme::new(crate::rgb(0x3b82f6), true, "DejaVu Sans", "");
+    let d = Driver::new(1.0, (400, 300), theme, |_| column((text("one\ntwo"),)).align_start());
+    let b = d.ui.borrow().bounds(node(&d, "one\ntwo"));
+    assert_eq!(b.h, 48.0, "two lines of 24");
 }

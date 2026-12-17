@@ -9,8 +9,10 @@ use std::time::Duration;
 use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Position, Style};
 
 use crate::icons::Icon;
+use crate::text::{Span, TextStyle};
+use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
-use crate::ui::{Axes, BoxStyle, Color, NodeId};
+use crate::ui::{Axes, BoxStyle, Color, LinkHandler, NodeId};
 use crate::theme::{over, radius};
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
@@ -126,12 +128,25 @@ impl Text {
     }
 }
 
+/// How the theme sets text: its families, and the body size on its line height unless `size`
+/// says otherwise (then the font's own line height).
+fn text_style(theme: &Theme, size: Option<f32>, color: Color) -> TextStyle {
+    let body = theme.type_scale.body;
+    TextStyle {
+        family: theme.ui_font.clone(),
+        mono_family: theme.mono_font.clone(),
+        size: size.unwrap_or(body.size),
+        line: if size.is_none() { Some(body.line) } else { None },
+        color,
+    }
+}
+
 impl View for Text {
     fn build(self, cx: &mut Cx) -> NodeId {
         let theme = cx.theme.clone();
         let color = if self.dim { theme.text_dim } else { theme.text };
         let initial = self.content.get_untracked();
-        let id = cx.ui.borrow_mut().new_text(&initial, self.size.unwrap_or(theme.type_scale.body.size), color);
+        let id = cx.ui.borrow_mut().new_styled_text(&initial, text_style(&theme, self.size, color));
         if let Prop::Dyn(_) = self.content {
             let ui = cx.ui.clone();
             self.content.bind(move |s| ui.borrow_mut().set_text(id, &s));
@@ -139,6 +154,76 @@ impl View for Text {
         if let Some(c) = self.color {
             let ui = cx.ui.clone();
             c.bind(move |c| ui.borrow_mut().set_text_color(id, c));
+        }
+        id
+    }
+}
+
+// Styled text.
+
+pub struct Rich {
+    spans: Prop<Vec<Span>>,
+    size: Option<TypeSize>,
+    color: Option<Prop<Color>>,
+    on_link: Option<LinkHandler>,
+}
+
+/// Text made of spans, each with its own weight, style, size, colour, code background or link:
+/// `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`. A link shows in
+/// the theme's link colour, underlines while hovered, and hands its target to `.on_link`.
+pub fn rich(spans: impl IntoProp<Vec<Span>>) -> Rich {
+    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None }
+}
+
+impl Rich {
+    /// One of the theme's type sizes, with its line height (body otherwise).
+    pub fn size(mut self, size: TypeSize) -> Rich {
+        self.size = Some(size);
+        self
+    }
+
+    pub fn color(mut self, color: impl IntoProp<Color>) -> Rich {
+        self.color = Some(color.into_prop());
+        self
+    }
+
+    /// Called with a link's target when it is clicked.
+    pub fn on_link(mut self, f: impl FnMut(&str) + 'static) -> Rich {
+        self.on_link = Some(Rc::new(RefCell::new(f)));
+        self
+    }
+}
+
+/// The theme's colours for what spans ask by role: code on `sunken`, links in `link`.
+fn themed(theme: &Theme, mut spans: Vec<Span>) -> Vec<Span> {
+    for s in &mut spans {
+        if s.style.code && s.style.background.is_none() {
+            s.style.background = Some(theme.sunken);
+        }
+        if s.style.link.is_some() && s.style.color.is_none() {
+            s.style.color = Some(theme.link);
+        }
+    }
+    spans
+}
+
+impl View for Rich {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let size = self.size.unwrap_or(theme.type_scale.body);
+        let style = TextStyle { line: Some(size.line), ..text_style(&theme, Some(size.size), theme.text) };
+        let id = cx.ui.borrow_mut().new_rich(&themed(&theme, self.spans.get_untracked()), style);
+        if let Prop::Dyn(_) = self.spans {
+            let ui = cx.ui.clone();
+            let theme = theme.clone();
+            self.spans.bind(move |s| ui.borrow_mut().set_spans(id, &themed(&theme, s)));
+        }
+        if let Some(c) = self.color {
+            let ui = cx.ui.clone();
+            c.bind(move |c| ui.borrow_mut().set_text_color(id, c));
+        }
+        if let Some(h) = self.on_link {
+            cx.ui.borrow_mut().set_on_link(id, h, Scope::current());
         }
         id
     }

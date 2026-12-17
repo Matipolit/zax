@@ -32,7 +32,7 @@ use layers::LayerState;
 use lists::ListState;
 pub use scrolling::{Axes, Axis};
 use scrolling::{BarDrag, Gesture, ScrollState};
-use crate::text::{TextBlock, TextSystem};
+use crate::text::{Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans};
 use crate::theme::Shadow;
 use crate::icons::Icon;
 
@@ -48,6 +48,7 @@ pub fn rgb(hex: u32) -> Color {
 }
 
 pub(crate) type Handler = Rc<RefCell<dyn FnMut()>>;
+pub(crate) type LinkHandler = Rc<RefCell<dyn FnMut(&str)>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId {
@@ -68,8 +69,9 @@ pub struct BoxStyle {
 
 struct TextNode {
     text: String,
-    size: f32,
-    color: Color,
+    style: TextStyle,
+    /// Byte ranges of `text` styled their own way; empty for plain text.
+    spans: Vec<(std::ops::Range<usize>, SpanStyle)>,
     block: Option<TextBlock>,
     /// Its width unbroken, physical pixels: a box at least this wide doesn't wrap it.
     natural: f32,
@@ -87,7 +89,8 @@ fn text_ink(t: &TextNode, scale: f32) -> Rect {
         None => Rect::EMPTY,
         Some(b) if b.rasterized => b.ink,
         Some(b) => {
-            let m = (t.size * scale).ceil() as i32;
+            let size = t.spans.iter().filter_map(|(_, s)| s.size).fold(t.style.size, f32::max);
+            let m = (size * scale).ceil() as i32;
             Rect::new(-m, -m, b.size.0.ceil() as i32 + 2 * m, b.size.1.ceil() as i32 + 2 * m)
         }
     }
@@ -174,6 +177,7 @@ struct Node {
     /// estimate, is where it is stacked until laid out again.
     row_known: bool,
     on_click: Option<(Handler, Scope)>,
+    on_link: Option<(LinkHandler, Scope)>,
     hover: Option<Signal<bool>>,
     pressed: Option<Signal<bool>>,
     focus: Option<Signal<bool>>,
@@ -257,6 +261,9 @@ pub struct Ui {
     layer_ids: Vec<NodeId>,
     hovered: Option<NodeId>,
     pressed: Option<NodeId>,
+    /// The link under the pointer (a text and its span), and the one a press went down on.
+    hovered_link: Option<(NodeId, u16)>,
+    pressed_link: Option<(NodeId, u16)>,
     focused: Option<NodeId>,
     /// Scroll areas moving on their own.
     animating: Vec<NodeId>,
@@ -305,6 +312,8 @@ impl Ui {
             layers_dirty: false,
             layer_ids: Vec::new(),
             hovered: None,
+            hovered_link: None,
+            pressed_link: None,
             pressed: None,
             focused: None,
             animating: Vec::new(),
@@ -496,6 +505,7 @@ impl Ui {
             row_laid: false,
             row_known: false,
             on_click: None,
+            on_link: None,
             hover: None,
             pressed: None,
             focus: None,
@@ -513,7 +523,18 @@ impl Ui {
     }
 
     pub fn new_text(&mut self, text: &str, size: f32, color: Color) -> NodeId {
-        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), size, color, block: None, natural: 0.0, painted: None })), Style::default())
+        self.new_styled_text(text, TextStyle::plain(size, color))
+    }
+
+    /// Text set as `style` says.
+    pub fn new_styled_text(&mut self, text: &str, style: TextStyle) -> NodeId {
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None })), Style::default())
+    }
+
+    /// Text made of `spans`, each styled its own way over `style`.
+    pub fn new_rich(&mut self, spans: &[Span], style: TextStyle) -> NodeId {
+        let (text, spans) = join_spans(spans);
+        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None })), Style::default())
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
@@ -970,11 +991,11 @@ impl Ui {
 
     pub fn set_text_color(&mut self, id: NodeId, color: Color) {
         if let Kind::Text(t) = &self.node(id).kind
-            && t.color != color
+            && t.style.color != color
         {
             self.repaint(id, |ui| {
                 if let Kind::Text(t) = &mut ui.node_mut(id).kind {
-                    t.color = color;
+                    t.style.color = color;
                     // The color is in the glyph quads: reshaping keeps the line breaks and the size.
                     t.block = None;
                 }
@@ -1140,15 +1161,37 @@ impl Ui {
 
     pub fn set_text(&mut self, id: NodeId, text: &str) {
         if let Kind::Text(t) = &self.node(id).kind
-            && t.text != text
+            && (t.text != text || !t.spans.is_empty())
+        {
+            self.replace_text(id, text.to_owned(), Vec::new());
+        }
+    }
+
+    /// New spans for a text: a layout change, as `set_text`.
+    pub fn set_spans(&mut self, id: NodeId, spans: &[Span]) {
+        let (text, spans) = join_spans(spans);
+        if let Kind::Text(t) = &self.node(id).kind
+            && (t.text != text || t.spans != spans)
+        {
+            self.replace_text(id, text, spans);
+        }
+    }
+
+    fn replace_text(&mut self, id: NodeId, text: String, spans: Vec<(std::ops::Range<usize>, SpanStyle)>) {
         {
             let placed = self.node(id).placed;
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
-                t.text = text.to_owned();
+                t.text = text;
+                t.spans = spans;
                 // The glyphs on screen stay known until the next pass compares them with the new.
                 let old = t.block.take();
                 if placed && t.painted.is_none() {
-                    t.painted = old.map(|b| b.glyphs);
+                    // Its decorations after its glyphs, as `damage_text_change` compares them.
+                    t.painted = old.map(|b| {
+                        let mut quads = b.glyphs;
+                        quads.extend(b.decor);
+                        quads
+                    });
                 }
             }
             self.layout_changed(id);
@@ -1157,12 +1200,12 @@ impl Ui {
 
     pub fn set_font_size(&mut self, id: NodeId, size: f32) {
         if let Kind::Text(t) = &self.node(id).kind
-            && t.size != size
+            && t.style.size != size
         {
             let before = self.own_damage(id);
             self.damage_own(before);
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
-                t.size = size;
+                t.style.size = size;
                 t.block = None;
             }
             self.layout_changed(id);
@@ -1404,9 +1447,10 @@ impl Ui {
         let scale = self.scale;
         let n = self.node(id);
         let Kind::Text(t) = &n.kind else { return };
-        let now: &[Instance] = t.block.as_ref().map_or(&[], |b| &b.glyphs);
-        let same = glyphs.iter().zip(now).take_while(|(a, b)| a == b).count();
-        let (before, after) = (glyph_bounds(&glyphs[same..]), glyph_bounds(&now[same..]));
+        let (now, decor): (&[Instance], &[Instance]) = t.block.as_ref().map_or((&[], &[]), |b| (&b.glyphs, &b.decor));
+        let now = || now.iter().chain(decor);
+        let same = glyphs.iter().zip(now()).take_while(|(a, b)| a == b).count();
+        let (before, after) = (glyph_bounds(&glyphs[same..]), now().skip(same).fold(Rect::EMPTY, |r, g| r.union(&g.bounds())));
         let d = &n.decor;
         let decor = (d.background.is_some() || d.border > 0.0) && old.local != new.local;
         let mut damage = [self.extent_with(id, old, before), self.extent_with(id, new, after)];
@@ -1414,6 +1458,7 @@ impl Ui {
             // Without a decor whose box changed, only the glyphs (extent_with adds the decor).
             let (ox, oy) = Self::text_origin(n, new, scale);
             damage = [before, after].map(|g| {
+                let g = g.scaled(new.zoom);
                 let r = if g.is_empty() { g } else { Rect { x0: g.x0 + ox, y0: g.y0 + oy, x1: g.x1 + ox, y1: g.y1 + oy } };
                 if new.alpha <= INVISIBLE { Rect::EMPTY } else { new.clip.map_or(r, |c| r.intersect(&c)) }
             });
@@ -1472,7 +1517,7 @@ impl Ui {
             // Inside its padding: wrapped at the width left between.
             let [left, _, right, _] = node.inset;
             let content_width = (node.size.0 - left - right).max(0.0);
-            let block = t.block.get_or_insert_with(|| self.text.shape(&t.text, t.size, t.color, scale));
+            let block = t.block.get_or_insert_with(|| self.text.shape(&t.text, &t.style, &t.spans, scale));
             TextSystem::break_lines(block, wrap_width(content_width * scale, t.natural.max(block_natural(block))));
             // Glyph quads come later: at once if it shows (`rasterize_if_in_view`), else once it
             // comes into view.
@@ -1753,6 +1798,18 @@ impl Ui {
             Kind::Text(t) => {
                 if let Some(block) = &t.block {
                     let (ox, oy) = Self::text_origin(n, p, scale);
+                    let place = |q: &Instance| if p.zoom == 1.0 { q.offset(ox, oy) } else { q.scaled(p.zoom).offset_f(ox as f32, oy as f32) };
+                    for q in &block.decor {
+                        push(out, place(q));
+                    }
+                    if let Some((at, span)) = self.hovered_link
+                        && at == id
+                    {
+                        let color = t.spans.get(span as usize).and_then(|(_, s)| s.color).unwrap_or(t.style.color);
+                        for l in block.links.iter().filter(|l| l.span == span) {
+                            push(out, place(&Instance::quad(l.underline, color, 0.0, 0.0)));
+                        }
+                    }
                     for g in &block.glyphs {
                         push(out, if p.zoom == 1.0 { g.offset(ox, oy) } else { g.scaled(p.zoom).offset_f(ox as f32, oy as f32) });
                     }
@@ -1849,7 +1906,11 @@ impl Ui {
 
     /// The topmost shown node under a logical point that takes pointer input.
     pub fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.hits(x, y).into_iter().map(|(id, _)| id).find(|&id| {
+        self.takes_pointer(&self.hits(x, y))
+    }
+
+    fn takes_pointer(&self, hits: &[(NodeId, LRect)]) -> Option<NodeId> {
+        hits.iter().map(|&(id, _)| id).find(|&id| {
             let n = self.node(id);
             n.on_click.is_some() || n.hover.is_some() || n.focus.is_some()
         })
@@ -1859,15 +1920,96 @@ impl Ui {
         // A grabbed or hovered scrollbar takes the pointer from what's under it.
         if self.move_bar(x, y) {
             self.set_hovered(None);
+            self.set_hovered_link(None);
             return;
         }
-        let over = self.hit(x, y);
+        let hits = self.hits(x, y);
+        let over = self.takes_pointer(&hits);
         self.set_hovered(over);
+        let link = self.link_in(&hits, x, y);
+        self.set_hovered_link(link);
     }
 
     pub fn pointer_leave(&mut self) {
         self.leave_bar();
         self.set_hovered(None);
+        self.set_hovered_link(None);
+    }
+
+    /// The link under a point, of the topmost text under it that has links.
+    fn link_in(&self, hits: &[(NodeId, LRect)], x: f32, y: f32) -> Option<(NodeId, u16)> {
+        let (id, links) = hits.iter().find_map(|&(id, _)| match &self.node(id).kind {
+            Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized && !b.links.is_empty()).map(|b| (id, &b.links)),
+            _ => None,
+        })?;
+        let p = self.placed_of(id)?;
+        let (ox, oy) = Self::text_origin(self.node(id), &p, self.scale);
+        // The point in the text's own physical pixels, before its zoom.
+        let px = ((x - p.surface_origin.0) * self.scale - ox as f32) / p.zoom;
+        let py = ((y - p.surface_origin.1) * self.scale - oy as f32) / p.zoom;
+        links.iter().find(|l| l.rect.contains(px.floor() as i32, py.floor() as i32)).map(|l| (id, l.span))
+    }
+
+    /// The pixels a link of a text covers, underline included, in its surface; and the surface.
+    fn link_damage(&self, (id, span): (NodeId, u16)) -> Option<(Option<NodeId>, Vec<Rect>)> {
+        let n = self.get(id)?;
+        let Kind::Text(t) = &n.kind else { return None };
+        let block = t.block.as_ref()?;
+        let p = self.placed_of(id)?;
+        let (ox, oy) = Self::text_origin(n, &p, self.scale);
+        let rects = block
+            .links
+            .iter()
+            .filter(|l| l.span == span)
+            .map(|l| {
+                let r = l.rect.union(&l.underline).scaled(p.zoom);
+                let r = Rect { x0: r.x0 + ox, y0: r.y0 + oy, x1: r.x1 + ox, y1: r.y1 + oy };
+                p.clip.map_or(r, |c| r.intersect(&c))
+            })
+            .collect();
+        Some((p.surface, rects))
+    }
+
+    fn set_hovered_link(&mut self, link: Option<(NodeId, u16)>) {
+        if link == self.hovered_link {
+            return;
+        }
+        let old = self.hovered_link.and_then(|l| self.link_damage(l));
+        self.hovered_link = link;
+        let new = link.and_then(|l| self.link_damage(l));
+        for (surface, rects) in [old, new].into_iter().flatten() {
+            for r in rects {
+                self.damage_in(surface, r);
+            }
+        }
+    }
+
+    /// The link under the pointer: a text and which of its spans.
+    pub fn hovered_link(&self) -> Option<(NodeId, u16)> {
+        self.hovered_link
+    }
+
+    /// Where a text's links are, logical pixels in the window, line by line.
+    pub fn link_bounds(&self, id: NodeId) -> Vec<LRect> {
+        let Some(p) = self.placed_of(id) else { return Vec::new() };
+        let n = self.node(id);
+        let Kind::Text(t) = &n.kind else { return Vec::new() };
+        let Some(block) = &t.block else { return Vec::new() };
+        let (ox, oy) = Self::text_origin(n, &p, self.scale);
+        let s = self.scale;
+        block
+            .links
+            .iter()
+            .map(|l| {
+                let r = l.rect.scaled(p.zoom);
+                LRect::new((r.x0 + ox) as f32 / s + p.surface_origin.0, (r.y0 + oy) as f32 / s + p.surface_origin.1, r.width() as f32 / s, r.height() as f32 / s)
+            })
+            .collect()
+    }
+
+    /// Runs `handler` with a link's target when one of its links is clicked.
+    pub fn set_on_link(&mut self, id: NodeId, handler: LinkHandler, scope: Scope) {
+        self.node_mut(id).on_link = Some((handler, scope));
     }
 
     fn set_hovered(&mut self, over: Option<NodeId>) {
@@ -1888,7 +2030,9 @@ impl Ui {
         if self.press_bar(x, y, Instant::now()) {
             return;
         }
-        let node = self.hit(x, y);
+        let hits = self.hits(x, y);
+        self.pressed_link = self.link_in(&hits, x, y);
+        let node = self.takes_pointer(&hits);
         self.pressed = node;
         if let Some(s) = node.and_then(|n| self.node(n).pressed) {
             s.set(true);
@@ -1906,11 +2050,28 @@ impl Ui {
         if let Some(s) = pressed.and_then(|n| self.get(n)).and_then(|n| n.pressed) {
             s.set(false);
         }
-        let node = self.hit(x, y)?;
+        let hits = self.hits(x, y);
+        if let Some(link) = self.pressed_link.take()
+            && self.link_in(&hits, x, y) == Some(link)
+            && let Some(clicked) = self.link_click(link)
+        {
+            return Some(clicked);
+        }
+        let node = self.takes_pointer(&hits)?;
         if Some(node) != pressed {
             return None;
         }
         self.node(node).on_click.clone()
+    }
+
+    /// A click on a link: its text's link handler, given the link's target.
+    fn link_click(&self, (id, span): (NodeId, u16)) -> Option<(Handler, Scope)> {
+        let n = self.get(id)?;
+        let Kind::Text(t) = &n.kind else { return None };
+        let target = t.spans.get(span as usize)?.1.link.clone()?;
+        let (handler, scope) = n.on_link.clone()?;
+        let run: Handler = Rc::new(RefCell::new(move || (handler.borrow_mut())(&target)));
+        Some((run, scope))
     }
 
     pub fn set_focus(&mut self, node: Option<NodeId>) {
@@ -2087,7 +2248,7 @@ fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taff
         return taffy::Size { width, height };
     }
     let block = t.block.get_or_insert_with(|| {
-        let block = text.shape(&t.text, t.size, t.color, scale);
+        let block = text.shape(&t.text, &t.style, &t.spans, scale);
         t.natural = block.size.0;
         block
     });
@@ -2297,6 +2458,27 @@ mod tests {
         // At (80, 80): inside the child as scaled, outside its parent's box.
         let inst = painted(&ui, LRect::new(80.0, 80.0, 4.0, 4.0).snap(1.25));
         assert!(inst.iter().any(|i| i.color == rgb(0x00ff00)), "the scaled child is painted past its parent");
+    }
+
+    #[test]
+    fn new_text_in_a_scaled_view_damages_its_scaled_glyphs() {
+        let mut ui = ui();
+        let t = ui.new_text("abc", 16.0, rgb(0xffffff));
+        ui.update_style(t, |s| s.size.width = Dimension::length(300.0));
+        let col = column(&mut ui, 0.0, &[t]);
+        let root = column(&mut ui, 0.0, &[col]);
+        ui.update_style(root, |s| s.padding = taffy::Rect { left: LengthPercentage::length(300.0), right: LengthPercentage::length(0.0), top: LengthPercentage::length(200.0), bottom: LengthPercentage::length(0.0) });
+        ui.set_root(root);
+        ui.set_scale(col, 2.0);
+        ui.layout();
+        ui.take_damage();
+        ui.set_text(t, "abcd");
+        ui.layout();
+        let d = ui.take_damage();
+        let inst = painted(&ui, Rect::new(0, 0, 1000, 800));
+        let last = inst.iter().filter(|i| i.params[2] == 1.0).max_by(|a, b| a.rect[0].total_cmp(&b.rect[0])).unwrap().bounds();
+        let covered = d.rects().iter().fold(Rect::EMPTY, |a, r| a.union(r));
+        assert_eq!(covered.union(&last), covered, "the new glyph {last:?} is damaged: {:?}", d.rects());
     }
 
     fn glyph_span(inst: &[Instance]) -> f32 {
@@ -3692,7 +3874,7 @@ mod tests {
         let Kind::Text(tn) = &ui.node(t).kind else { unreachable!() };
         let estimate = text_ink(tn, 1.0);
         let mut copy = TextSystem::new();
-        let mut block = copy.shape(&tn.text, tn.size, tn.color, 1.0);
+        let mut block = copy.shape(&tn.text, &tn.style, &tn.spans, 1.0);
         TextSystem::break_lines(&mut block, tn.block.as_ref().unwrap().broken_at);
         copy.rasterize(&mut block);
         assert_eq!(block.ink.intersect(&estimate), block.ink, "{:?} within {estimate:?}", block.ink);

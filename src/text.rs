@@ -5,7 +5,10 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use parley::{FontContext, GenericFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
+use std::borrow::Cow;
+use std::ops::Range;
+
+use parley::{FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty};
 use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
@@ -14,8 +17,144 @@ use crate::geom::Rect;
 use crate::icons::Icon;
 use crate::render::Instance;
 
-/// The brush Parley carries per span: straight RGBA.
-pub type Brush = [f32; 4];
+/// The brush Parley carries per span: its straight RGBA, and which span of the text it is
+/// (`NO_SPAN` for none), so that a run knows its span's background and link.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Brush {
+    pub color: [f32; 4],
+    pub span: u16,
+}
+
+pub const NO_SPAN: u16 = u16::MAX;
+
+/// How a whole text is set: its families (empty: the generic sans-serif and monospace), size
+/// and line height (`None`: the font's own), logical pixels, and colour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub family: String,
+    pub mono_family: String,
+    pub size: f32,
+    pub line: Option<f32>,
+    pub color: [f32; 4],
+}
+
+impl TextStyle {
+    pub fn plain(size: f32, color: [f32; 4]) -> TextStyle {
+        TextStyle { family: String::new(), mono_family: String::new(), size, line: None, color }
+    }
+}
+
+/// How one span differs from its text's style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpanStyle {
+    pub weight: Option<u16>,
+    pub italic: bool,
+    pub size: Option<f32>,
+    pub color: Option<[f32; 4]>,
+    pub mono: bool,
+    /// Inline code: monospace, a size smaller, on the theme's sunken colour.
+    pub code: bool,
+    /// A rounded rectangle behind its glyphs, line by line.
+    pub background: Option<[f32; 4]>,
+    pub underline: bool,
+    pub strike: bool,
+    /// Where it leads: hovering underlines it, clicking hands this to the text's link handler.
+    pub link: Option<String>,
+}
+
+/// A piece of styled text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub style: SpanStyle,
+}
+
+/// A span of `text`, styled as its text is until told otherwise.
+pub fn span(text: impl Into<String>) -> Span {
+    Span { text: text.into(), style: SpanStyle::default() }
+}
+
+impl Span {
+    /// Weight 600.
+    pub fn bold(self) -> Span {
+        self.weight(600)
+    }
+
+    pub fn weight(mut self, weight: u16) -> Span {
+        self.style.weight = Some(weight);
+        self
+    }
+
+    pub fn italic(mut self) -> Span {
+        self.style.italic = true;
+        self
+    }
+
+    /// Its size, logical pixels.
+    pub fn size(mut self, size: f32) -> Span {
+        self.style.size = Some(size);
+        self
+    }
+
+    pub fn color(mut self, color: [f32; 4]) -> Span {
+        self.style.color = Some(color);
+        self
+    }
+
+    pub fn mono(mut self) -> Span {
+        self.style.mono = true;
+        self
+    }
+
+    /// Inline code: monospace at 0.9 of the size beside it, on a small rounded background.
+    pub fn code(mut self) -> Span {
+        self.style.code = true;
+        self.style.mono = true;
+        self
+    }
+
+    pub fn background(mut self, color: [f32; 4]) -> Span {
+        self.style.background = Some(color);
+        self
+    }
+
+    pub fn underline(mut self) -> Span {
+        self.style.underline = true;
+        self
+    }
+
+    pub fn strike(mut self) -> Span {
+        self.style.strike = true;
+        self
+    }
+
+    /// A link to `target`, in the theme's link colour.
+    pub fn link(mut self, target: impl Into<String>) -> Span {
+        self.style.link = Some(target.into());
+        self
+    }
+}
+
+/// Spans laid end to end: their text, and each style with the bytes it covers.
+pub fn join_spans(spans: &[Span]) -> (String, Vec<(Range<usize>, SpanStyle)>) {
+    let mut text = String::new();
+    let mut ranges = Vec::with_capacity(spans.len());
+    for s in spans {
+        let start = text.len();
+        text.push_str(&s.text);
+        ranges.push((start..text.len(), s.style.clone()));
+    }
+    (text, ranges)
+}
+
+/// A link's place in a laid-out text: its run on one line, and where its underline goes
+/// (physical pixels, relative to the text's origin), and which span it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkRect {
+    pub rect: Rect,
+    pub underline: Rect,
+    pub span: u16,
+}
 
 pub const ATLAS_SIZE: u32 = 1024;
 
@@ -179,6 +318,14 @@ impl Atlas {
 pub struct TextBlock {
     pub layout: Layout<Brush>,
     pub glyphs: Vec<Instance>,
+    /// Drawn under the glyphs: code backgrounds, underlines and strikes (relative to the origin).
+    pub decor: Vec<Instance>,
+    /// Where its links are, line by line.
+    pub links: Vec<LinkRect>,
+    /// By span: its background, and whether it is a link.
+    marks: Vec<(Option<[f32; 4]>, bool)>,
+    /// Physical pixels per logical one, as shaped.
+    scale: f32,
     /// Width and height of the layout box, physical pixels.
     pub size: (f32, f32),
     /// What the glyphs cover, relative to the origin.
@@ -209,23 +356,56 @@ impl TextSystem {
         TextSystem { font_cx: FontContext::new(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new() }
     }
 
-    /// Lays out `text` at `size` logical pixels in `color`, wrapped at `max_width` logical
-    /// pixels, for display at `scale`, and rasterizes it.
-    pub fn layout(&mut self, text: &str, size: f32, color: Brush, max_width: Option<f32>, scale: f32) -> TextBlock {
-        let mut block = self.shape(text, size, color, scale);
-        Self::break_lines(&mut block, max_width.map(|w| w * scale));
-        self.rasterize(&mut block);
-        block
-    }
-
-    /// Shapes `text` once; its lines are broken later, as often as the width changes.
-    pub fn shape(&mut self, text: &str, size: f32, color: Brush, scale: f32) -> TextBlock {
+    /// Shapes `text` once, set as `style` says with `spans` (byte ranges of it) styled their own
+    /// way; its lines are broken later, as often as the width changes.
+    pub fn shape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32) -> TextBlock {
+        fn family(name: &str, generic: GenericFamily) -> FontFamily<'_> {
+            if name.is_empty() { generic.into() } else { FontFamily::List(Cow::Owned(vec![FontFamilyName::named(name), generic.into()])) }
+        }
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, scale, true);
-        builder.push_default(StyleProperty::FontFamily(GenericFamily::SansSerif.into()));
-        builder.push_default(StyleProperty::FontSize(size));
-        builder.push_default(StyleProperty::Brush(color));
+        builder.push_default(StyleProperty::FontFamily(family(&style.family, GenericFamily::SansSerif)));
+        builder.push_default(StyleProperty::FontSize(style.size));
+        builder.push_default(StyleProperty::Brush(Brush { color: style.color, span: NO_SPAN }));
+        if let Some(line) = style.line {
+            builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(line)));
+        }
+        let mut marks = Vec::new();
+        for (i, (range, s)) in spans.iter().enumerate() {
+            let r = range.clone();
+            if *s == SpanStyle::default() || r.is_empty() {
+                continue;
+            }
+            builder.push(StyleProperty::Brush(Brush { color: s.color.unwrap_or(style.color), span: i as u16 }), r.clone());
+            if let Some(w) = s.weight {
+                builder.push(StyleProperty::FontWeight(FontWeight::new(w as f32)), r.clone());
+            }
+            if s.italic {
+                builder.push(StyleProperty::FontStyle(FontStyle::Italic), r.clone());
+            }
+            let size = s.size.unwrap_or(style.size) * if s.code { 0.9 } else { 1.0 };
+            if size != style.size {
+                builder.push(StyleProperty::FontSize(size), r.clone());
+                // Its line grows with it, in the text's proportion.
+                if let Some(line) = style.line {
+                    builder.push(StyleProperty::LineHeight(LineHeight::FontSizeRelative(line / style.size)), r.clone());
+                }
+            }
+            if s.mono {
+                builder.push(StyleProperty::FontFamily(family(&style.mono_family, GenericFamily::Monospace)), r.clone());
+            }
+            if s.underline {
+                builder.push(StyleProperty::Underline(true), r.clone());
+            }
+            if s.strike {
+                builder.push(StyleProperty::Strikethrough(true), r.clone());
+            }
+            if s.background.is_some() || s.link.is_some() {
+                marks.resize(i + 1, (None, false));
+                marks[i] = (s.background, s.link.is_some());
+            }
+        }
         let layout = builder.build(text);
-        let mut block = TextBlock { layout, glyphs: Vec::new(), size: (0.0, 0.0), ink: Rect::EMPTY, broken_at: Some(-1.0), rasterized: false, measured: Vec::new() };
+        let mut block = TextBlock { layout, glyphs: Vec::new(), decor: Vec::new(), links: Vec::new(), marks, scale, size: (0.0, 0.0), ink: Rect::EMPTY, broken_at: Some(-1.0), rasterized: false, measured: Vec::new() };
         Self::break_lines(&mut block, None);
         block
     }
@@ -261,11 +441,45 @@ impl TextSystem {
         }
         block.rasterized = true;
         let mut glyphs = Vec::new();
+        let mut decor = Vec::new();
+        let mut links = Vec::new();
         let mut ink = Rect::EMPTY;
+        let scale = block.scale;
         for line in block.layout.lines() {
+            let lm = line.metrics();
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else { continue };
-                let color = run.style().brush;
+                let brush = run.style().brush;
+                let color = brush.color;
+                // What its span draws besides glyphs: a background, a link's place, decorations.
+                let (x0, x1) = (run.offset(), run.offset() + run.advance());
+                let row = |y0: f32, y1: f32| Rect { x0: x0.floor() as i32, y0: y0.floor() as i32, x1: x1.ceil() as i32, y1: y1.ceil() as i32 };
+                let line_box = row(lm.block_min_coord, lm.block_max_coord);
+                let rm = run.run().font_metrics();
+                let bar = |offset: f32, size: f32| {
+                    let y = run.baseline() - offset;
+                    row(y, y + size.max(1.0))
+                };
+                let (background, link) = block.marks.get(brush.span as usize).copied().unwrap_or((None, false));
+                if let Some(bg) = background {
+                    let pad = (2.0 * scale).round() as i32;
+                    let r = Rect { x0: line_box.x0 - pad, x1: line_box.x1 + pad, ..line_box };
+                    decor.push(Instance::quad(r, bg, 3.0 * scale, 0.0));
+                    ink = ink.union(&r);
+                }
+                if link {
+                    // Its underline shows while hovered: its pixels count as the text's own.
+                    let underline = bar(rm.underline_offset, rm.underline_size);
+                    links.push(LinkRect { rect: line_box, underline, span: brush.span });
+                    ink = ink.union(&underline);
+                }
+                for (d, m) in [(&run.style().underline, (rm.underline_offset, rm.underline_size)), (&run.style().strikethrough, (rm.strikethrough_offset, rm.strikethrough_size))] {
+                    if let Some(d) = d {
+                        let r = bar(d.offset.unwrap_or(m.0), d.size.unwrap_or(m.1));
+                        decor.push(Instance::quad(r, d.brush.color, 0.0, 0.0));
+                        ink = ink.union(&r);
+                    }
+                }
                 let font = run.run().font();
                 let font_size = run.run().font_size();
                 let Some(font_ref) = FontRef::from_index(font.data.data(), font.index as usize) else { continue };
@@ -316,6 +530,8 @@ impl TextSystem {
             }
         }
         block.glyphs = glyphs;
+        block.decor = decor;
+        block.links = links;
         block.ink = ink;
     }
 }
