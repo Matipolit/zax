@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 ash = "0.38.0"
 parley = "0.14.0"
-rustix = { version = "1.1.6", features = ["event", "time"] }
+rustix = { version = "1.1.6", features = ["event", "pipe", "time"] }
 swash = "0.2.11"
 taffy = "0.17"
 wayland-client = { version = "0.31.15", features = ["dlopen", "system"] }

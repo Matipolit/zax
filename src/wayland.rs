@@ -2,10 +2,13 @@
 //! fractional scaling through a viewport, the pointer, and frame callbacks that pace drawing.
 //! The run loop sleeps in `poll` on the connection until an event or its next deadline.
 
+use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::protocol::{wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor, wl_subsurface, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::alpha_modifier::v1::client::{wp_alpha_modifier_surface_v1, wp_alpha_modifier_v1};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
@@ -48,6 +51,8 @@ pub enum Input {
     KeyboardFocus(bool),
     /// How held keys repeat: per second (0: never), after how many ms.
     RepeatInfo { rate: u32, delay: u32 },
+    /// The clipboard's text, asked for by `request_paste`.
+    Paste(String),
 }
 
 /// How far one wheel notch scrolls: three lines.
@@ -95,7 +100,14 @@ pub struct State {
     keyboard_device: Option<wl_keyboard::WlKeyboard>,
     /// The keymap, once the compositor sent it.
     keyboard: Option<Keyboard>,
+    /// What the clipboard holds now (another client's, or ours), with its types.
+    selection_offer: Option<wl_data_offer::WlDataOffer>,
+    /// What we put on the clipboard, until another client replaces it.
+    copy_source: Option<wl_data_source::WlDataSource>,
 }
+
+/// The types of text we offer and take, best first.
+const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 pub struct Window {
     pub conn: Connection,
@@ -110,6 +122,10 @@ pub struct Window {
     viewporter: Option<wp_viewporter::WpViewporter>,
     alpha_modifier: Option<wp_alpha_modifier_v1::WpAlphaModifierV1>,
     xdg_surface: xdg_surface::XdgSurface,
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    /// A paste being read: the pipe's read end, and what came so far.
+    paste: Option<(OwnedFd, Vec<u8>)>,
     _toplevel: xdg_toplevel::XdgToplevel,
     _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     _decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
@@ -146,7 +162,13 @@ impl Window {
         let subcompositor = globals.bind::<wl_subcompositor::WlSubcompositor, _, _>(&qh, 1..=1, ()).ok();
         let alpha_modifier = globals.bind::<wp_alpha_modifier_v1::WpAlphaModifierV1, _, _>(&qh, 1..=1, ()).ok();
         // Version 8 for wheel notches in 120ths, and pointer frames that group a scroll's events.
-        let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
+        let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
+        // The clipboard: a data device on the seat.
+        let data_manager = globals.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(&qh, 1..=3, ()).ok();
+        let data_device = match (&data_manager, &seat) {
+            (Some(m), Some(seat)) => Some(m.get_data_device(seat, &qh, ())),
+            _ => None,
+        };
         let cursor_shape = globals.bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ()).ok();
         // Version 3 for the hold gesture: fingers resting on the touchpad, which stop a fling.
         let gestures = globals.bind::<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, _, _>(&qh, 3..=3, ()).ok();
@@ -178,12 +200,14 @@ impl Window {
             pointer: None,
             keyboard_device: None,
             keyboard: None,
+            selection_offer: None,
+            copy_source: None,
         };
         surface.commit();
         while !state.configured {
             queue.blocking_dispatch(&mut state)?;
         }
-        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, _toplevel: toplevel, _fractional: fractional, _decoration: decoration })
+        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, paste: None, _toplevel: toplevel, _fractional: fractional, _decoration: decoration })
     }
 
     pub fn display_ptr(&self) -> *mut std::ffi::c_void {
@@ -242,6 +266,60 @@ impl Window {
         }
     }
 
+    /// Puts `text` on the clipboard, as of the latest key or button press.
+    pub fn set_clipboard(&mut self, text: String) {
+        let (Some(manager), Some(device)) = (&self.data_manager, &self.data_device) else { return };
+        let source = manager.create_data_source(&self.qh, Arc::<str>::from(text));
+        for t in TEXT_TYPES {
+            source.offer(t.to_owned());
+        }
+        device.set_selection(Some(&source), self.state.serial);
+        if let Some(old) = self.state.copy_source.replace(source) {
+            old.destroy();
+        }
+    }
+
+    /// Asks for the clipboard's text: it comes as `Input::Paste` once read, without the loop
+    /// ever waiting for it. A paste asked for while one is read replaces it.
+    pub fn request_paste(&mut self) {
+        let Some(offer) = &self.state.selection_offer else { return };
+        let types = offer.data::<Mutex<Vec<String>>>().map(|t| t.lock().unwrap().clone()).unwrap_or_default();
+        let Some(mime) = TEXT_TYPES.iter().find(|t| types.iter().any(|x| x == *t)) else { return };
+        let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
+        // Only our end is non-blocking: the other client writes as it likes.
+        if rustix::io::ioctl_fionbio(&read, true).is_err() {
+            return;
+        }
+        offer.receive((*mime).to_owned(), write.as_fd());
+        // The request holds its own copy of the write end, sent at the next flush.
+        let _ = self.conn.flush();
+        drop(write);
+        self.paste = Some((read, Vec::new()));
+    }
+
+    /// Reads what the paste pipe has; at its end, the text as input.
+    fn read_paste(&mut self) {
+        let Some((fd, buf)) = self.paste.as_mut() else { return };
+        let mut chunk = [0u8; 16384];
+        loop {
+            match rustix::io::read(&*fd, &mut chunk) {
+                Ok(0) => {
+                    let text = String::from_utf8_lossy(buf).into_owned();
+                    self.state.input.push(Input::Paste(text));
+                    self.paste = None;
+                    return;
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(rustix::io::Errno::AGAIN) => return,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => {
+                    self.paste = None;
+                    return;
+                }
+            }
+        }
+    }
+
     /// Commits the window without a new buffer: for frames where only layers moved or changed.
     pub fn commit(&self) {
         self.surface.commit();
@@ -267,14 +345,24 @@ impl Window {
         if let Some(guard) = self.queue.prepare_read() {
             let ts = timeout.map(|t| rustix::time::Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos() as i64 });
             let fd = guard.connection_fd();
-            let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+            let mut fds = vec![rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+            if let Some((p, _)) = &self.paste {
+                fds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
+            }
             let ready = match rustix::event::poll(&mut fds, ts.as_ref()) {
                 Ok(n) => n,
                 Err(rustix::io::Errno::INTR) => 0,
                 Err(e) => return Err(e.into()),
             };
-            if ready > 0 {
+            let (wayland, paste) = (fds[0].revents(), fds.get(1).map(|f| f.revents()));
+            drop(fds);
+            if ready > 0 && !wayland.is_empty() {
                 guard.read()?;
+            } else {
+                drop(guard);
+            }
+            if paste.is_some_and(|r| !r.is_empty()) {
+                self.read_paste();
             }
         }
         self.queue.dispatch_pending(&mut self.state)?;
@@ -573,7 +661,56 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(state: &mut Self, _: &wl_data_device::WlDataDevice, event: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut state.selection_offer, id) {
+                    old.destroy();
+                }
+            }
+            // Dragging and dropping isn't taken.
+            wl_data_device::Event::Enter { id: Some(offer), .. } => offer.destroy(),
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Mutex::new(Vec::new())),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, Mutex<Vec<String>>> for State {
+    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, event: wl_data_offer::Event, types: &Mutex<Vec<String>>, _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            types.lock().unwrap().push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, Arc<str>> for State {
+    fn event(state: &mut Self, source: &wl_data_source::WlDataSource, event: wl_data_source::Event, text: &Arc<str>, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            // Written from a thread of its own: a slow reader never holds the loop.
+            wl_data_source::Event::Send { fd, .. } => {
+                let text = text.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                });
+            }
+            wl_data_source::Event::Cancelled => {
+                if state.copy_source.as_ref() == Some(source) {
+                    state.copy_source = None;
+                }
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore wl_region::WlRegion);

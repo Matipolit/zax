@@ -314,6 +314,9 @@ pub struct Ui {
     mods: Mods,
     /// Whether the window has the keyboard (made by the driver, in its scope).
     active: Option<Signal<bool>>,
+    /// Text copied, for the clipboard; and a paste asked for (into the focused editor).
+    copy_request: Option<String>,
+    paste_request: bool,
     /// Scroll areas moving on their own.
     animating: Vec<NodeId>,
     /// The scroll areas a touchpad gesture is attached to.
@@ -369,6 +372,8 @@ impl Ui {
             window_keys: Vec::new(),
             mods: Mods::NONE,
             active: None,
+            copy_request: None,
+            paste_request: false,
             animating: Vec::new(),
             gesture: Gesture::default(),
             held: Vec::new(),

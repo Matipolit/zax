@@ -198,6 +198,21 @@ impl Ui {
             self.select(id, all);
             return true;
         }
+        let editable = matches!(mode, EditMode::Edit { .. });
+        let cut = ev.is(Key::Char('x'), Mods::CTRL) && editable;
+        if ev.is(Key::Char('c'), Mods::CTRL) || cut {
+            // Nothing selected: the key goes on (a window's own Ctrl+C).
+            let Some(text) = self.selected_text(id) else { return false };
+            self.copy_request = Some(text);
+            if cut {
+                self.apply_edit(id, sel.text_range(), "");
+            }
+            return true;
+        }
+        if ev.is(Key::Char('v'), Mods::CTRL) && editable {
+            self.paste_request = true;
+            return true;
+        }
         let EditMode::Edit { multiline } = mode else { return false };
         if m.alt || m.logo {
             return false;
@@ -360,6 +375,26 @@ impl Ui {
             e.caret_on = on;
             self.refresh_marks(id);
         }
+    }
+
+    /// Text copied since the last call, for the clipboard.
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.copy_request.take()
+    }
+
+    /// Whether a paste was asked for since the last call.
+    pub fn take_paste_request(&mut self) -> bool {
+        std::mem::take(&mut self.paste_request)
+    }
+
+    /// Pastes `text` into the focused editor, over its selection, as if typed (one line in a
+    /// single-line editor).
+    pub fn paste(&mut self, text: &str) {
+        let Some(id) = self.focused.filter(|&f| self.edit_state(f).is_some_and(|e| matches!(e.mode, EditMode::Edit { .. }))) else { return };
+        let EditMode::Edit { multiline } = self.edit_state(id).unwrap().mode else { return };
+        let text = if multiline { text.replace("\r\n", "\n") } else { text.replace("\r\n", " ").replace(['\n', '\r'], " ") };
+        let range = self.edit_state(id).unwrap().selection.text_range();
+        self.apply_edit(id, range, &text);
     }
 
     /// Where its caret is: logical, in the window.

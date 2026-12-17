@@ -1700,3 +1700,69 @@ fn moving_within_a_line_restyles_nothing() {
     press_key(&mut d, KeyEvent::key(Key::Right));
     assert_eq!(d.ui.borrow().take_visits().passes, 0, "no layout: only the caret moved");
 }
+
+// Clipboard.
+
+#[test]
+fn ctrl_c_copies_the_selection() {
+    let (mut d, value, _) = edit_driver("hello world", false);
+    edit_at(&mut d, "hello world", 0..5);
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("hello"));
+    assert_eq!(d.take_copy(), None, "taken");
+    assert_eq!(value.get_untracked(), "hello world");
+}
+
+#[test]
+fn ctrl_c_without_a_selection_goes_on_to_the_window() {
+    let (mut d, _, log) = edit_driver("hello world", false);
+    edit_at(&mut d, "hello world", 3..3);
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy(), None);
+    assert_eq!(log.borrow().len(), 1);
+}
+
+#[test]
+fn ctrl_x_copies_and_removes_it() {
+    let (mut d, value, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 5..11);
+    press_key(&mut d, KeyEvent::typed("x").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some(" world"));
+    assert_eq!(value.get_untracked(), "hello");
+    assert_eq!(sel(&d, id), 5..5);
+}
+
+#[test]
+fn ctrl_v_asks_for_the_clipboard_and_pasting_inserts_it() {
+    let (mut d, value, _) = edit_driver("hello world", false);
+    let id = edit_at(&mut d, "hello world", 6..6);
+    press_key(&mut d, KeyEvent::typed("v").ctrl());
+    assert!(d.wants_paste());
+    assert!(!d.wants_paste(), "asked once");
+    d.paste("big ");
+    d.update();
+    assert_eq!(value.get_untracked(), "hello big world");
+    assert_eq!(sel(&d, id), 10..10);
+}
+
+#[test]
+fn copying_selectable_text_works_without_editing() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 4);
+    press_at(&mut d, p);
+    press_key(&mut d, KeyEvent::typed("a").ctrl());
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some(FOX));
+    press_key(&mut d, KeyEvent::typed("v").ctrl());
+    assert!(!d.wants_paste(), "nothing to paste into");
+}
+
+#[test]
+fn pasting_into_a_single_line_editor_keeps_one_line() {
+    let (mut d, value, _) = edit_driver("", false);
+    let id = node(&d, "");
+    d.ui.borrow_mut().set_focus(Some(id));
+    d.paste("a\nb");
+    d.update();
+    assert_eq!(value.get_untracked(), "a b");
+}

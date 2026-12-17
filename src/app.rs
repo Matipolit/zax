@@ -273,6 +273,22 @@ impl Driver {
         }
     }
 
+    /// Text copied since the last call, for the clipboard.
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.ui.borrow_mut().take_copy()
+    }
+
+    /// Whether a paste was asked for since the last call: the clipboard's text then goes to
+    /// `paste`.
+    pub fn wants_paste(&mut self) -> bool {
+        self.ui.borrow_mut().take_paste_request()
+    }
+
+    /// The clipboard's text, into the focused editor.
+    pub fn paste(&mut self, text: &str) {
+        self.ui.borrow_mut().paste(text);
+    }
+
     /// The modifiers held.
     pub fn modifiers(&mut self, mods: Mods) {
         self.ui.borrow_mut().set_mods(mods);
@@ -460,8 +476,15 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
                 Input::Modifiers(mods) => driver.modifiers(mods),
                 Input::KeyboardFocus(on) => driver.keyboard_focus(on),
                 Input::RepeatInfo { rate, delay } => driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
+                Input::Paste(text) => driver.paste(&text),
                 _ => {}
             }
+        }
+        if let Some(text) = driver.take_copy() {
+            win.set_clipboard(text);
+        }
+        if driver.wants_paste() {
+            win.request_paste();
         }
         if win.state.close {
             break;
