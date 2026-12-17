@@ -133,9 +133,10 @@ impl ScrollState {
     }
 
     /// Its scrollbars' thumbs for its box `b` (in its surface), physical: horizontal, vertical.
-    pub(super) fn thumbs(&self, b: LRect, scale: f32) -> [Option<Instance>; 2] {
+    /// Its scrollbars' thumbs, for an area at `b` (logical, in its surface) scaled by `zoom`.
+    pub(super) fn thumbs(&self, b: LRect, zoom: f32, scale: f32) -> [Option<Instance>; 2] {
         Axis::BOTH.map(|axis| {
-            bar(b, self, axis).map(|(_, t)| {
+            bar(b, zoom, self, axis).map(|(_, t)| {
                 let color = if self.hot[axis.index()] { THUMB_HOT } else { THUMB_COLOR };
                 Instance::quad(t.snap(scale), color, t.w.min(t.h) * scale / 2.0, 0.0)
             })
@@ -168,9 +169,17 @@ fn overflows(state: &ScrollState, b: LRect, axis: Axis) -> bool {
     state.axes.has(axis) && c - s > 0.5
 }
 
-/// The track (the strip that takes the pointer) and the thumb of `axis`, in box `b`, logical;
-/// `None` when it has nothing to scroll that way.
-fn bar(b: LRect, state: &ScrollState, axis: Axis) -> Option<(LRect, LRect)> {
+/// The track (the strip that takes the pointer) and the thumb of `axis`, in box `b` (logical)
+/// of an area scaled by `zoom`; `None` when it has nothing to scroll that way. Worked out at the
+/// area's own size, where its content is measured, and drawn scaled.
+fn bar(b: LRect, zoom: f32, state: &ScrollState, axis: Axis) -> Option<(LRect, LRect)> {
+    let own = LRect::new(0.0, 0.0, b.w / zoom, b.h / zoom);
+    let (track, thumb) = own_bar(own, state, axis)?;
+    let place = |r: LRect| LRect::new(b.x + r.x * zoom, b.y + r.y * zoom, r.w * zoom, r.h * zoom);
+    Some((place(track), place(thumb)))
+}
+
+fn own_bar(b: LRect, state: &ScrollState, axis: Axis) -> Option<(LRect, LRect)> {
     if !overflows(state, b, axis) {
         return None;
     }
@@ -462,13 +471,20 @@ impl Ui {
 
     // Scrollbars.
 
+    /// How much an area placed at `b` is scaled: its box against its own size.
+    fn zoom_of(&self, id: NodeId, b: LRect) -> f32 {
+        let w = self.node(id).size.0;
+        if w > 0.0 { b.w / w } else { 1.0 }
+    }
+
     /// The scrollbar under a logical point: its area, its axis, and whether the point is on the
     /// thumb (rather than the rest of the track).
     fn bar_at(&self, x: f32, y: f32) -> Option<(NodeId, Axis, bool)> {
         for (id, bounds) in self.hits(x, y) {
             let Some(state) = self.node(id).scroll.as_deref() else { continue };
+            let zoom = self.zoom_of(id, bounds);
             for axis in Axis::BOTH {
-                if let Some((track, thumb)) = bar(bounds, state, axis)
+                if let Some((track, thumb)) = bar(bounds, zoom, state, axis)
                     && track.contains(x, y)
                 {
                     let p = coord(axis, x, y);
@@ -498,7 +514,8 @@ impl Ui {
     pub(super) fn press_bar(&mut self, x: f32, y: f32, now: Instant) -> bool {
         let Some((id, axis, on_thumb)) = self.bar_at(x, y) else { return false };
         let b = self.bounds(id);
-        let Some((_, thumb)) = self.state(id).and_then(|s| bar(b, s, axis)) else { return false };
+        let zoom = self.zoom_of(id, b);
+        let Some((_, thumb)) = self.state(id).and_then(|s| bar(b, zoom, s, axis)) else { return false };
         let thumb_start = coord(axis, thumb.x, thumb.y);
         if on_thumb {
             if let Some(s) = self.scroller_mut(id, axis) {
@@ -509,7 +526,7 @@ impl Ui {
             self.bar_drag = Some(BarDrag { id, axis, grab: coord(axis, x, y) - thumb_start });
             self.set_bar_hot(id, axis, true);
         } else {
-            let viewport = coord(axis, b.w, b.h);
+            let viewport = coord(axis, b.w, b.h) / zoom;
             let toward = if coord(axis, x, y) < thumb_start { -1.0 } else { 1.0 };
             if self.scroller_mut(id, axis).is_some_and(|s| s.wheel(toward * viewport * PAGE, now)) {
                 self.track(id);
@@ -522,14 +539,15 @@ impl Ui {
     pub(super) fn move_bar(&mut self, x: f32, y: f32) -> bool {
         if let Some(BarDrag { id, axis, grab }) = self.bar_drag {
             let b = self.bounds(id);
+            let zoom = self.zoom_of(id, b);
             let Some(state) = self.state(id) else { return true };
-            let Some((track, thumb)) = bar(b, state, axis) else { return true };
+            let Some((track, thumb)) = bar(b, zoom, state, axis) else { return true };
             let (track_start, track_len) = match axis {
                 Axis::X => (track.x, track.w),
                 Axis::Y => (track.y, track.h),
             };
             let thumb_len = coord(axis, thumb.w, thumb.h);
-            let (content, len) = along(axis, state.content, (b.w, b.h));
+            let (content, len) = along(axis, state.content, (b.w / zoom, b.h / zoom));
             let room = (track_len - thumb_len).max(1.0);
             let target = (coord(axis, x, y) - grab - track_start) / room * (content - len);
             if let Some(s) = self.scroller_mut(id, axis) {

@@ -91,7 +91,19 @@ struct TextNode {
     natural: f32,
     /// The glyphs on screen (relative to its text origin) while its new text waits for the next
     /// layout pass: that pass damages only where the two differ.
-    painted: Option<Vec<Instance>>,
+    painted: Option<Painted>,
+}
+
+/// A text's glyph quads and decorations as they are on screen, waiting for a new text's layout.
+struct Painted {
+    glyphs: Vec<Instance>,
+    decor: Vec<Instance>,
+}
+
+impl Painted {
+    fn bounds(&self) -> Rect {
+        glyph_bounds(&self.glyphs).union(&glyph_bounds(&self.decor))
+    }
 }
 
 /// What a text's glyphs cover, physical pixels relative to its text origin: exact once its glyph
@@ -194,8 +206,10 @@ struct Node {
     on_link: Option<(LinkHandler, Scope)>,
     /// The pointer's look over it (and what it holds that says nothing).
     cursor: Option<CursorShape>,
-    hover: Option<Signal<bool>>,
-    pressed: Option<Signal<bool>>,
+    /// Told while the pointer is over it, and while a press on it is held: the widget's own,
+    /// and any watcher's.
+    hover: Vec<Signal<bool>>,
+    pressed: Vec<Signal<bool>>,
     focus: Option<Signal<bool>>,
     scroll: Option<Box<ScrollState>>,
 }
@@ -526,8 +540,8 @@ impl Ui {
             on_click: None,
             on_link: None,
             cursor: None,
-            hover: None,
-            pressed: None,
+            hover: Vec::new(),
+            pressed: Vec::new(),
             focus: None,
             scroll: None,
         };
@@ -861,7 +875,7 @@ impl Ui {
             e = e.union(&Rect { x0: ink.x0 + ox, y0: ink.y0 + oy, x1: ink.x1 + ox, y1: ink.y1 + oy });
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, scale).iter().flatten() {
+            for t in state.thumbs(p.local, p.zoom, scale).iter().flatten() {
                 e = e.union(&t.bounds());
             }
         }
@@ -1198,6 +1212,11 @@ impl Ui {
     }
 
     fn replace_text(&mut self, id: NodeId, text: String, spans: Vec<(std::ops::Range<usize>, SpanStyle)>) {
+        // Its hovered link's underline isn't in its glyphs: it goes, with the hover, until the
+        // pointer moves again (the link may be gone, or be another span).
+        if self.hovered_link.is_some_and(|(at, _)| at == id) {
+            self.set_hovered_link(None);
+        }
         {
             let placed = self.node(id).placed;
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
@@ -1206,12 +1225,7 @@ impl Ui {
                 // The glyphs on screen stay known until the next pass compares them with the new.
                 let old = t.block.take();
                 if placed && t.painted.is_none() {
-                    // Its decorations after its glyphs, as `damage_text_change` compares them.
-                    t.painted = old.map(|b| {
-                        let mut quads = b.glyphs;
-                        quads.extend(b.decor);
-                        quads
-                    });
+                    t.painted = old.map(|b| Painted { glyphs: b.glyphs, decor: b.decor });
                 }
             }
             self.layout_changed(id);
@@ -1345,7 +1359,7 @@ impl Ui {
         };
         let old_own = match &painted {
             _ if !was_placed || !self.node(id).shown => Rect::EMPTY,
-            Some(glyphs) => self.extent_with(id, &old, glyph_bounds(glyphs)),
+            Some(painted) => self.extent_with(id, &old, painted.bounds()),
             None => self.own_extent(id, &old),
         };
         let layout = *self.taffy.layout(self.node(id).taffy).unwrap();
@@ -1388,7 +1402,10 @@ impl Ui {
             });
             let state = self.node_mut(id).scroll.as_mut().unwrap();
             let (content_before, offset_before) = (state.content, state.offset());
-            state.set_bounds(content_size, (new.bounds.w, new.bounds.h), scale, Instant::now());
+            // Its own size, where its content is measured: a scale draws both larger or smaller.
+            let own = self.node(id).size;
+            let state = self.node_mut(id).scroll.as_mut().unwrap();
+            state.set_bounds(content_size, own, scale, Instant::now());
             bars_moved = content_before != content_size;
             if offset_before != state.offset() || moved || !was_placed {
                 if was_placed {
@@ -1409,7 +1426,7 @@ impl Ui {
         match painted {
             // New text where the old was: only from its first changed glyph on (text appended to
             // a paragraph damages its last lines, not all of them).
-            Some(glyphs) if same_place && !bars_moved => self.damage_text_change(id, &old, &new, &glyphs),
+            Some(painted) if same_place && !bars_moved => self.damage_text_change(id, &old, &new, &painted),
             _ if content || moved || bars_moved || !was_placed => {
                 self.damage_in(old.surface, old_own);
                 if self.node(id).shown {
@@ -1468,7 +1485,7 @@ impl Ui {
 
     /// Damages what changed of a text that stayed where it was: its glyphs from the first that
     /// differs from `glyphs` (those on screen), and its decor if its box changed size.
-    fn damage_text_change(&mut self, id: NodeId, old: &Placed, new: &Placed, glyphs: &[Instance]) {
+    fn damage_text_change(&mut self, id: NodeId, old: &Placed, new: &Placed, painted: &Painted) {
         if !self.node(id).shown {
             return;
         }
@@ -1476,9 +1493,12 @@ impl Ui {
         let n = self.node(id);
         let Kind::Text(t) = &n.kind else { return };
         let (now, decor): (&[Instance], &[Instance]) = t.block.as_ref().map_or((&[], &[]), |b| (&b.glyphs, &b.decor));
-        let now = || now.iter().chain(decor);
-        let same = glyphs.iter().zip(now()).take_while(|(a, b)| a == b).count();
-        let (before, after) = (glyph_bounds(&glyphs[same..]), now().skip(same).fold(Rect::EMPTY, |r, g| r.union(&g.bounds())));
+        let glyphs = &painted.glyphs;
+        let same = glyphs.iter().zip(now).take_while(|(a, b)| a == b).count();
+        // Decorations (a line's code background or strike) each on their own: those that changed.
+        let gone = painted.decor.iter().filter(|q| !decor.contains(q)).fold(Rect::EMPTY, |r, q| r.union(&q.bounds()));
+        let came = decor.iter().filter(|q| !painted.decor.contains(q)).fold(Rect::EMPTY, |r, q| r.union(&q.bounds()));
+        let (before, after) = (glyph_bounds(&glyphs[same..]).union(&gone), glyph_bounds(&now[same..]).union(&came));
         let d = &n.decor;
         let decor = (d.background.is_some() || d.border > 0.0) && old.local != new.local;
         let mut damage = [self.extent_with(id, old, before), self.extent_with(id, new, after)];
@@ -1682,6 +1702,11 @@ impl Ui {
         if let Some(s) = &n.decor.shadow {
             sub = sub.union(&shadow_reach(sub, s, scale));
         }
+        if let Kind::Icon(_) = &n.kind {
+            // Its image sits at whole pixels, as large as made: a pixel past its box at most.
+            let m = 1.0 / scale;
+            sub = sub.union(&LRect::new(-m, -m, n.size.0 + 2.0 * m, n.size.1 + 2.0 * m));
+        }
         if let Kind::Text(t) = &n.kind
             && let ink = text_ink(t, scale)
             && !ink.is_empty()
@@ -1845,7 +1870,7 @@ impl Ui {
             }
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, scale).into_iter().flatten() {
+            for t in state.thumbs(p.local, p.zoom, scale).into_iter().flatten() {
                 push(thumbs, t);
             }
         }
@@ -1858,11 +1883,11 @@ impl Ui {
     }
 
     pub fn set_hover_signal(&mut self, id: NodeId, s: Signal<bool>) {
-        self.node_mut(id).hover = Some(s);
+        self.node_mut(id).hover.push(s);
     }
 
     pub fn set_pressed_signal(&mut self, id: NodeId, s: Signal<bool>) {
-        self.node_mut(id).pressed = Some(s);
+        self.node_mut(id).pressed.push(s);
     }
 
     /// Cuts what it holds to its box, or stops.
@@ -1881,6 +1906,11 @@ impl Ui {
         if self.node(id).placed {
             s.set(self.node(id).size);
         }
+    }
+
+    /// Its background colour, if it has one.
+    pub fn background_of(&self, id: NodeId) -> Option<Color> {
+        self.node(id).decor.background
     }
 
     /// Its parent, if it has one.
@@ -1940,7 +1970,7 @@ impl Ui {
     fn takes_pointer(&self, hits: &[(NodeId, LRect)]) -> Option<NodeId> {
         hits.iter().map(|&(id, _)| id).find(|&id| {
             let n = self.node(id);
-            n.on_click.is_some() || n.hover.is_some() || n.focus.is_some()
+            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some()
         })
     }
 
@@ -1978,12 +2008,18 @@ impl Ui {
         self.node_mut(id).cursor = Some(shape);
     }
 
-    /// The link under a point, of the topmost text under it that has links.
+    /// The link under a point, of the topmost text under it that has links, unless something
+    /// above that text takes the pointer (hits come topmost first, a node's ancestors after it:
+    /// a link inside a button still is one).
     fn link_in(&self, hits: &[(NodeId, LRect)], x: f32, y: f32) -> Option<(NodeId, u16)> {
-        let (id, links) = hits.iter().find_map(|&(id, _)| match &self.node(id).kind {
-            Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized && !b.links.is_empty()).map(|b| (id, &b.links)),
-            _ => None,
-        })?;
+        let (id, links) = hits.iter().find_map(|&(id, _)| {
+            let n = self.node(id);
+            match &n.kind {
+                Kind::Text(t) => t.block.as_ref().filter(|b| b.rasterized && !b.links.is_empty()).map(|b| Some((id, &b.links))),
+                _ if n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() => Some(None),
+                _ => None,
+            }
+        })??;
         let p = self.placed_of(id)?;
         let (ox, oy) = Self::text_origin(self.node(id), &p, self.scale);
         // The point in the text's own physical pixels, before its zoom.
@@ -2059,7 +2095,7 @@ impl Ui {
             return;
         }
         for (id, on) in [(self.hovered, false), (over, true)] {
-            if let Some(s) = id.and_then(|id| self.get(id)).and_then(|n| n.hover) {
+            for s in id.and_then(|id| self.get(id)).map_or(&[][..], |n| &n.hover) {
                 s.set(on);
             }
         }
@@ -2076,7 +2112,7 @@ impl Ui {
         self.pressed_link = self.link_in(&hits, x, y);
         let node = self.takes_pointer(&hits);
         self.pressed = node;
-        if let Some(s) = node.and_then(|n| self.node(n).pressed) {
+        for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);
         }
         let focusable = node.filter(|n| self.node(*n).focus.is_some());
@@ -2089,7 +2125,7 @@ impl Ui {
             return None;
         }
         let pressed = self.pressed.take();
-        if let Some(s) = pressed.and_then(|n| self.get(n)).and_then(|n| n.pressed) {
+        for s in pressed.and_then(|n| self.get(n)).map_or(&[][..], |n| &n.pressed) {
             s.set(false);
         }
         let hits = self.hits(x, y);
@@ -2611,6 +2647,26 @@ mod tests {
     }
 
     #[test]
+    fn an_icons_image_stays_inside_its_subtree_bounds() {
+        for scale in [1.25, 1.75] {
+            for size in [14.0, 16.0, 18.0] {
+                for x in [0.4, 1.2, 2.0, 6.0, 10.0] {
+                    let mut ui = Ui::new(scale, (400, 300));
+                    let i = ui.new_icon(Icon::Copy, size, rgb(0xffffff));
+                    let col = column(&mut ui, 0.0, &[i]);
+                    ui.update_style(col, |s| s.padding = taffy::Rect { left: LengthPercentage::length(x), right: LengthPercentage::length(0.0), top: LengthPercentage::length(x), bottom: LengthPercentage::length(0.0) });
+                    ui.set_root(col);
+                    ui.layout();
+                    let p = ui.placed_of(i).unwrap();
+                    let reach = ui.node(i).sub.scaled(p.zoom).translate(p.local.x, p.local.y).cover(scale);
+                    let e = ui.extent(i);
+                    assert_eq!(reach.union(&e), reach, "scale {scale}, size {size}, at {x}: {e:?} outside {reach:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_icon_has_ink() {
         for icon in Icon::ALL {
             let px = crate::icons::rasterize(icon, 24);
@@ -2704,6 +2760,33 @@ mod tests {
         let d = ui.take_damage();
         let e = ui.extent(b);
         assert!(d.rects().iter().any(|r| r.intersects(&e)), "and is repainted: {e:?} {:?}", d.rects());
+    }
+
+    /// A 200×200 scroll area holding a column of `content` height, in a box scaled by `zoom`.
+    fn scaled_area(content: f32, zoom: f32) -> (Ui, NodeId) {
+        let mut ui = Ui::new(1.0, (400, 400));
+        let inner = sized_box(&mut ui, 100.0, content, 0x303030);
+        let area = ui.new_scroll(sized(200.0, 200.0), Axes::VERTICAL);
+        ui.set_children(area, &[inner]);
+        let holder = column(&mut ui, 0.0, &[area]);
+        let root = column(&mut ui, 0.0, &[holder]);
+        ui.set_root(root);
+        ui.set_scale(holder, zoom);
+        ui.layout();
+        (ui, area)
+    }
+
+    #[test]
+    fn a_scaled_scroll_area_scrolls_its_own_content_length() {
+        for zoom in [0.5, 2.0] {
+            let (mut ui, area) = scaled_area(1000.0, zoom);
+            ui.scroll_by(area, 10_000.0);
+            ui.layout();
+            assert_eq!(ui.scroll_offset(area), 800.0, "content 1000, viewport 200, at zoom {zoom}");
+        }
+        let (ui, area) = scaled_area(150.0, 0.5);
+        let p = ui.placed_of(area).unwrap();
+        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0).iter().all(|t| t.is_none()), "content that fits has no scrollbar");
     }
 
     #[test]

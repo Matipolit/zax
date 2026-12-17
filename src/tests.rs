@@ -1040,3 +1040,95 @@ fn a_view_reports_hover_and_press() {
     d.pointer_move(390.0, 290.0);
     assert!(!h.get());
 }
+
+#[test]
+fn a_view_over_a_link_takes_the_pointer_from_it() {
+    let box_clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let links = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (bc, lc) = (box_clicks.clone(), links.clone());
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), move |_| {
+        let cover = column((text("cover"),))
+            .layout(|s| {
+                s.position = taffy::Position::Absolute;
+                s.inset = taffy::Rect { left: taffy::LengthPercentageAuto::length(0.0), top: taffy::LengthPercentageAuto::length(0.0), right: taffy::LengthPercentageAuto::length(0.0), bottom: taffy::LengthPercentageAuto::length(0.0) };
+            })
+            .on_click(move || bc.set(bc.get() + 1));
+        column((crate::rich(vec![crate::span("a "), crate::span("link").link("x"), crate::span(" under a cover")]).on_link(move |_| lc.set(lc.get() + 1)), cover)).align_start()
+    });
+    let t = node(&d, "a link under a cover");
+    let l = d.ui.borrow().link_bounds(t)[0];
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    assert_eq!(d.ui.borrow().hovered_link(), None, "covered");
+    assert_eq!(d.cursor(), crate::CursorShape::Default);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!((box_clicks.get(), links.get()), (1, 0), "the cover takes the click");
+}
+
+#[test]
+fn appending_to_a_paragraph_with_code_damages_only_the_end() {
+    let words: String = (0..80).map(|i| format!("word{i} ")).collect();
+    let mut handle = None;
+    let mut d = Driver::new(1.0, (800, 600), Theme::default(), |cx| {
+        let tail = cx.signal(String::new());
+        handle = Some(tail);
+        let words = words.clone();
+        column((crate::rich(move || vec![crate::span("call "), crate::span("f(x)").code(), crate::span(format!(" {words}{}", tail.get())).strike()]).max_width(500.0),)).align_start()
+    });
+    d.ui.borrow_mut().take_damage();
+    let t = node(&d, &format!("call f(x) {words}"));
+    handle.unwrap().set("z".to_owned());
+    let region = damage(&mut d);
+    let b = d.ui.borrow().bounds(t);
+    // The new glyph, and the last line's strike, which grew: nothing above the last line.
+    let last_line = b.y + b.h - 24.0;
+    assert!(!region.rects().is_empty());
+    for r in region.rects() {
+        assert!(r.y0 as f32 >= last_line - 1.0, "{r:?} reaches above the last line ({last_line}) of {b:?}");
+    }
+}
+
+#[test]
+fn changing_a_text_under_a_hovered_link_takes_its_underline_away() {
+    let mut handle = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let prefix = cx.signal(String::new());
+        handle = Some(prefix);
+        column((crate::rich(move || vec![crate::span(format!("{}see ", prefix.get())), crate::span("the docs").link("x"), crate::span(" more")]),)).align_start()
+    });
+    let t = node(&d, "see the docs more");
+    let l = d.ui.borrow().link_bounds(t)[0];
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    d.update();
+    assert_eq!(underlines(&d, l), 1);
+    d.ui.borrow_mut().take_damage();
+    handle.unwrap().set("aaa ".to_owned());
+    let region = damage(&mut d);
+    let under = crate::LRect::new(l.x, l.y + l.h - 3.0, l.w, 4.0).cover(1.0);
+    assert!(region.rects().iter().any(|r| r.union(&under) == *r || r.intersects(&under)), "the old underline is repainted: {:?}", region.rects());
+    assert_eq!(d.ui.borrow().hovered_link(), None, "the change drops the hover");
+    assert_eq!(underlines(&d, l), 0);
+}
+
+#[test]
+fn watching_a_buttons_press_keeps_its_own_tint() {
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let p = cx.signal(false);
+        sig = Some(p);
+        column((button("Send").pressed(p),)).align_start()
+    });
+    let p = sig.unwrap();
+    let label = node(&d, "Send");
+    let b = d.ui.borrow().parent(label).unwrap();
+    let rest = d.ui.borrow().background_of(b);
+    point_at(&mut d, "Send");
+    d.update();
+    let hovered = d.ui.borrow().background_of(b);
+    assert_ne!(hovered, rest, "it still tints on hover");
+    d.press();
+    d.update();
+    assert!(p.get(), "the watcher hears the press");
+    assert_ne!(d.ui.borrow().background_of(b), hovered, "and the button still darkens");
+}
