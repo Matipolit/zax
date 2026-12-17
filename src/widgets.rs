@@ -10,6 +10,7 @@ use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercenta
 
 use crate::reactive::{self, Scope, Signal};
 use crate::ui::{Axes, BoxStyle, Color, NodeId};
+use crate::theme::{over, radius};
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
 const SPIN_STEP: Duration = Duration::from_nanos(1_000_000_000 / 12);
@@ -127,9 +128,9 @@ impl Text {
 impl View for Text {
     fn build(self, cx: &mut Cx) -> NodeId {
         let theme = cx.theme.clone();
-        let color = if self.dim { theme.dim } else { theme.text };
+        let color = if self.dim { theme.text_dim } else { theme.text };
         let initial = self.content.get_untracked();
-        let id = cx.ui.borrow_mut().new_text(&initial, self.size.unwrap_or(theme.font_size), color);
+        let id = cx.ui.borrow_mut().new_text(&initial, self.size.unwrap_or(theme.type_scale.body.size), color);
         if let Prop::Dyn(_) = self.content {
             let ui = cx.ui.clone();
             self.content.bind(move |s| ui.borrow_mut().set_text(id, &s));
@@ -163,7 +164,7 @@ impl View for Button {
             justify_content: JustifyContent::CENTER,
             ..Style::default()
         };
-        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.button), radius: 8.0, ..BoxStyle::default() }, style);
+        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.surface), radius: radius::MEDIUM, ..BoxStyle::default() }, style);
         let label = Text { content: self.label, size: None, color: None, dim: false }.build(cx);
         cx.ui.borrow_mut().set_children(id, &[label]);
         let (hover, pressed) = (reactive::signal(false), reactive::signal(false));
@@ -175,11 +176,11 @@ impl View for Button {
         let ui = cx.ui.clone();
         reactive::effect(move || {
             let color = if pressed.get() {
-                theme.button_pressed
+                over(theme.surface, theme.pressed)
             } else if hover.get() {
-                theme.button_hover
+                over(theme.surface, theme.hover)
             } else {
-                theme.button
+                theme.surface
             };
             ui.borrow_mut().set_background(id, Some(color));
         });
@@ -253,7 +254,7 @@ impl View for TextField {
             align_items: AlignItems::CENTER,
             ..Style::default()
         };
-        let id = cx.ui.borrow_mut().new_box(BoxStyle { border: 1.5, border_color: theme.dim, radius: 6.0, ..BoxStyle::default() }, style);
+        let id = cx.ui.borrow_mut().new_box(BoxStyle { border: 1.5, border_color: theme.border_strong, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
         let placeholder = Text { content: self.placeholder, size: Some(14.0), color: None, dim: true }.build(cx);
         let caret_style = Style {
             position: Position::Absolute,
@@ -272,7 +273,7 @@ impl View for TextField {
         }
         let ui = cx.ui.clone();
         let accent = theme.accent;
-        let dim = theme.dim;
+        let dim = theme.border_strong;
         reactive::effect(move || {
             let color = if focus.get() { accent } else { dim };
             ui.borrow_mut().set_border(id, 1.5, color);

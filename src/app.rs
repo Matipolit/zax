@@ -23,7 +23,8 @@ use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
 use crate::ui::{NodeId, Ui};
-use crate::view::{Cx, Theme, View};
+use crate::theme::Theme;
+use crate::view::{Cx, View};
 use crate::wayland::{Input, LayerPlacement, LayerSurface, Window};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -41,7 +42,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { title: "zax".into(), app_id: "zax".into(), size: (800, 600), theme: Theme::default() }
+        Options { title: "zax".into(), app_id: "zax".into(), size: (800, 600), theme: Theme::plasma() }
     }
 }
 
@@ -57,7 +58,7 @@ impl Driver {
     /// Builds the view, then flushes and lays it out.
     pub fn new<V: View>(scale: f32, size: (u32, u32), theme: Theme, build: impl FnOnce(&mut Cx) -> V) -> Driver {
         let ui = Rc::new(RefCell::new(Ui::new(scale, size)));
-        ui.borrow_mut().background = theme.background;
+        ui.borrow_mut().background = theme.canvas;
         let scope = reactive::root().child();
         let mut cx = Cx::new(ui.clone(), Rc::new(theme));
         scope.run(|| {

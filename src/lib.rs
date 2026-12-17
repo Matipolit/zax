@@ -55,6 +55,7 @@ pub mod reactive;
 mod render;
 mod scroll;
 mod text;
+pub mod theme;
 mod ui;
 mod view;
 mod wayland;
@@ -65,7 +66,8 @@ pub use taffy;
 pub use geom::{LRect, Rect};
 pub use reactive::Signal;
 pub use ui::{Color, NodeId, rgb};
-pub use view::{AnyView, Cx, IntoProp, Prop, Styled, Theme, View, ViewExt, ViewSeq};
+pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space};
+pub use view::{AnyView, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq};
 pub use motion::{Ease, Transition};
 pub use widgets::{Rows, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
 

@@ -10,35 +10,8 @@ use taffy::{AlignItems, Dimension, JustifyContent, LengthPercentage, Style};
 
 use crate::motion::{self, Animatable, Transition};
 use crate::reactive::{self, Scope, Signal, Timer};
-use crate::ui::{Color, Handler, NodeId, Ui, rgb};
-
-/// Colors and sizes the widgets use.
-#[derive(Clone, Debug)]
-pub struct Theme {
-    pub background: Color,
-    pub text: Color,
-    pub dim: Color,
-    pub accent: Color,
-    pub button: Color,
-    pub button_hover: Color,
-    pub button_pressed: Color,
-    pub font_size: f32,
-}
-
-impl Default for Theme {
-    fn default() -> Theme {
-        Theme {
-            background: rgb(0x1e2026),
-            text: rgb(0xe6e8ee),
-            dim: rgb(0x8a8f9c),
-            accent: rgb(0x6ea8fe),
-            button: rgb(0x343844),
-            button_hover: rgb(0x444a59),
-            button_pressed: rgb(0x2a2d36),
-            font_size: 15.0,
-        }
-    }
-}
+use crate::theme::Theme;
+use crate::ui::{Color, Handler, NodeId, Ui};
 
 /// What views build with: the tree, the theme, and the reactive runtime.
 pub struct Cx {
