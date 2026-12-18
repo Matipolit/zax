@@ -97,7 +97,7 @@ fn main() {
     Down, Enter or Tab, Escape, or a click, and the field keeps its focus.
 - **Blocks** (`GALLERY_PART=6` and `7`):
   - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`): paragraphs, headings,
-    lists and task lists, quotes, rules, fences, inline styles and links; tables as their source.
+    lists and task lists, quotes, rules, fences, inline styles and links; tables (a column per column, each as wide as its widest cell, scrolling sideways when wider than the block; the head bold on `sunken`, every other row tinted).
     One text per paragraph or item; a new source changes only the blocks that changed (a reply
     streaming sets their texts; a list growing an item builds that item alone).
   - `code_block(code)` (`.lang()`, `.spans()`, `.tints()`, `.wrap()`): a copy button whose icon

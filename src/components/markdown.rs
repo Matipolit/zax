@@ -1,12 +1,11 @@
 //! Markdown: parsed with pulldown-cmark (strikethrough and task lists on, as Kapelle reads it)
-//! into a small tree of blocks, then drawn as one text per paragraph or list item. Tables are
-//! shown as their source; raw HTML and images are dropped (nothing is fetched).
+//! into a small tree of blocks, then drawn as one text per paragraph, list item or table cell.
+//! Raw HTML and images are dropped (nothing is fetched).
 
 use std::cell::RefCell;
-use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, Style};
 
 use super::blocks::code_block;
@@ -30,8 +29,24 @@ pub(crate) enum Md {
     Quote(Vec<Md>),
     Rule,
     Code { lang: String, text: String },
-    /// A table, as its source.
-    Table(String),
+    Table(MdTable),
+}
+
+/// A table: its columns' alignment, its head's cells and its rows' (a cell is its spans).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MdTable {
+    pub align: Vec<Align>,
+    pub head: Vec<Vec<Span>>,
+    pub rows: Vec<Vec<Vec<Span>>>,
+}
+
+/// How a table's column is aligned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,13 +113,14 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
     let mut frames = vec![Frame::Root(Vec::new())];
     let mut inline = Inline::default();
     let mut code: Option<(String, String)> = None;
-    // Inside a table (shown as its source), an image (dropped with its alt text) or raw HTML.
-    let mut table: Option<Range<usize>> = None;
+    // The table being read, and whether in its head; inside an image (dropped with its alt
+    // text).
+    let mut table: Option<(MdTable, bool)> = None;
     let mut image = 0u32;
     // Containers opened past `MAX_FRAMES` (quotes, lists, items nested that deep) aren't opened:
     // what they hold goes in the deepest one, so drawing never recurses without end.
     let mut skipped = 0u32;
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    for event in Parser::new_ext(source, options) {
         match &event {
             Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) if skipped > 0 || frames.len() >= MAX_FRAMES => {
                 close_inline(&mut frames, &mut inline);
@@ -117,14 +133,6 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
                 continue;
             }
             _ => {}
-        }
-        if let Some(t) = &mut table {
-            if let Event::End(TagEnd::Table) = event {
-                let text = source[t.start..range.end].trim_end().to_owned();
-                table = None;
-                push(&mut frames, Md::Table(text));
-            }
-            continue;
         }
         match event {
             Event::Start(tag) => match tag {
@@ -152,10 +160,29 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
                     close_inline(&mut frames, &mut inline);
                     code = Some((language(&kind), String::new()));
                 }
-                Tag::Table(_) => {
+                Tag::Table(aligns) => {
                     close_inline(&mut frames, &mut inline);
-                    table = Some(range);
+                    let align = aligns
+                        .iter()
+                        .map(|a| match a {
+                            Alignment::Center => Align::Center,
+                            Alignment::Right => Align::End,
+                            Alignment::Left | Alignment::None => Align::Start,
+                        })
+                        .collect();
+                    table = Some((MdTable { align, ..MdTable::default() }, false));
                 }
+                Tag::TableHead => {
+                    if let Some((_, head)) = &mut table {
+                        *head = true;
+                    }
+                }
+                Tag::TableRow => {
+                    if let Some((t, false)) = &mut table {
+                        t.rows.push(Vec::new());
+                    }
+                }
+                Tag::TableCell => inline.open = Some((None, Vec::new())),
                 Tag::Emphasis => inline.italic += 1,
                 Tag::Strong => inline.bold += 1,
                 Tag::Strikethrough => inline.strike += 1,
@@ -183,6 +210,28 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
                         && let Some(Frame::List { items, .. }) = frames.last_mut()
                     {
                         items.push(item);
+                    }
+                }
+                TagEnd::TableCell => {
+                    let cell = inline.open.take().map(|(_, spans)| spans).unwrap_or_default();
+                    match &mut table {
+                        Some((t, true)) => t.head.push(cell),
+                        Some((t, false)) => {
+                            if let Some(row) = t.rows.last_mut() {
+                                row.push(cell);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                TagEnd::TableHead => {
+                    if let Some((_, head)) = &mut table {
+                        *head = false;
+                    }
+                }
+                TagEnd::Table => {
+                    if let Some((t, _)) = table.take() {
+                        push(&mut frames, Md::Table(t));
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -247,6 +296,10 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
     }
     if let Some((lang, text)) = code {
         push(&mut frames, Md::Code { lang, text });
+    }
+    // A table cut short shows what it has.
+    if let Some((t, _)) = table {
+        push(&mut frames, Md::Table(t));
     }
     match frames.pop() {
         Some(Frame::Root(blocks)) => blocks,
@@ -323,7 +376,8 @@ enum BuiltKind {
     /// A paragraph (`None`) or a heading of that level.
     Text(Option<u8>, Signal<Vec<Span>>),
     Code(String, Signal<String>),
-    Table(Signal<String>),
+    /// Its shape (columns and rows); its cells' texts.
+    Table((usize, usize), Vec<Signal<Vec<Span>>>),
     Rule,
     Quote(Vec<Built>),
     List(BuiltList),
@@ -379,7 +433,11 @@ fn update(cx: &mut Cx, b: &mut Built, md: &Md, look: &Look) -> bool {
         (BuiltKind::Text(None, s), Md::Para(spans)) => s.set(spans.clone()),
         (BuiltKind::Text(Some(l), s), Md::Heading(level, spans)) if *l == *level => s.set(spans.clone()),
         (BuiltKind::Code(l, s), Md::Code { lang, text }) if l == lang => s.set(text.clone()),
-        (BuiltKind::Table(s), Md::Table(source)) => s.set(source.clone()),
+        (BuiltKind::Table(shape, cells), Md::Table(t)) if *shape == table_shape(t) => {
+            for (s, spans) in cells.iter().zip(table_cells(t)) {
+                s.set(spans.clone());
+            }
+        }
         (BuiltKind::Rule, Md::Rule) => {}
         (BuiltKind::Quote(inner), Md::Quote(blocks)) => reconcile(cx, inner, blocks, b.node, b.scope, look),
         (BuiltKind::List(list), Md::List { start, items }) if list.start == *start => update_list(cx, list, b.node, b.scope, items, look),
@@ -445,7 +503,7 @@ type LinkFn = Rc<RefCell<dyn FnMut(&str)>>;
 type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
 
 /// Markdown: paragraphs, headings, lists (task lists too), quotes, rules, code fences (as
-/// `code_block`s), inline code, bold, italic, strikethrough and links; tables as their source.
+/// `code_block`s), inline code, bold, italic, strikethrough and links; tables, a cell a text, one line each so rows line up.
 /// One text per paragraph or list item, selectable within it. A new source changes only the
 /// blocks that changed: text streaming in sets their texts, and a new item builds that item.
 pub fn markdown(source: impl IntoProp<String>) -> Markdown {
@@ -580,11 +638,96 @@ fn build_block(cx: &mut Cx, block: &Md, scope: Scope, look: &Look) -> (NodeId, B
             let s = reactive::signal(text.clone());
             (code_block(move || s.get()).lang(lang.clone()).build(cx), BuiltKind::Code(lang.clone(), s))
         }
-        Md::Table(source) => {
-            let s = reactive::signal(source.clone());
-            let node = scroll(rich(move || vec![span(s.get()).mono()]).size(theme.type_scale.small).selectable()).horizontal().build(cx);
-            (node, BuiltKind::Table(s))
+        Md::Table(t) => build_table(cx, t, look),
+    }
+}
+
+/// A table's columns and rows (the head counted), which decide whether a new source updates it in
+/// place: a cell streaming in sets its text; a new row or column builds it anew.
+fn table_shape(t: &MdTable) -> (usize, usize) {
+    let columns = t.head.len().max(t.rows.iter().map(Vec::len).max().unwrap_or(0));
+    (columns, t.rows.len() + 1)
+}
+
+/// Every cell of a table in its shape, head first, row by row; a row short of cells has empty
+/// ones.
+fn table_cells(t: &MdTable) -> Vec<Vec<Span>> {
+    let (columns, _) = table_shape(t);
+    let row = |cells: &Vec<Vec<Span>>| (0..columns).map(|c| cells.get(c).cloned().unwrap_or_default()).collect::<Vec<_>>();
+    std::iter::once(&t.head).chain(&t.rows).flat_map(row).collect()
+}
+
+/// A table: a column per column of cells, each as wide as its widest, in an area that scrolls
+/// sideways when they're wider than it; cells keep to one line, so rows line up. The head is
+/// bold on `sunken`, every other row tinted, a hairline around it all.
+fn build_table(cx: &mut Cx, t: &MdTable, look: &Look) -> (NodeId, BuiltKind) {
+    let theme = look.theme.clone();
+    let shape = table_shape(t);
+    let (columns, rows) = shape;
+    let cells = table_cells(t);
+    let mut signals = Vec::with_capacity(cells.len());
+    let mut nodes = vec![Vec::with_capacity(rows); columns];
+    let [r, g, b, _] = theme.text;
+    let stripe = [r, g, b, 0.04];
+    for (i, spans) in cells.into_iter().enumerate() {
+        let (row, column) = (i / columns.max(1), i % columns.max(1));
+        let spans = if row == 0 { spans.into_iter().map(|s| s.bold()).collect() } else { spans };
+        let (text, s) = text_block(cx, spans, look.size, look);
+        signals.push(s);
+        let background = if row == 0 { Some(theme.sunken) } else if row % 2 == 0 { Some(stripe) } else { None };
+        let cell = cx.ui.borrow_mut().new_box(BoxStyle { background, ..BoxStyle::default() }, Style { padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(space::XS), bottom: lp(space::XS) }, ..Style::default() });
+        // A tinted cell in a corner follows the table's rounded corner.
+        if background.is_some() {
+            let r = radius::SMALL;
+            let (top, bottom, left, right) = (row == 0, row + 1 == rows, column == 0, column + 1 == columns);
+            let corners = [if top && left { r } else { 0.0 }, if top && right { r } else { 0.0 }, if bottom && right { r } else { 0.0 }, if bottom && left { r } else { 0.0 }];
+            if corners.iter().any(|&c| c > 0.0) {
+                cx.ui.borrow_mut().set_corners(cell, Some(corners));
+            }
         }
+        cx.ui.borrow_mut().set_children(cell, &[text]);
+        nodes[column].push(cell);
+    }
+    let mut ui = cx.ui.borrow_mut();
+    let grid = ui.new_box(
+        BoxStyle { border: 1.0, border_color: theme.border, radius: radius::SMALL, ..BoxStyle::default() },
+        Style { flex_direction: FlexDirection::Row, flex_shrink: 0.0, ..Style::default() },
+    );
+    let column_nodes: Vec<NodeId> = nodes
+        .into_iter()
+        .enumerate()
+        .map(|(c, cells)| {
+            let align = match t.align.get(c).copied().unwrap_or_default() {
+                Align::Start => AlignItems::START,
+                Align::Center => AlignItems::CENTER,
+                Align::End => AlignItems::END,
+            };
+            // Cells stretch across their column for the tints; their text keeps to the side.
+            let column = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, flex_shrink: 0.0, ..Style::default() });
+            for &cell in &cells {
+                ui.update_style(cell, |s| {
+                    s.flex_direction = FlexDirection::Column;
+                    s.align_items = align;
+                });
+            }
+            ui.set_children(column, &cells);
+            column
+        })
+        .collect();
+    ui.set_children(grid, &column_nodes);
+    drop(ui);
+    // The grid holds its own width (a column wider than the area scrolls); a box after it keeps
+    // the area from stretching it.
+    let area = scroll(Raw(grid)).horizontal().build(cx);
+    (area, BuiltKind::Table(shape, signals))
+}
+
+/// A node already built, as a view.
+struct Raw(NodeId);
+
+impl View for Raw {
+    fn build(self, _: &mut Cx) -> NodeId {
+        self.0
     }
 }
 
@@ -719,9 +862,14 @@ mod tests {
     }
 
     #[test]
-    fn a_table_is_its_source() {
-        let source = "| a | b |\n|---|---|\n| 1 | 2 |\n";
-        assert_eq!(md(source), vec![Md::Table(source.trim_end().into())]);
+    fn a_table_is_its_cells() {
+        let source = "| a | **b** |\n|:--|--:|\n| 1 | `2` |\n| 3 |\n";
+        let Md::Table(t) = &md(source)[0] else { panic!() };
+        assert_eq!(t.align, vec![Align::Start, Align::End]);
+        assert_eq!(t.head, vec![vec![span("a")], vec![span("b").bold()]]);
+        assert_eq!(t.rows, vec![vec![vec![span("1")], vec![span("2").code()]], vec![vec![span("3")], vec![]]], "a short row filled with empty cells");
+        assert_eq!(table_shape(t), (2, 3));
+        assert_eq!(table_cells(t).len(), 6);
     }
 
     #[test]
