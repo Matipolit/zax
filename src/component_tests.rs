@@ -2164,3 +2164,153 @@ fn moving_the_caret_into_the_word_opens_them_and_out_closes_them() {
     press_key(&mut d, KeyEvent::key(Key::End));
     assert!(closed(&mut d), "out again");
 }
+
+// A list with a selected row.
+
+use crate::components::pick_list;
+
+fn pick_driver(n: usize) -> (Driver, crate::Rows<String>, Signal<Option<String>>) {
+    let (mut rows, mut sel) = (None, None);
+    let mut d = Driver::new(1.0, (400, 500), Theme::default(), |cx| {
+        let r = crate::Rows::new((0..n).map(|i| format!("thread {i}")));
+        let s = cx.signal(None::<String>);
+        rows = Some(r);
+        sel = Some(s);
+        column((pick_list(r, s, |t: &String| t.clone(), |t: Signal<String>| text(move || t.get())).width(300.0),)).padding(20.0).align_start()
+    });
+    d.update();
+    (d, rows.unwrap(), sel.unwrap())
+}
+
+/// The selection highlight's quad, if it shows: top and bottom (its sides are its row's).
+fn highlight(d: &Driver) -> Option<(f32, f32)> {
+    let soft = Theme::default().accent_soft;
+    let quad = instances(d, crate::Rect::new(0, 0, 400, 500)).into_iter().find(|i| i.color == soft)?;
+    let row = d.ui.borrow().bounds(parent_of(d, "thread 0"));
+    assert_eq!((quad.rect[0], quad.rect[2]), (row.x, row.x + row.w), "as wide as the rows");
+    Some((quad.rect[1], quad.rect[3]))
+}
+
+/// The box of the row holding `label`, top and bottom.
+fn row_box(d: &Driver, label: &str) -> (f32, f32) {
+    let b = d.ui.borrow().bounds(parent_of(d, label));
+    (b.y, b.y + b.h)
+}
+
+#[test]
+fn clicking_a_row_selects_it_and_the_highlight_slides_there() {
+    let (mut d, _, sel) = pick_driver(6);
+    assert_eq!(highlight(&d), None, "nothing selected, no highlight");
+    click(&mut d, "thread 3");
+    assert_eq!(sel.get_untracked().as_deref(), Some("thread 3"));
+    assert_eq!(highlight(&d), Some(row_box(&d, "thread 3")), "the first selection shows at once");
+    click(&mut d, "thread 0");
+    assert_eq!(sel.get_untracked().as_deref(), Some("thread 0"));
+    let start = Instant::now();
+    d.animate(start + Duration::from_millis(16));
+    d.update();
+    let (y, _) = highlight(&d).unwrap();
+    assert!(y > row_box(&d, "thread 0").0 && y < row_box(&d, "thread 3").0, "on its way: {y}");
+    assert!(d.animating());
+    // A spring of 0.3 s: at rest within 0.8 s.
+    run_for(&mut d, start, 800);
+    assert_eq!(highlight(&d), Some(row_box(&d, "thread 0")), "there");
+    assert!(!d.animating(), "and still");
+}
+
+#[test]
+fn a_row_growing_above_the_selected_one_moves_the_highlight_at_once() {
+    let (mut d, rows, _) = pick_driver(6);
+    click(&mut d, "thread 3");
+    run_for(&mut d, Instant::now(), 400);
+    rows.set(1, "thread 1\nnow two lines".into());
+    d.update();
+    assert_eq!(highlight(&d), Some(row_box(&d, "thread 3")), "with its row, no slide");
+    assert!(!d.animating());
+}
+
+#[test]
+fn selecting_from_outside_slides_and_none_hides_it() {
+    let (mut d, _, sel) = pick_driver(6);
+    sel.set(Some("thread 2".into()));
+    d.update();
+    assert_eq!(highlight(&d), Some(row_box(&d, "thread 2")));
+    sel.set(None);
+    d.update();
+    assert_eq!(highlight(&d), None);
+}
+
+#[test]
+fn removing_the_selected_row_hides_the_highlight() {
+    let (mut d, rows, _) = pick_driver(6);
+    click(&mut d, "thread 2");
+    rows.remove(2);
+    d.update();
+    assert_eq!(highlight(&d), None);
+}
+
+#[test]
+fn the_pointer_tints_the_row_under_it() {
+    let (mut d, _, _) = pick_driver(3);
+    point_at(&mut d, "thread 1");
+    run_for(&mut d, Instant::now(), 300);
+    let t = Theme::default();
+    let [r, g, b, _] = t.text;
+    assert_eq!(background(&d, parent_of(&d, "thread 1")), Some(over([r, g, b, 0.0], t.hover)));
+    assert_eq!(background(&d, parent_of(&d, "thread 0")).map(|c| c[3]), Some(0.0));
+}
+
+#[test]
+fn up_and_down_move_the_selection_once_the_list_has_the_focus() {
+    let (mut d, _, sel) = pick_driver(4);
+    click(&mut d, "thread 1");
+    press_key(&mut d, KeyEvent::key(Key::Down));
+    assert_eq!(sel.get_untracked().as_deref(), Some("thread 2"));
+    press_key(&mut d, KeyEvent::key(Key::Up));
+    press_key(&mut d, KeyEvent::key(Key::Up));
+    press_key(&mut d, KeyEvent::key(Key::Up));
+    assert_eq!(sel.get_untracked().as_deref(), Some("thread 0"), "stops at the first");
+    press_key(&mut d, KeyEvent::key(Key::End));
+    assert_eq!(sel.get_untracked().as_deref(), Some("thread 3"));
+}
+
+#[test]
+fn a_pick_list_keeps_the_design_rules() {
+    let (mut d, _, _) = pick_driver(4);
+    click(&mut d, "thread 1");
+    run_for(&mut d, Instant::now(), 400);
+    assert_eq!(d.design_lint(), Vec::<String>::new());
+}
+
+#[test]
+fn the_highlight_stays_on_its_row_when_rows_above_it_come_near_with_other_heights() {
+    // Rows far above are stacked at an estimate; laid out as they come near, the rows below them
+    // move in the list while the view holds still.
+    let (mut rows, mut sel) = (None, None);
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let r = crate::Rows::new((0..300).map(|i| if i < 150 { format!("thread {i}\ntwo lines") } else { format!("thread {i}") }));
+        let s = cx.signal(None::<String>);
+        rows = Some(r);
+        sel = Some(s);
+        crate::scroll(pick_list(r, s, |t: &String| t.clone(), |t: Signal<String>| text(move || t.get())))
+    });
+    d.update();
+    let _ = rows;
+    d.pointer_move(200.0, 150.0);
+    d.scroll(9300.0);
+    d.update();
+    let label = (150..300).map(|i| format!("thread {i}")).find(|t| d.ui.borrow().find_text(t).is_some_and(|n| { let b = d.ui.borrow().bounds(n); b.y > 100.0 && b.y < 200.0 })).expect("a row in view");
+    click(&mut d, &label);
+    run_for(&mut d, Instant::now(), 400);
+    let before = row_box(&d, &label);
+    for _ in 0..3 {
+        d.scroll(-30.0);
+        d.update();
+    }
+    let after = row_box(&d, &label);
+    assert!(after.1 < 300.0, "still in view: {after:?}");
+    let soft = Theme::default().accent_soft;
+    let quad = instances(&d, crate::Rect::new(0, 0, 400, 300)).into_iter().find(|i| i.color == soft).map(|i| (i.rect[1], i.rect[3]));
+    assert_ne!(before, after, "it scrolled");
+    assert_eq!(quad, Some(after), "the highlight is still on its row");
+}

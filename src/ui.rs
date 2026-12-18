@@ -229,6 +229,9 @@ struct Node {
     clips: bool,
     /// Told its size, logical, each time a layout pass gives it a new one.
     measure: Option<Signal<(f32, f32)>>,
+    /// Told its box within its parent's (logical; a list's row: where the list stacked it) each
+    /// time a layout pass moves or sizes it.
+    place_watch: Option<Signal<LRect>>,
     /// Set when it's the root of a layer.
     layer: Option<Box<LayerState>>,
     placed: bool,
@@ -676,6 +679,7 @@ impl Ui {
             placed_scale: 1.0,
             clips: false,
             measure: None,
+            place_watch: None,
             opacity: 1.0,
             layer: None,
             placed: false,
@@ -1618,6 +1622,9 @@ impl Ui {
             // Its effects run after this pass, in the same update.
             m.set(size);
         }
+        if let Some(w) = self.node(id).place_watch {
+            w.set(LRect::new(loc.0, loc.1, size.0, size.1));
+        }
         {
             let n = self.node_mut(id);
             if n.inset != inset {
@@ -1830,6 +1837,7 @@ impl Ui {
         let (now, was) = ((ctx.origin.0 + loc.0 * ctx.zoom, ctx.origin.1 + loc.1 * ctx.zoom), (old_ctx.origin.0 + n.loc.0 * old_ctx.zoom, old_ctx.origin.1 + n.loc.1 * old_ctx.zoom));
         if same(now.0, was.0) && same(now.1, was.1) && offset == n.placed_offset && n.scale == n.placed_scale && ctx.zoom == old_ctx.zoom && ctx.surface_origin == old_ctx.surface_origin {
             self.node_mut(c).loc = loc;
+            self.tell_place(c);
             return;
         }
         // The same size and nothing in it changed: what it holds keeps its place within it. It
@@ -1844,6 +1852,15 @@ impl Ui {
         n.placed_scale = n.scale;
         let new = self.placed(c, &ctx);
         self.damage_sub(c, &new);
+        self.tell_place(c);
+    }
+
+    /// Tells its place watcher, if any, where it is now within its parent.
+    fn tell_place(&self, id: NodeId) {
+        let n = self.node(id);
+        if let Some(w) = n.place_watch {
+            w.set(LRect::new(n.loc.0, n.loc.1, n.size.0, n.size.1));
+        }
     }
 
     /// Readies its content for its box: a text is shaped, broken at its content width and
@@ -2261,6 +2278,16 @@ impl Ui {
 
     /// `s` is told its size, logical, after each layout pass that gives it a new one (and the
     /// first).
+    /// `s` is told its box within its parent's, logical, after each layout pass that moves or
+    /// sizes it (and the first).
+    pub fn set_place_watch(&mut self, id: NodeId, s: Signal<LRect>) {
+        self.node_mut(id).place_watch = Some(s);
+        if self.node(id).placed {
+            let n = self.node(id);
+            s.set(LRect::new(n.loc.0, n.loc.1, n.size.0, n.size.1));
+        }
+    }
+
     pub fn set_measure(&mut self, id: NodeId, s: Signal<(f32, f32)>) {
         self.node_mut(id).measure = Some(s);
         if self.node(id).placed {

@@ -8,6 +8,7 @@ mod controls;
 mod fields;
 pub(crate) mod markdown;
 mod menus;
+mod pick;
 mod status;
 mod suggest;
 pub(crate) mod tooltip;
@@ -21,6 +22,7 @@ pub use fields::{TextArea, TextInput, selectable, text_area, text_input};
 pub use menus::{MenuItem, Select, item, select};
 pub use markdown::{Markdown, markdown};
 pub use suggest::{Suggestion, Suggestions, suggestion};
+pub use pick::{PickList, pick_list};
 pub use status::{Banner, Elapsed, StateMark, Status, banner, describe, elapsed, next_change, state_mark};
 pub(crate) use menus::attach as attach_menu;
 
