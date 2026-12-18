@@ -2,7 +2,7 @@
 //! on a real compositor where no person types. KWin lets a client use it only if a desktop file
 //! names this binary and the interface (`tools/latency.sh` writes one).
 //!
-//!   poke move X Y | click | key CODE | down CODE | up CODE | pace MS | type TEXT | sleep MS ...
+//!   poke move X Y | click | key CODE | down CODE | up CODE | pace MS | type TEXT | wheel DY | sleep MS ...
 //!
 //! `move` is absolute, in the compositor's logical pixels; `key` an evdev code, pressed and
 //! released (`down` and `up` hold one, a modifier); `type` only lowercase letters and spaces (a US
@@ -74,6 +74,8 @@ fn main() {
                     }
                 }
             }
+            // The wheel, vertically: positive scrolls down, in the compositor's units (15 a notch).
+            "wheel" => fake.axis(0, args.next().unwrap().parse().unwrap()),
             "sleep" => std::thread::sleep(Duration::from_millis(args.next().unwrap().parse().unwrap())),
             other => panic!("poke: what is {other:?}?"),
         }

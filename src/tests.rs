@@ -808,6 +808,85 @@ fn a_scroll_control_says_when_it_is_near_the_end_and_takes_it_back_there() {
 }
 
 #[test]
+fn a_button_over_a_scroll_area_shows_while_it_is_away_from_its_end() {
+    use crate::ViewExt;
+    let mut control = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..500).map(row_text));
+        let c = crate::ScrollControl::new();
+        control = Some(c.clone());
+        let near = c.near_end();
+        let area = scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0)).follow_end().control(c).grow(1.0);
+        let button = crate::switch(move || !near.get(), |away| if away { crate::AnyView::new(text("newest")) } else { crate::AnyView::new(column(())) });
+        let overlay = row((button,)).layout(|s| {
+            s.position = taffy::Position::Absolute;
+            s.inset = taffy::Rect { left: taffy::LengthPercentageAuto::length(0.0), right: taffy::LengthPercentageAuto::length(0.0), top: taffy::LengthPercentageAuto::auto(), bottom: taffy::LengthPercentageAuto::length(16.0) };
+        });
+        column((area, overlay)).grow(1.0)
+    });
+    damage(&mut d);
+    assert!(d.ui.borrow().find_text("newest").is_none());
+    d.pointer_move(100.0, 100.0);
+    d.scroll(-600.0);
+    damage(&mut d);
+    let c = control.unwrap();
+    assert!(!c.near_end().get_untracked());
+    let ui = d.ui.borrow();
+    let shown = ui.find_text("newest").map(|n| (ui.bounds(n), ui.is_shown(n)));
+    assert!(shown.is_some_and(|(b, on)| on && b.y > 100.0 && b.y < 200.0), "{shown:?}");
+}
+
+#[test]
+fn an_overlay_after_a_scroll_area_is_painted() {
+    use crate::ViewExt;
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let d = Driver::new(1.0, (300, 200), Theme::default(), move |_| {
+        let rows = Rows::new((0..500).map(row_text));
+        let area = scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0)).follow_end().selection_group().grow(1.0);
+        let button = crate::switch(|| true, move |_| {
+            let hovered = crate::reactive::signal(false);
+            column((crate::icon(crate::Icon::ChevronDown).size(18.0),))
+                .size(36.0, 36.0)
+                .radius(crate::radius::FULL)
+                .align_center()
+                .justify_center()
+                .background(move || if hovered.get() { red } else { red })
+                .border(1.0, [0.5, 0.5, 0.5, 1.0])
+                .shadow(Theme::default().shadow_float)
+                .hovered(hovered)
+                .cursor(crate::CursorShape::Pointer)
+                .on_click(|| {})
+                .tooltip("Go to the newest message")
+        });
+        let overlay = row((button,)).justify_center().layout(|s| {
+            s.position = taffy::Position::Absolute;
+            s.inset = taffy::Rect { left: taffy::LengthPercentageAuto::length(0.0), right: taffy::LengthPercentageAuto::length(0.0), top: taffy::LengthPercentageAuto::auto(), bottom: taffy::LengthPercentageAuto::length(16.0) };
+        });
+        column((column((area, overlay)).grow(1.0).layout(|s| s.min_size.height = taffy::LengthPercentageAuto::length(0.0)), text("below"))).grow(1.0)
+    });
+    let mut ui = d.ui.borrow_mut();
+    let damage = ui.take_damage();
+    let batches = ui.batches(&damage);
+    let reds: Vec<_> = batches.iter().flat_map(|b| &b.instances).filter(|i| i.color == red).map(|i| i.rect).collect();
+    assert!(!reds.is_empty(), "the overlay is painted");
+}
+
+#[test]
+fn a_view_placed_absolutely_is_placed_in_its_parent() {
+    use crate::ViewExt;
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let corner = text("corner").layout(|s| {
+            s.position = taffy::Position::Absolute;
+            s.inset = taffy::Rect { left: taffy::LengthPercentageAuto::auto(), right: taffy::LengthPercentageAuto::length(0.0), top: taffy::LengthPercentageAuto::auto(), bottom: taffy::LengthPercentageAuto::length(0.0) };
+        });
+        column((text("above").height(50.0), column((text("inside"), corner)).height(100.0)))
+    });
+    let ui = d.ui.borrow();
+    let b = ui.bounds(ui.find_text("corner").unwrap());
+    assert!((b.y + b.h - 150.0).abs() < 0.5, "at the foot of its parent (50 to 150), not of the window: {b:?}");
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);

@@ -701,7 +701,12 @@ impl Ui {
         false
     }
 
-    fn insert(&mut self, kind: Kind, style: Style) -> NodeId {
+    fn insert(&mut self, kind: Kind, mut style: Style) -> NodeId {
+        // Every box holds what is placed absolutely inside it (Taffy's default, as CSS's, would
+        // place it against the window).
+        if style.position == taffy::Position::Static {
+            style.position = taffy::Position::Relative;
+        }
         let id = match self.free.pop() {
             Some(index) => NodeId { index, generation: self.nodes[index as usize].0 + 1 },
             None => {
