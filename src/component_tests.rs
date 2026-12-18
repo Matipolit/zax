@@ -1922,3 +1922,27 @@ fn a_drag_runs_from_markdown_paragraphs_into_list_items() {
     press_key(&mut d, KeyEvent::typed("c").ctrl());
     assert_eq!(d.take_copy().as_deref(), Some("text\n\nitem one\n\nitem"));
 }
+
+#[test]
+fn a_part_is_copied_without_its_line_breaks_at_either_end() {
+    let mut d = button_driver(|_| crate::AnyView::new(column((crate::selectable("one\n"), crate::selectable("\ntwo"))).gap(16.0).width(300.0).selection_group()));
+    let at = at_byte(&d, "one\n", 1);
+    press_at(&mut d, at);
+    press_key(&mut d, KeyEvent::typed("a").ctrl());
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("one\n\ntwo"));
+}
+
+#[test]
+fn a_group_inside_a_group_keeps_its_texts() {
+    let mut d = button_driver(|_| {
+        let inner = column((crate::selectable(P2),)).selection_group();
+        crate::AnyView::new(column((crate::selectable(P1), inner, crate::selectable(P3))).gap(16.0).width(400.0).selection_group())
+    });
+    let (from, to) = (at_byte(&d, P1, 4), at_byte(&d, P3, 7));
+    drag(&mut d, from, to);
+    assert_eq!(selection(&d, P3), Some(0..7), "across the inner group");
+    assert!(selection_quads(&d, P2).is_empty(), "its text is its own group's");
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("first paragraph\n\nand the"));
+}
