@@ -7,6 +7,7 @@
 //!   GALLERY_LIGHT=1 cargo run --release --example gallery
 //!   GALLERY_PART=3 cargo run --release --example gallery    # the keyboard section alone
 //!   GALLERY_PART=4 cargo run --release --example gallery    # the components' first half (5: second)
+//!   GALLERY_PART=6 cargo run --release --example gallery    # Markdown (7: code, panels, disclosures)
 //!   GALLERY_POPUP=1 ...                                      # with part 3 or 4: its menu open at start
 //!   GALLERY_FOCUS=1 ...                                      # the field focused at start
 //!
@@ -15,7 +16,7 @@
 
 use zax::style::{BLOCK_SYMBOL, CODE, EMPHASIS, HEADING_SHIFT, STRONG, SYMBOL, StyleRun};
 use zax::taffy::{FlexWrap, Style};
-use zax::{AnyView, Color, CursorShape, Cx, Icon, MenuItem, Options, Status, Theme, Tone, View, ViewExt, badge, banner, button, chip, column, editor, elapsed, icon, icon_button, item, radius, rich, row, scroll, segmented, select, selectable, separator, space, span, state_mark, text, text_area, text_input, toggle};
+use zax::{AnyView, Color, CursorShape, Cx, Icon, LineTint, MenuItem, Options, PanelPart, Status, Theme, Tone, View, ViewExt, badge, banner, button, chip, code_block, column, disclosure, markdown, panel, editor, elapsed, icon, icon_button, item, radius, rich, row, scroll, segmented, select, selectable, separator, space, span, state_mark, text, text_area, text_input, toggle};
 
 fn section<V: View + 'static>(theme: &Theme, title: &str, body: V) -> impl View + use<V> {
     column((rich(vec![span(title).weight(600)]).size(theme.type_scale.title), body)).gap(space::M).align_start()
@@ -132,32 +133,21 @@ fn motion(cx: &mut Cx) -> impl View + use<> {
         .scale(give)
         .cursor(CursorShape::Pointer)
         .on_click(|| {});
-    // A disclosure: the body measured, the box around it growing to that height, clipped.
+    // A disclosure: its body built on first open, growing to its height, clipped.
     let shown = cx.signal(start_open);
-    let body = cx.signal((0.0f32, 0.0f32));
-    let height = cx.animated(move || if shown.get() { body.get().1 } else { 0.0 }, theme.motion.standard);
-    let turn2 = cx.animated(move || if shown.get() { 90.0f32 } else { 0.0 }, theme.motion.standard);
-    let disclosure = column((
-        row((icon(Icon::ChevronRight).color(theme.text_dim).rotation(turn2), text("What the agent did")))
-            .gap(space::S)
-            .align_center()
-            .cursor(CursorShape::Pointer)
-            .on_click(move || shown.update(|s| *s = !*s)),
-        column((column((
-            rich(vec![span("Read "), span("src/ui.rs").code(), span(", ran "), span("cargo test").code(), span(", and changed two files.")]).size(theme.type_scale.small),
-            rich(vec![span("The body is laid out once, measured, and revealed by a clip.")]).size(theme.type_scale.small).color(theme.text_dim),
+    let small = theme.type_scale.small;
+    let dim = theme.text_dim;
+    let disclosure = disclosure(text("What the agent did"), move || {
+        column((
+            rich(vec![span("Read "), span("src/ui.rs").code(), span(", ran "), span("cargo test").code(), span(", and changed two files.")]).size(small),
+            rich(vec![span("The body is built when first opened, and revealed by a clip.")]).size(small).color(dim),
         ))
         .gap(space::XS)
         .padding_xy(space::XL, space::S)
-        .measure(body)
-        .layout(|s: &mut Style| s.flex_shrink = 0.0)
-        .align_start(),))
-        .height(height)
-        .clip(),
-    ))
-    .gap(space::XS)
-    .width(420.0)
-    .align_start();
+        .align_start()
+    })
+    .open(shown)
+    .width(420.0);
     column((chevron, press, disclosure)).gap(space::L).align_start()
 }
 
@@ -400,6 +390,63 @@ fn components(cx: &mut Cx, half: u8) -> impl View + use<> {
     column(shown).gap(space::XL).align_start()
 }
 
+const SAMPLE: &str = "## Markdown\n\nA paragraph with **bold**, *italic*, ~~struck~~, `inline_code()` and [a link](https://commonmark.org), wrapping at the block's width like any text.\n\n- A list item\n- Another, with a list in it:\n  1. first\n  2. second\n- [x] a task done\n- [ ] a task to do\n\n> A quote, with a stripe down its side.\n>\n> Its second paragraph.\n\n---\n\n```rust\nfn main() {\n    println!(\"a fenced code block\");\n}\n```\n";
+
+const DIFF: &str = "@@ -1,3 +1,3 @@\n fn greet(name: &str) {\n-    println!(\"Hello {}\", name);\n+    println!(\"Hello, {name}!\");\n }\n";
+
+/// The universal blocks: `half` 1 Markdown, 2 code, panels and disclosures, 0 all.
+fn blocks(cx: &mut Cx, half: u8) -> impl View + use<> {
+    let theme = cx.theme().clone();
+    let t = &theme;
+    let md = markdown(SAMPLE).on_link(|t| eprintln!("gallery: link to {t}")).width(640.0);
+    let [r, g, b, _] = t.negative;
+    let [r2, g2, b2, _] = t.positive;
+    let diff_spans = DIFF.split_inclusive('\n').map(|l| match l.as_bytes().first() {
+        Some(b'-') => zax::span(l).color(t.negative),
+        Some(b'+') => zax::span(l).color(t.positive),
+        Some(b'@') => zax::span(l).color(t.text_dim),
+        _ => zax::span(l),
+    }).collect::<Vec<_>>();
+    let code = column((
+        code_block("cargo run --release --example gallery\n").lang("sh").width(640.0),
+        code_block(DIFF).lang("diff").spans(diff_spans).tints(vec![LineTint { first: 2, count: 1, color: [r, g, b, 0.12] }, LineTint { first: 3, count: 1, color: [r2, g2, b2, 0.12] }]).wrap().width(640.0),
+    ))
+    .gap(space::M)
+    .align_start();
+    let small = t.type_scale.small;
+    let panels = row((
+        panel((rich(vec![span("A panel").weight(600)]).size(small), rich(vec![span("Its children on the sunken tone.")]).size(small).color(t.text_dim))).width(280.0),
+        column((
+            column((text("First row of a panel spread over rows"),)).padding_xy(space::M, space::S).panel_part(PanelPart::First),
+            column((text("A middle row"),)).padding_xy(space::M, space::S).panel_part(PanelPart::Middle),
+            column((text("The last row"),)).padding_xy(space::M, space::S).panel_part(PanelPart::Last),
+        ))
+        .width(340.0),
+    ))
+    .gap(space::XL)
+    .align_start();
+    let open = cx.signal(std::env::var_os("GALLERY_OPEN").is_some());
+    let disclosures = column((
+        disclosure(text("Thought for 12 s"), move || markdown("The user wants **word-by-word** dragging after a double-click. That lives in `edit_drag`.").size(small).padding_xy(space::XL, space::S)).open(open),
+        disclosure(text("Ran cargo test"), || code_block("test result: ok. 404 passed; 0 failed\n").lang("text").padding_xy(space::XL, space::S)),
+    ))
+    .gap(space::S)
+    .width(640.0)
+    .align_start();
+    let first: Vec<AnyView> = vec![AnyView::new(md)];
+    let second: Vec<AnyView> = vec![
+        AnyView::new(labelled(t, "Code blocks", code)),
+        AnyView::new(labelled(t, "Panels", panels)),
+        AnyView::new(labelled(t, "Disclosures", disclosures)),
+    ];
+    let shown = match half {
+        1 => first,
+        2 => second,
+        _ => first.into_iter().chain(second).collect(),
+    };
+    column(shown).gap(space::XL).align_start()
+}
+
 fn gallery(cx: &mut Cx) -> impl View + use<> {
     let theme = cx.theme().clone();
     let mode = if theme.dark { "dark" } else { "light" };
@@ -416,6 +463,9 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
         vec![AnyView::new(header), AnyView::new(section(&theme, "Motion", motion(cx))), AnyView::new(section(&theme, "Text", styled_text())), AnyView::new(section(&theme, "Cursors", cursors(&theme)))]
     } else if part == "3" {
         vec![AnyView::new(header), AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx)))]
+    } else if part == "6" || part == "7" {
+        let half = if part == "6" { 1 } else { 2 };
+        vec![AnyView::new(header), AnyView::new(section(&theme, "Blocks", blocks(cx, half)))]
     } else if part == "4" || part == "5" {
         let half = if part == "4" { 1 } else { 2 };
         vec![AnyView::new(header), AnyView::new(section(&theme, "Components", components(cx, half)))]
@@ -431,6 +481,7 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
             AnyView::new(section(&theme, "Cursors", cursors(&theme))),
             AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx))),
             AnyView::new(section(&theme, "Components", components(cx, 0))),
+            AnyView::new(section(&theme, "Blocks", blocks(cx, 0))),
         ]
     };
     scroll(

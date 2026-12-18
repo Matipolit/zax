@@ -270,3 +270,13 @@ found: a scroll area whose content shrank under its offset started a spring back
   never ticked it: it stayed past its content (`content_that_shrinks_under_the_offset_springs_back_
   to_the_edge`)
 timings: not taken this round (the machine was shared); costs were checked by counts
+
+## 22. The universal blocks (2026-12-18, step 4)
+
+idle (headless KWin, `tools/sample.py` 10 s, the gallery's Markdown part and its code, panels
+  and disclosures part, left still): 0 wake-ups, 0% CPU both
+streaming Markdown (`streaming_into_the_last_paragraph_shapes_it_alone`): a new source of the same
+  shape sets the texts and builds nothing: one paragraph shaped, no node made
+nodes: one text per paragraph or list item (`markdown_draws_a_text_per_paragraph_and_item`: 7 texts
+  for 5 blocks' texts and 2 bullets); a code block is one text layout
+timings: not taken (the machine was shared); counts only

@@ -93,6 +93,17 @@ fn main() {
   - `text_input()` (`.value`, `.placeholder`, `.autofocus`, `.enabled`), `text_area()`
     (`.max_lines`, `.styling`): grows with its lines, then scrolls, keeping the caret in view;
     `selectable(text)`.
+- **Blocks** (`GALLERY_PART=6` and `7`):
+  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`): paragraphs, headings,
+    lists and task lists, quotes, rules, fences, inline styles and links; tables as their source.
+    One text per paragraph or item; a new source of the same shape (a reply streaming) sets texts
+    and builds nothing.
+  - `code_block(code)` (`.lang()`, `.spans()`, `.tints()`, `.wrap()`): a copy button whose icon
+    turns to a check for 1.5 s; the code selectable, scrolling sideways unless wrapped.
+  - `disclosure(header, body)` (`.open()`): its body built on first open, growing to its height.
+  - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;
+    `.corners([…])`, a radius per corner; `.stripe(color)`, a bar down a view's side.
+  - `cx.clipboard().copy(text)` from a handler; `LineTint`s behind a text's lines.
   - A `for_each` keeps, moves, inserts and removes item views by key, and gives each item a
     `Signal` of its value, so an item whose value changes updates in place. Any change to the
     `Vec` still compares every item to find what changed.

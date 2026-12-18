@@ -306,7 +306,13 @@ impl View for CopyButton {
             copied.set(true);
             reactive::timeout(COPIED, move || copied.set(false));
         });
-        let over = |glyph: Icon, color| icon(glyph).size(16.0).color(color).layout(|s: &mut Style| s.position = taffy::Position::Absolute);
+        let over = |glyph: Icon, color| {
+            icon(glyph).size(16.0).color(color).layout(|s: &mut Style| {
+                s.position = taffy::Position::Absolute;
+                let zero = taffy::LengthPercentageAuto::length(0.0);
+                s.inset = taffy::Rect { left: zero, top: zero, right: taffy::LengthPercentageAuto::auto(), bottom: taffy::LengthPercentageAuto::auto() };
+            })
+        };
         let (copy, check) = (over(Icon::Copy, theme.text).build(cx), over(Icon::Check, theme.positive).build(cx));
         let side = Dimension::length(16.0);
         let stack = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { size: taffy::Size { width: side, height: side }, flex_shrink: 0.0, ..Style::default() });

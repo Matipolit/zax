@@ -1529,3 +1529,30 @@ fn markdown_keeps_the_design_rules() {
     let (d, _, _) = md_driver(&format!("{DOC}\n1. [x] done\n2. [ ] not\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"));
     assert_eq!(d.design_lint(), Vec::<String>::new());
 }
+
+/// Taffy 0.17 places an absolutely positioned child whose insets are all auto relative to the
+/// root, not to its parent (its location came out as (60, 60) for a parent at (20, 20) with 40 of
+/// padding). Give absolute children explicit insets until that is fixed.
+#[test]
+#[ignore = "Taffy 0.17: an absolute child with auto insets is placed against the root"]
+fn an_absolute_child_with_auto_insets_sits_at_its_parents_content_start() {
+    let (d, outer) = box_driver(|_| {
+        let abs = column(Vec::<crate::AnyView>::new()).size(10.0, 10.0).background(RED).layout(|s: &mut crate::taffy::Style| s.position = crate::taffy::Position::Absolute);
+        crate::AnyView::new(column((abs,)).padding(40.0).size(100.0, 100.0))
+    });
+    let o = d.ui.borrow().bounds(outer);
+    let child = d.ui.borrow().children(outer)[0];
+    let c = d.ui.borrow().bounds(child);
+    assert_eq!((c.x, c.y), (o.x + 40.0, o.y + 40.0), "{o:?} {c:?}");
+}
+
+#[test]
+fn the_copy_buttons_icons_sit_in_it() {
+    let d = code_driver(|| code_block(CODE));
+    let button = d.ui.borrow().bounds(parent_of(&d, "Copy"));
+    let (copy, check) = copy_icons(&d);
+    for icon in [copy, check] {
+        let b = d.ui.borrow().bounds(icon);
+        assert!(b.x >= button.x && b.x + b.w <= button.x + button.w && b.y >= button.y && b.y + b.h <= button.y + button.h, "{b:?} in {button:?}");
+    }
+}
