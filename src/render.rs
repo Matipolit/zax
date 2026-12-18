@@ -483,7 +483,7 @@ impl Gpu {
             let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 16 }];
             self.layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None)?;
 
-            let code = ash::util::read_spv(&mut Cursor::new(&include_bytes!(concat!(env!("OUT_DIR"), "/ui.spv"))[..]))?;
+            let code = ash::util::read_spv(&mut Cursor::new(&include_bytes!("../shaders/ui.spv")[..]))?;
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(module).name(c"vs_main"),

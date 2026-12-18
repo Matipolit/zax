@@ -265,30 +265,36 @@ pub struct Styled<V> {
 impl<V: View> View for Styled<V> {
     fn build(self, cx: &mut Cx) -> NodeId {
         let id = self.inner.build(cx);
-        let ui = cx.ui.clone();
-        match self.modifier {
-            Modifier::Layout(f) => ui.borrow_mut().update_style(id, f),
-            Modifier::Background(p) => p.bind(move |c| ui.borrow_mut().set_background(id, Some(c))),
-            Modifier::Border(width, p) => p.bind(move |c| ui.borrow_mut().set_border(id, width, c)),
-            Modifier::Radius(r) => ui.borrow_mut().set_radius(id, r),
-            Modifier::Shadow(p) => p.bind(move |s| ui.borrow_mut().set_shadow(id, s)),
-            Modifier::Visible(p) => p.bind(move |v| ui.borrow_mut().set_visible(id, v)),
-            Modifier::Offset(p) => p.bind(move |o| ui.borrow_mut().set_offset(id, o)),
-            Modifier::Scale(p) => p.bind(move |k| ui.borrow_mut().set_scale(id, k)),
-            Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
-            Modifier::Layer => ui.borrow_mut().set_layer(id, true),
-            Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
-            Modifier::OnKey(h) => ui.borrow_mut().set_on_key(id, h, Scope::current()),
-            Modifier::Clip => ui.borrow_mut().set_clip(id, true),
-            Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
-            Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
-            Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
-            Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
-            Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
-            Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
-            Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
-        }
+        apply(cx, id, self.modifier);
         id
+    }
+}
+
+/// Applies a modifier to a built node. Not generic: what `Styled<V>` adds is compiled once, not
+/// once per type of view it wraps (an app has hundreds).
+fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
+    let ui = cx.ui.clone();
+    match modifier {
+        Modifier::Layout(f) => ui.borrow_mut().update_style(id, f),
+        Modifier::Background(p) => p.bind(move |c| ui.borrow_mut().set_background(id, Some(c))),
+        Modifier::Border(width, p) => p.bind(move |c| ui.borrow_mut().set_border(id, width, c)),
+        Modifier::Radius(r) => ui.borrow_mut().set_radius(id, r),
+        Modifier::Shadow(p) => p.bind(move |s| ui.borrow_mut().set_shadow(id, s)),
+        Modifier::Visible(p) => p.bind(move |v| ui.borrow_mut().set_visible(id, v)),
+        Modifier::Offset(p) => p.bind(move |o| ui.borrow_mut().set_offset(id, o)),
+        Modifier::Scale(p) => p.bind(move |k| ui.borrow_mut().set_scale(id, k)),
+        Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
+        Modifier::Layer => ui.borrow_mut().set_layer(id, true),
+        Modifier::OnClick(h) => ui.borrow_mut().set_on_click(id, h, Scope::current()),
+        Modifier::OnKey(h) => ui.borrow_mut().set_on_key(id, h, Scope::current()),
+        Modifier::Clip => ui.borrow_mut().set_clip(id, true),
+        Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
+        Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
+        Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
+        Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
+        Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
+        Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
+        Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
     }
 }
 

@@ -31,8 +31,10 @@ tools/measure-layers.sh                                 # a sliding drawer, as a
 
 The demo takes `--spin` (the spinner turns), `--focus` (the caret blinks) and `--size WxH`.
 
-Building needs no shader compiler (naga turns `shaders/ui.wgsl` into SPIR-V in `build.rs`) and
-no Wayland development package (`libwayland-client.so` is loaded at run time).
+Building needs no shader compiler and no Wayland development package (`libwayland-client.so`
+is loaded at run time). The SPIR-V of `shaders/ui.wgsl` is kept in `shaders/ui.spv`; after
+changing the WGSL, build once with `--features shaders`, which compiles it with naga (the build
+says so if the two disagree).
 
 ## Writing a UI
 

@@ -40,11 +40,15 @@ pub fn row<C: ViewSeq>(children: C) -> Stack<C> {
 
 impl<C: ViewSeq> View for Stack<C> {
     fn build(self, cx: &mut Cx) -> NodeId {
-        let id = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: self.direction, ..Style::default() });
+        let id = new_stack(cx, self.direction);
         let children = self.children.build_seq(cx);
         cx.ui.borrow_mut().set_children(id, &children);
         id
     }
+}
+
+fn new_stack(cx: &mut Cx, direction: FlexDirection) -> NodeId {
+    cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: direction, ..Style::default() })
 }
 
 // Scrolling.

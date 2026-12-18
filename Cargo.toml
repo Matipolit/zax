@@ -4,17 +4,28 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ash = "0.38.0"
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
 parley = "0.14.0"
 rustix = { version = "1.1.6", features = ["event", "pipe", "time"] }
 swash = "0.2.11"
-taffy = "0.17"
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout"] }
 wayland-client = { version = "0.31.15", features = ["dlopen", "system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 xkbcommon = "0.9"
 
+[features]
+# Compiles shaders/ui.wgsl into shaders/ui.spv with naga: build once with it after changing the
+# WGSL (see build.rs). Without it, building compiles no shader compiler.
+shaders = ["dep:naga"]
+
 [build-dependencies]
-naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"], optional = true }
 
 [dev-dependencies]
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+
+[profile.dev]
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = "line-tables-only"

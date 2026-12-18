@@ -174,6 +174,28 @@ fn rt<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     RT.with(|rt| f(&mut rt.borrow_mut()))
 }
 
+// The generic functions below (`effect`, `signal`, `Scope::run`, ...) only erase their closure or
+// value and call a non-generic body: an app calls them with hundreds of closures, and each would
+// otherwise be compiled again for every one.
+
+/// What `enter` replaced, for `leave` to put back.
+type Saved = (Id, Option<Id>, bool);
+
+/// Makes `scope` current, with `effect` (if `tracking`) recording what is read.
+fn enter(scope: Id, effect: Option<Id>, tracking: bool) -> Saved {
+    rt(|rt| {
+        let saved = (rt.scope, rt.effect, rt.tracking);
+        rt.scope = scope;
+        rt.effect = effect;
+        rt.tracking = tracking;
+        saved
+    })
+}
+
+fn leave(saved: Saved) {
+    rt(|rt| (rt.scope, rt.effect, rt.tracking) = saved);
+}
+
 // Scopes.
 
 /// An owner of signals, effects, timers, cleanups and child scopes.
@@ -199,19 +221,9 @@ impl Scope {
 
     /// Runs `f` with this scope current and no effect tracking reads.
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
-        let (scope, effect, tracking) = rt(|rt| {
-            let saved = (rt.scope, rt.effect, rt.tracking);
-            rt.scope = self.0;
-            rt.effect = None;
-            rt.tracking = false;
-            saved
-        });
+        let saved = enter(self.0, None, false);
         let result = f();
-        rt(|rt| {
-            rt.scope = scope;
-            rt.effect = effect;
-            rt.tracking = tracking;
-        });
+        leave(saved);
         result
     }
 
@@ -279,20 +291,29 @@ fn dispose_contents(scope: Id) {
 
 /// Runs `f` when the current scope is disposed (or, inside an effect, before its next run).
 pub fn on_cleanup(f: impl FnOnce() + 'static) {
+    add_cleanup(Box::new(f));
+}
+
+fn add_cleanup(f: Box<dyn FnOnce()>) {
     rt(|rt| {
         let scope = rt.scope;
         if let Some(slot) = rt.scopes.get_mut(scope) {
-            slot.cleanups.push(Box::new(f));
+            slot.cleanups.push(f);
         }
     });
 }
 
 /// Runs `f` without its signal reads being tracked by the current effect.
 pub fn untrack<R>(f: impl FnOnce() -> R) -> R {
-    let tracking = rt(|rt| std::mem::replace(&mut rt.tracking, false));
+    let tracking = set_tracking(false);
     let result = f();
-    rt(|rt| rt.tracking = tracking);
+    set_tracking(tracking);
     result
+}
+
+/// Sets whether the running effect records reads; returns what it was.
+fn set_tracking(on: bool) -> bool {
+    rt(|rt| std::mem::replace(&mut rt.tracking, on))
 }
 
 // Signals.
@@ -333,34 +354,56 @@ impl<T> std::fmt::Debug for Signal<T> {
 
 /// A new signal, owned by the current scope.
 pub fn signal<T: 'static>(value: T) -> Signal<T> {
+    Signal { id: add_signal(Rc::new(RefCell::new(value))), _t: PhantomData }
+}
+
+fn add_signal(value: Rc<RefCell<dyn Any>>) -> Id {
     rt(|rt| {
-        let id = rt.signals.insert(SignalSlot { value: Rc::new(RefCell::new(value)), subscribers: Vec::new() });
+        let id = rt.signals.insert(SignalSlot { value, subscribers: Vec::new() });
         let scope = rt.scope;
         if let Some(slot) = rt.scopes.get_mut(scope) {
             slot.signals.push(id);
         }
-        Signal { id, _t: PhantomData }
+        id
     })
+}
+
+/// A signal's value; with `track`, the running effect (if tracking) now depends on it.
+fn signal_cell(id: Id, track: bool) -> Rc<RefCell<dyn Any>> {
+    rt(|rt| {
+        let effect = if track && rt.tracking { rt.effect } else { None };
+        let Some(slot) = rt.signals.get_mut(id) else { panic!("Signal({}:{}) was used after its scope was disposed", id.index, id.generation) };
+        let cell = slot.value.clone();
+        if let Some(e) = effect {
+            if !slot.subscribers.contains(&e) {
+                slot.subscribers.push(e);
+            }
+            if let Some(effect) = rt.effects.get_mut(e)
+                && !effect.deps.contains(&id)
+            {
+                effect.deps.push(id);
+            }
+        }
+        cell
+    })
+}
+
+/// Marks dirty whatever read the signal.
+fn notify_signal(id: Id) {
+    rt(|rt| {
+        let subscribers = rt.signals.get(id).map(|s| s.subscribers.clone()).unwrap_or_default();
+        for e in subscribers {
+            if let Some(effect) = rt.effects.get(e) {
+                let key = (effect.order, e);
+                rt.dirty.insert(key);
+            }
+        }
+    });
 }
 
 impl<T: 'static> Signal<T> {
     fn cell(&self, track: bool) -> Rc<RefCell<dyn Any>> {
-        rt(|rt| {
-            let effect = if track && rt.tracking { rt.effect } else { None };
-            let Some(slot) = rt.signals.get_mut(self.id) else { panic!("{self:?} was used after its scope was disposed") };
-            let cell = slot.value.clone();
-            if let Some(e) = effect {
-                if !slot.subscribers.contains(&e) {
-                    slot.subscribers.push(e);
-                }
-                if let Some(effect) = rt.effects.get_mut(e)
-                    && !effect.deps.contains(&self.id)
-                {
-                    effect.deps.push(self.id);
-                }
-            }
-            cell
-        })
+        signal_cell(self.id, track)
     }
 
     /// Reads by reference; the running effect now depends on it.
@@ -384,15 +427,7 @@ impl<T: 'static> Signal<T> {
     }
 
     fn notify(&self) {
-        rt(|rt| {
-            let subscribers = rt.signals.get(self.id).map(|s| s.subscribers.clone()).unwrap_or_default();
-            for e in subscribers {
-                if let Some(effect) = rt.effects.get(e) {
-                    let key = (effect.order, e);
-                    rt.dirty.insert(key);
-                }
-            }
-        });
+        notify_signal(self.id);
     }
 
     pub fn is_alive(&self) -> bool {
@@ -432,12 +467,16 @@ impl<T: PartialEq + 'static> Signal<T> {
 /// Runs `f` now and again whenever a signal it read changes (after the next `flush`). Owned by
 /// the current scope.
 pub fn effect(f: impl FnMut() + 'static) {
+    add_effect(Rc::new(RefCell::new(f)));
+}
+
+fn add_effect(f: Callback) {
     let id = rt(|rt| {
         let owner = rt.scope;
         let inner = rt.scopes.insert(ScopeSlot { parent: Some(owner), ..ScopeSlot::default() });
         let order = rt.next_order;
         rt.next_order += 1;
-        let id = rt.effects.insert(EffectSlot { f: Rc::new(RefCell::new(f)), deps: Vec::new(), inner, order });
+        let id = rt.effects.insert(EffectSlot { f, deps: Vec::new(), inner, order });
         if let Some(slot) = rt.scopes.get_mut(owner) {
             slot.effects.push(id);
         }
@@ -462,19 +501,9 @@ fn run_effect(id: Id) {
     };
     // What the previous run made goes before this one makes anew.
     dispose_contents(inner);
-    let saved = rt(|rt| {
-        let saved = (rt.scope, rt.effect, rt.tracking);
-        rt.scope = inner;
-        rt.effect = Some(id);
-        rt.tracking = true;
-        saved
-    });
+    let saved = enter(inner, Some(id), true);
     (f.borrow_mut())();
-    rt(|rt| {
-        rt.scope = saved.0;
-        rt.effect = saved.1;
-        rt.tracking = saved.2;
-    });
+    leave(saved);
 }
 
 /// Reruns every effect a signal change marked, once each, in the order they were made, until
@@ -519,10 +548,10 @@ impl Timer {
     }
 }
 
-fn add_timer(f: impl FnMut() + 'static, deadline: Instant, every: Option<(Instant, Duration)>) -> Timer {
+fn add_timer(f: Callback, deadline: Instant, every: Option<(Instant, Duration)>) -> Timer {
     rt(|rt| {
         let owner = rt.scope;
-        let id = rt.timers.insert(TimerSlot { f: Rc::new(RefCell::new(f)), deadline, every, owner });
+        let id = rt.timers.insert(TimerSlot { f, deadline, every, owner });
         if let Some(slot) = rt.scopes.get_mut(owner) {
             slot.timers.push(id);
         }
@@ -534,12 +563,12 @@ fn add_timer(f: impl FnMut() + 'static, deadline: Instant, every: Option<(Instan
 /// runs no timers) are skipped, not caught up.
 pub fn interval(period: Duration, f: impl FnMut() + 'static) -> Timer {
     let start = Instant::now();
-    add_timer(f, start + period, Some((start, period)))
+    add_timer(Rc::new(RefCell::new(f)), start + period, Some((start, period)))
 }
 
 /// Calls `f` once, `delay` from now.
 pub fn timeout(delay: Duration, f: impl FnMut() + 'static) -> Timer {
-    add_timer(f, Instant::now() + delay, None)
+    add_timer(Rc::new(RefCell::new(f)), Instant::now() + delay, None)
 }
 
 /// The soonest deadline of any timer.
@@ -597,9 +626,13 @@ pub struct FrameTask(Id);
 /// A frame task, asleep: `f` runs once per frame (with the time the frame will be shown) after
 /// a `wake`, until it returns false.
 pub fn frame_task(f: impl FnMut(Instant) -> bool + 'static) -> FrameTask {
+    add_frame_task(Rc::new(RefCell::new(f)))
+}
+
+fn add_frame_task(f: TaskFn) -> FrameTask {
     rt(|rt| {
         let owner = rt.scope;
-        let id = rt.tasks.insert(TaskSlot { f: Rc::new(RefCell::new(f)), owner });
+        let id = rt.tasks.insert(TaskSlot { f, owner });
         if let Some(slot) = rt.scopes.get_mut(owner) {
             slot.tasks.push(id);
         }

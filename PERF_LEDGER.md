@@ -228,3 +228,29 @@ latency (headless KWin at 60 Hz, `tools/latency.sh`: keys through KWin's fake in
   keys 8 ms apart, median 14–19 ms against 38–39 ms waiting for callbacks
 idle: unchanged, 0 wake-ups still with a menu open; a focused field's blink 5.7 wake-ups/s
 
+
+## 20. Build time (2026-12-18, step 2)
+
+measured: each build into a fresh target dir (`cargo build --release --example gallery`, `cargo
+  test --no-run`), clean and after an edit to one function body in `ui/editing.rs`, on AC
+found: an edit rebuilt the release gallery in 20.7 s, 12.3 of them the 344-line example: its LLVM
+  IR was 574k lines, 80% of it zax's own generics instantiated in it. `Styled<V>::build` held the
+  whole modifier match, nine closures each making an effect, so all of it was compiled for each of
+  79 `Styled<...>` types (711 copies of `bind`, `effect`, `rt`, `try_with`); the event loop
+  (`run`), `Driver::new` and the reactive runtime's bodies were generic over their closures too
+change: those generics only erase their argument and call one non-generic body (same code, run
+  once more through a call); Taffy without grid, floats, calc, balanced wrapping and content sizes
+  (grid alone was 100k lines of the library's 558k, and content sizes were computed every pass
+  and never read); ash without its `Debug` for every Vulkan type; the SPIR-V kept in the
+  repository (byte-identical to what release builds embedded) so a build compiles no naga
+  (`--features shaders` compiles it after a WGSL change); dev builds: line tables only for
+  dependencies, split debug info
+result: release gallery after an edit 20.7 → 7.0 s (the example 12.3 → 0.7 s; its IR 574k → 36k
+  lines); clean 57.6 → 42.8 s. `cargo test` after an edit 2.9 → 1.5 s; clean 40.6 → 26.0 s.
+  `cargo build` after an edit 0.9 → 0.7 s; clean 30.1 → 21.9 s. The gallery binary 9.27 → 6.81 MB
+runtime (`heavy --bench`, interleaved, 6 rounds against the commit before): scroll, streaming and
+  appending the same (scroll 3 px median of medians 0.0355 ms both); opening 35–55 → 34–37 ms;
+  resident memory 32.8 → 28.8 MB
+left: the clean build's critical path is the font crates (read-fonts, skrifa, harfrust, swash),
+  then the library (about 5–8 s, its IR flat now); `wayland-protocols-plasma`, a dev-dependency
+  only `poke` uses, is 5 s of CPU off that path

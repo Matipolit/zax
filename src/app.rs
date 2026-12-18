@@ -76,6 +76,11 @@ struct Repeat {
 impl Driver {
     /// Builds the view, then flushes and lays it out.
     pub fn new<V: View>(scale: f32, size: (u32, u32), theme: Theme, build: impl FnOnce(&mut Cx) -> V) -> Driver {
+        Driver::new_erased(scale, size, theme, Box::new(|cx: &mut Cx| build(cx).build(cx)))
+    }
+
+    /// `new`, not generic: compiled once, not in every app.
+    fn new_erased(scale: f32, size: (u32, u32), theme: Theme, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Driver {
         let ts = theme.type_scale;
         let type_sizes = [ts.caption, ts.small, ts.body, ts.title, ts.heading].iter().map(|t| (t.size, t.line)).collect();
         let ui = Rc::new(RefCell::new(Ui::new(scale, size)));
@@ -90,8 +95,7 @@ impl Driver {
         scope.run(|| {
             // Until told otherwise, the window has the keyboard.
             ui.borrow_mut().set_window_active_signal(reactive::signal(true));
-            let view = build(&mut cx);
-            let root = view.build(&mut cx);
+            let root = build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
         let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None, type_sizes };
@@ -448,8 +452,26 @@ struct PopupWin {
     ready: bool,
 }
 
+/// A present mode's name as Vulkan spells it (ash's `Debug`, without compiling ash's `Debug` for
+/// every Vulkan type).
+fn present_mode_name(mode: ash::vk::PresentModeKHR) -> &'static str {
+    use ash::vk::PresentModeKHR as M;
+    match mode {
+        M::MAILBOX => "MAILBOX",
+        M::FIFO => "FIFO",
+        M::FIFO_RELAXED => "FIFO_RELAXED",
+        M::IMMEDIATE => "IMMEDIATE",
+        _ => "another present mode",
+    }
+}
+
 /// Opens a window showing what `build` makes, and runs until it's closed.
 pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Result<()> {
+    run_erased(options, Box::new(|cx: &mut Cx| build(cx).build(cx)))
+}
+
+/// `run`, not generic: the event loop is compiled once, not in every app.
+fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Result<()> {
     let mut win = Window::new(&options.title, &options.app_id)?;
     let mut logical = choose_size(win.state.configured_size, options.size);
     let mut scale = win.scale();
@@ -460,7 +482,7 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     let mut main = Painted::new(&gpu, target, physical(logical, scale))?;
     win.set_logical_size(logical.0, logical.1);
     let extent = main.target.extent;
-    let mut driver = Driver::new(scale, (extent.width, extent.height), options.theme, build);
+    let mut driver = Driver::new_erased(scale, (extent.width, extent.height), options.theme, build);
     // The keyboard comes with the compositor's enter.
     driver.keyboard_focus(false);
     let mut layers: HashMap<NodeId, Layer> = HashMap::new();
@@ -483,10 +505,10 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     let mut stats = Stats { enabled: std::env::var_os("ZAX_STATS").is_some(), ..Stats::default() };
     if stats.enabled {
         eprintln!(
-            "zax: {} on {}, {:?} with {} images, incremental present {}, {}x{} at scale {}",
+            "zax: {} on {}, {} with {} images, incremental present {}, {}x{} at scale {}",
             options.title,
             gpu.device_name,
-            main.target.present_mode,
+            present_mode_name(main.target.present_mode),
             main.target.image_count(),
             gpu.incremental_present,
             extent.width,
