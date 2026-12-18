@@ -309,6 +309,55 @@ impl View for IconView {
 
 pub struct Spinner;
 
+// Switch.
+
+pub struct Switch<K, V> {
+    key: Box<dyn Fn() -> K>,
+    build: Box<dyn Fn(K) -> V>,
+}
+
+/// A view made again whenever `key` gives something new: the old one, and all it made, goes.
+/// For a page per state (signed out, connected, settings), or a part whose shape follows data
+/// (a select whose options arrive later). Only `key` is watched: what `build` reads directly
+/// doesn't make it again (what the views it builds read, they follow themselves). Its box is a
+/// column holding the view; its modifiers size that box.
+pub fn switch<K, V>(key: impl Fn() -> K + 'static, build: impl Fn(K) -> V + 'static) -> Switch<K, V>
+where
+    K: PartialEq + Clone + 'static,
+    V: View + 'static,
+{
+    Switch { key: Box::new(key), build: Box::new(build) }
+}
+
+impl<K, V> View for Switch<K, V>
+where
+    K: PartialEq + Clone + 'static,
+    V: View + 'static,
+{
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let holder = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
+        let owner = Scope::current();
+        let mut cx = cx.fork();
+        let (key, build) = (self.key, self.build);
+        let mut shown: Option<(K, Scope, NodeId)> = None;
+        reactive::effect(move || {
+            let k = key();
+            if shown.as_ref().is_some_and(|(old, _, _)| *old == k) {
+                return;
+            }
+            if let Some((_, scope, node)) = shown.take() {
+                scope.dispose();
+                cx.ui.borrow_mut().remove(node);
+            }
+            let scope = owner.child();
+            let node = scope.run(|| reactive::untrack(|| build(k.clone()).build(&mut cx)));
+            cx.ui.borrow_mut().set_children(holder, &[node]);
+            shown = Some((k, scope, node));
+        });
+        holder
+    }
+}
+
 // Strokes.
 
 pub struct Strokes {

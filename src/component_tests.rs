@@ -2728,3 +2728,45 @@ fn new_points_repaint_the_box_and_nothing_else() {
     d.update();
     assert!(segments(&d).is_empty());
 }
+
+// Switch: a view rebuilt when its key changes.
+
+#[test]
+fn a_switch_rebuilds_its_view_when_its_key_changes_and_only_then() {
+    let builds = Rc::new(Cell::new(0));
+    let b = builds.clone();
+    let looks = Rc::new(Cell::new(0));
+    let l = looks.clone();
+    let (mut page, mut other) = (None, None);
+    let mut d = button_driver(|cx| {
+        let p = cx.signal(10u32);
+        let o = cx.signal(0u32);
+        page = Some(p);
+        other = Some(o);
+        let looked = l.clone();
+        crate::AnyView::new(crate::switch(move || {
+            looked.set(looked.get() + 1);
+            p.get() / 10
+        }, move |k: u32| {
+            b.set(b.get() + 1);
+            // Read while building: not a reason to build again.
+            let _ = o.get();
+            text(format!("page {k}"))
+        }))
+    });
+    let (page, other) = (page.unwrap(), other.unwrap());
+    assert!(d.ui.borrow().find_text("page 1").is_some());
+    let count = d.ui.borrow().node_count();
+    let looked = looks.get();
+    other.set(5);
+    d.update();
+    assert_eq!(looks.get(), looked, "what building read isn't watched");
+    page.set(11);
+    d.update();
+    assert_eq!(builds.get(), 1, "the same key, nothing built");
+    page.set(20);
+    d.update();
+    assert_eq!(builds.get(), 2);
+    assert!(d.ui.borrow().find_text("page 2").is_some() && d.ui.borrow().find_text("page 1").is_none());
+    assert_eq!(d.ui.borrow().node_count(), count, "the old view's nodes are gone");
+}
