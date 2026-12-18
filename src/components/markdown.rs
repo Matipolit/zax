@@ -497,7 +497,11 @@ pub struct Markdown {
     size: Option<TypeSize>,
     on_link: Option<LinkFn>,
     code_link: Option<CodeLink>,
+    highlight: Option<Highlight>,
 }
+
+/// What colours a code block: its code and language in, its spans out (none: plain).
+type Highlight = Rc<dyn Fn(&str, &str) -> Vec<Span>>;
 
 type LinkFn = Rc<RefCell<dyn FnMut(&str)>>;
 type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
@@ -507,7 +511,7 @@ type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
 /// One text per paragraph or list item, selectable within it. A new source changes only the
 /// blocks that changed: text streaming in sets their texts, and a new item builds that item.
 pub fn markdown(source: impl IntoProp<String>) -> Markdown {
-    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None }
+    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None, highlight: None }
 }
 
 impl Markdown {
@@ -520,6 +524,13 @@ impl Markdown {
     /// Runs `f` with a link's target when one is clicked.
     pub fn on_link(mut self, f: impl FnMut(&str) + 'static) -> Markdown {
         self.on_link = Some(Rc::new(RefCell::new(f)));
+        self
+    }
+
+    /// Colours its code blocks with what `hook` makes of a block's code and language (spans
+    /// covering the whole code; none leaves it plain).
+    pub fn highlight(mut self, hook: impl Fn(&str, &str) -> Vec<Span> + 'static) -> Markdown {
+        self.highlight = Some(Rc::new(hook));
         self
     }
 
@@ -536,12 +547,13 @@ struct Look {
     theme: Rc<Theme>,
     size: TypeSize,
     on_link: Option<LinkFn>,
+    highlight: Option<Highlight>,
 }
 
 impl View for Markdown {
     fn build(self, cx: &mut Cx) -> NodeId {
         let theme = cx.theme.clone();
-        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link };
+        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link, highlight: self.highlight };
         let column = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::M) }, ..Style::default() });
         let owner = Scope::current();
         let code_link = self.code_link;
@@ -636,7 +648,12 @@ fn build_block(cx: &mut Cx, block: &Md, scope: Scope, look: &Look) -> (NodeId, B
         Md::Rule => (separator().build(cx), BuiltKind::Rule),
         Md::Code { lang, text } => {
             let s = reactive::signal(text.clone());
-            (code_block(move || s.get()).lang(lang.clone()).build(cx), BuiltKind::Code(lang.clone(), s))
+            let mut block = code_block(move || s.get()).lang(lang.clone());
+            if let Some(hook) = look.highlight.clone() {
+                let lang = lang.clone();
+                block = block.spans(move || s.with(|code| hook(code, &lang)));
+            }
+            (block.build(cx), BuiltKind::Code(lang.clone(), s))
         }
         Md::Table(t) => build_table(cx, t, look),
     }

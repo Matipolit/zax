@@ -96,13 +96,13 @@ fn main() {
     caret (`suggestion(label)` with `.detail()`, `.insert()`), in a popup beside that word; Up and
     Down, Enter or Tab, Escape, or a click, and the field keeps its focus.
 - **Blocks** (`GALLERY_PART=6` and `7`):
-  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`): paragraphs, headings,
+  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`, `.highlight()`): paragraphs, headings,
     lists and task lists, quotes, rules, fences, inline styles and links; tables (a column per
     column, as wide as its widest cell, scrolling sideways when wider than the block; the head
     bold on `sunken`, every other row tinted).
     One text per paragraph or item; a new source changes only the blocks that changed (a reply
     streaming sets their texts; a list growing an item builds that item alone).
-  - `code_block(code)` (`.lang()`, `.spans()`, `.tints()`, `.wrap()`): a copy button whose icon
+  - `code_block(code)` (`.lang()`, `.spans()`, none showing it plain, `.tints()`, `.wrap()`): a copy button whose icon
     turns to a check for 1.5 s; the code selectable, scrolling sideways unless wrapped.
   - `disclosure(header, body)` (`.open()`): its body built on first open, growing to its height.
   - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;

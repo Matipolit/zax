@@ -186,7 +186,7 @@ impl CodeBlock {
     }
 
     /// The code as coloured spans (highlighted), instead of plain; they are set in monospace.
-    /// Their text is the code's.
+    /// Their text is the code's; none shows the code plain.
     pub fn spans(mut self, spans: impl IntoProp<Vec<Span>>) -> CodeBlock {
         self.spans = Some(spans.into_prop());
         self
@@ -242,8 +242,14 @@ impl View for CodeBlock {
         let spans: Rc<dyn Fn() -> Vec<Span>> = match self.spans {
             Some(p) => {
                 let given = reader(p);
+                let code = code.clone();
                 Rc::new(move || {
-                    let mut spans: Vec<Span> = given().into_iter().map(set).collect();
+                    // No spans (a language the colouring doesn't know): the code, plain.
+                    let given = given();
+                    if given.is_empty() {
+                        return vec![set(span(shown(code())))];
+                    }
+                    let mut spans: Vec<Span> = given.into_iter().map(set).collect();
                     if let Some(last) = spans.last_mut() {
                         last.text = shown(std::mem::take(&mut last.text));
                     }
