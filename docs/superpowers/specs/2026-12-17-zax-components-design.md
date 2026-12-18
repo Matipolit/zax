@@ -2,8 +2,10 @@
 
 Status: approved (2026-12-17). Steps 0 (the heavy scene), 1 (values and foundations 1–6), 2
 (foundations 7–10: keyboard, editing, clipboard, popups), 3 (the basic components), 4 (the
-universal blocks) and 5 (the general chat parts) are done; Kapelle's own rows are next, in the
-Kapelle project.
+universal blocks) and 5 (the general chat parts) are done; step 6, Kapelle's own rows and
+composites, is built in the Kapelle project (`crates/app/src/zwin`, `kapelle --zax`, 2026-12-18),
+with what it found zax lacking brought back here (tables, `ScrollControl`, highlighting hooks,
+absolute views placed in their parent, empty lines' height).
 
 Revised 2026-12-18: zax holds only universal components. What is Kapelle's own (its chat rows:
 the message stripe, tool rows, question and approval cards, queued rows; and the composites: the

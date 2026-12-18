@@ -8,8 +8,8 @@ on this laptop (Iris Xe, KDE Plasma, Mesa). Its priorities, in strict order:
 3. **Heavy content at high frame rates**, unless it costs power or latency.
 
 Where it isn't clear which way a choice goes, measured package power decides. No accessibility,
-no other platforms, no backward compatibility. Its first real user is meant to be Kapelle's
-window.
+no other platforms, no backward compatibility. Its first real user is Kapelle's window
+(`kapelle --zax`).
 
 ## Running
 
