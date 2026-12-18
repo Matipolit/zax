@@ -8,6 +8,8 @@
 //!   GALLERY_PART=3 cargo run --release --example gallery    # the keyboard section alone
 //!   GALLERY_PART=4 cargo run --release --example gallery    # the components' first half (5: second)
 //!   GALLERY_PART=6 cargo run --release --example gallery    # Markdown (7: code, panels, disclosures)
+//!   GALLERY_PART=8 cargo run --release --example gallery    # chat parts: a pick list, a selection
+//!                                                            # across messages, suggestions
 //!   GALLERY_POPUP=1 ...                                      # with part 3 or 4: its menu open at start
 //!   GALLERY_FOCUS=1 ...                                      # the field focused at start
 //!
@@ -16,7 +18,7 @@
 
 use zax::style::{BLOCK_SYMBOL, CODE, EMPHASIS, HEADING_SHIFT, STRONG, SYMBOL, StyleRun};
 use zax::taffy::{FlexWrap, Style};
-use zax::{AnyView, Color, CursorShape, Cx, Icon, LineTint, MenuItem, Options, PanelPart, Status, Theme, Tone, View, ViewExt, badge, banner, button, chip, code_block, column, disclosure, markdown, panel, editor, elapsed, icon, icon_button, item, radius, rich, row, scroll, segmented, select, selectable, separator, space, span, state_mark, text, text_area, text_input, toggle};
+use zax::{AnyView, Color, Rows, Signal, Suggestions, for_rows, pick_list, suggestion, CursorShape, Cx, Icon, LineTint, MenuItem, Options, PanelPart, Status, Theme, Tone, View, ViewExt, badge, banner, button, chip, code_block, column, disclosure, markdown, panel, editor, elapsed, icon, icon_button, item, radius, rich, row, scroll, segmented, select, selectable, separator, space, span, state_mark, text, text_area, text_input, toggle};
 
 fn section<V: View + 'static>(theme: &Theme, title: &str, body: V) -> impl View + use<V> {
     column((rich(vec![span(title).weight(600)]).size(theme.type_scale.title), body)).gap(space::M).align_start()
@@ -447,6 +449,54 @@ fn blocks(cx: &mut Cx, half: u8) -> impl View + use<> {
     column(shown).gap(space::XL).align_start()
 }
 
+const MESSAGES: [&str; 4] = [
+    "Can you make dragging after a **double-click** go word by word?",
+    "Yes. A drag after a double press now goes by whole words, and after a triple press by whole lines. The change is in `edit_drag`:\n\n```rust\nSome((held, true)) => caret::whole(held, caret::word_at(b, lx, ly)),\n```",
+    "Does it work across paragraphs too?",
+    "It does, inside a selection group. Drag from here into the message above, or press Ctrl+A in any of them:\n\n- the parts are copied a blank line apart\n- rows far from the view are copied too",
+];
+
+const COMMANDS: [(&str, &str); 5] = [("clear", "start a new thread"), ("compact", "summarize the thread so far"), ("config", "open the settings"), ("help", "what the commands do"), ("model", "pick another model")];
+
+/// Kapelle's `/` commands: while the caret is in a first word that starts with a slash, those
+/// that begin with what follows it.
+fn slash_commands(text: &str, caret: usize) -> Option<Suggestions> {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    if !text.starts_with('/') || caret < 1 || caret > end {
+        return None;
+    }
+    let query = &text[1..end];
+    let items = COMMANDS.iter().filter(|(c, _)| c.starts_with(query)).map(|(c, d)| suggestion(format!("/{c}")).detail(*d).insert(format!("/{c} "))).collect();
+    Some(Suggestions { range: 0..end, items })
+}
+
+/// What a chat is made of, from the general parts: threads to pick from, messages one selection
+/// runs across (a drag held past the top or bottom scrolls), a list that grows an item at a time,
+/// and a field that suggests `/` commands.
+fn chat_parts(cx: &mut Cx) -> impl View + use<> {
+    let theme = cx.theme().clone();
+    let threads = Rows::new(["Word-by-word selection", "Universal blocks", "Compile times", "Scrolling physics", "Subsurfaces", "Power budget"].map(String::from));
+    let selected: Signal<Option<String>> = cx.signal(Some("Word-by-word selection".into()));
+    let sidebar = pick_list(threads, selected, |t: &String| t.clone(), |t: Signal<String>| text(move || t.get())).width(240.0);
+    let messages = Rows::new(MESSAGES.map(String::from));
+    let chat = scroll(for_rows(messages, |m: Signal<String>| markdown(move || m.get()).on_link(|t| eprintln!("gallery: link to {t}"))).gap(space::L).padding(space::M))
+        .selection_group()
+        .width(560.0)
+        .height(360.0)
+        .background(theme.sunken)
+        .radius(radius::LARGE);
+    let added = cx.signal(0u32);
+    let grow = button("Add a list item").small().on_click(move || {
+        let n = added.get_untracked() + 1;
+        added.set(n);
+        let last = messages.len() - 1;
+        messages.update(last, |m| m.push_str(&format!("\n- item {n}, built alone")));
+    });
+    let draft = cx.signal(String::new());
+    let composer = text_area().value(draft).placeholder("Write a message; / for commands").suggest(slash_commands).width(560.0);
+    row((sidebar, column((chat, row((grow,)), composer)).gap(space::M).align_start())).gap(space::XL).align_start()
+}
+
 fn gallery(cx: &mut Cx) -> impl View + use<> {
     let theme = cx.theme().clone();
     let mode = if theme.dark { "dark" } else { "light" };
@@ -466,6 +516,8 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
     } else if part == "6" || part == "7" {
         let half = if part == "6" { 1 } else { 2 };
         vec![AnyView::new(header), AnyView::new(section(&theme, "Blocks", blocks(cx, half)))]
+    } else if part == "8" {
+        vec![AnyView::new(header), AnyView::new(section(&theme, "Chat parts", chat_parts(cx)))]
     } else if part == "4" || part == "5" {
         let half = if part == "4" { 1 } else { 2 };
         vec![AnyView::new(header), AnyView::new(section(&theme, "Components", components(cx, half)))]
@@ -482,6 +534,7 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
             AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx))),
             AnyView::new(section(&theme, "Components", components(cx, 0))),
             AnyView::new(section(&theme, "Blocks", blocks(cx, 0))),
+            AnyView::new(section(&theme, "Chat parts", chat_parts(cx))),
         ]
     };
     scroll(
