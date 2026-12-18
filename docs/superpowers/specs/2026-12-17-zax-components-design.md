@@ -2,7 +2,13 @@
 
 Status: approved (2026-12-17). Steps 0 (the heavy scene), 1 (values and foundations 1–6), 2
 (foundations 7–10: keyboard, editing, clipboard, popups) and 3 (the basic components) are done;
-step 4 (chat blocks) is next.
+step 4 (the universal blocks) is next.
+
+Revised 2026-12-18: zax holds only universal components. What is Kapelle's own (its chat rows:
+the message stripe, tool rows, question and approval cards, queued rows; and the composites: the
+composer, the model picker, the sidebar) moves to the Kapelle project that will use zax, built
+there from zax's parts; there is no such repository yet. What that work finds zax lacks in general
+comes back to zax.
 
 ## Intent
 
@@ -201,30 +207,32 @@ modifiers. Every component reads its values from the theme.
 | `text_input()` and `text_area()` with `.placeholder`, `.max_lines(n)` | field on `sunken`, border becomes `accent` on focus; area grows with its text up to `max_lines`, then scrolls | border colour eases; area height follows its lines with `standard` |
 | `selectable(text)` | read-only text the user can select and copy | none |
 
-### Chat blocks
+### Blocks (universal; step 4)
 
 | Component | Shows | Moves |
 |---|---|---|
-| `message(speaker, content)` | a stripe left of the content: `text_faint` for the user, `accent` for the agent | none |
-| `work_panel(rows)` | the agent's work on `sunken`, corners rounded only at the panel's ends, text a step smaller and dimmer | none |
+| `.stripe(color)` on any view | a bar down its left side (a quote's, a speaker's) | none |
+| `panel(children)`, and `.panel_part(part)` for a panel spread over list rows | children on `sunken`, its corners rounded only at the panel's ends (`.corners(...)`: a radius per corner) | none |
 | `disclosure(header, body)` | a row with a chevron; the body is built on first open | chevron turns 90° and the body grows from 0 to its height, clipped (`standard`); closing reverses |
-| `tool_row(icon, title, detail, counts, state)` | the ToolRow line: icon, title (monospace for commands), detail, +added/−removed, state mark | hover tint eases; opening as `disclosure` |
 | `markdown(text)` | the Markdown source of one top-level block (Kapelle's core already splits a message into blocks: `kapelle_core::markdown::blocks`): a paragraph, heading, list, quote or rule, with inline code, bold, italic, strikethrough, task-list boxes and links; selectable within each paragraph or list item | none (streamed text just grows) |
 | `code_block(code, lang)` | monospace on `sunken`, a header with the language and a copy button; optional per-line tints (diff added/removed) and coloured spans | the copy button shows a check for 1.5 s after copying, cross-faded |
+
+### Kapelle's own (in the Kapelle project, from zax's parts)
+
+| Component | Shows | Moves |
+|---|---|---|
+| `message(speaker, content)` | a `.stripe` left of the content: `text_faint` for the user, `accent` for the agent | none |
+| `work_panel(rows)` | the agent's work as a `panel` over its rows, text a step smaller and dimmer | none |
+| `tool_row(icon, title, detail, counts, state)` | the ToolRow line: icon, title (monospace for commands), detail, +added/−removed, state mark | hover tint eases; opening as `disclosure` |
 | `question_card(questions)` | each question with its choices as buttons (single or multiple choice) and a field for another answer; after answering, the answers | choices' selected state eases; the card's height eases when it changes to answers |
 | `approval_card(text, actions)` | what wants to run and Allow / Deny buttons; then the outcome | outcome replaces buttons with a cross-fade |
 | `queued_row(text)` | a message waiting to be sent, dimmed, with edit and remove | appears with `gentle` |
-
-### Composite
-
-| Component | Shows | Moves |
-|---|---|---|
 | `composer(…)` | a `text_area` on a raised card with a soft shadow; chips for attachments above the text; below: the model `select`, option `select`s, permission `segmented` or `select`, and the send button (accent circle with arrow-up; a stop square while the agent runs). Enter sends, Shift+Enter breaks the line. A `/` at the start opens a command popup filtered as you type | card height eases as the text grows; send button eases between enabled, disabled and stop |
 | `model_picker(…)` | provider, model and option selects in a row, as Kapelle's ModelPicker | as `select` |
 | `sidebar(sections)` | sections (Working, then projects) with headers; thread rows with title, state mark and elapsed; a selected row; hover tints | the selection highlight slides from the old row to the new (`standard`); hover tints ease |
 
-These are compositions of the parts above and live in zax next to them. Their data comes in as
-signals and closures; nothing in zax knows Kapelle's protocol.
+These are compositions of zax's parts and live in the Kapelle project, not in zax. Their data
+comes in as signals and closures; nothing in zax knows Kapelle's protocol.
 
 ### Markdown in zax, and what stays in Kapelle
 
@@ -274,9 +282,10 @@ Each step ends with tests, the gallery updated and screenshots taken, and is pla
 2. Foundations 7–10 (keyboard, editing and selection with the styling hook, clipboard, popups).
    Done; a key reshapes the whole draft (1 ms for 2 KB, 9.4 ms for 20 KB on an E-core), so a
    layout per paragraph is left for large drafts.
-3. Basic components.
-4. Chat blocks.
-5. Composite components.
+3. Basic components. Done.
+4. The universal blocks: stripes, panels (with per-corner radii), disclosures, Markdown, code
+   blocks.
+5. (In the Kapelle project, once it exists:) Kapelle's chat rows and composites.
 
 ## How it is checked
 
