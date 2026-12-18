@@ -781,6 +781,33 @@ fn a_following_list_of_switched_code_rows_filled_after_it_opened_shows_its_last_
 }
 
 #[test]
+fn a_scroll_control_says_when_it_is_near_the_end_and_takes_it_back_there() {
+    let mut control = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..500).map(row_text));
+        let c = crate::ScrollControl::new();
+        control = Some(c.clone());
+        scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0)).follow_end().control(c).grow(1.0)
+    });
+    damage(&mut d);
+    let c = control.unwrap();
+    assert!(c.near_end().get_untracked(), "it opens at its end");
+    d.pointer_move(100.0, 100.0);
+    d.scroll(-90.0);
+    damage(&mut d);
+    assert!(c.near_end().get_untracked(), "less than half its height up: still near");
+    d.scroll(-500.0);
+    damage(&mut d);
+    assert!(!c.near_end().get_untracked(), "further up: not near");
+    assert!(c.to_end());
+    damage(&mut d);
+    assert!(c.near_end().get_untracked(), "taken back to its end");
+    let ui = d.ui.borrow();
+    let last = ui.bounds(ui.find_text(&row_text(499)).unwrap());
+    assert!((last.y + last.h - 200.0).abs() < 0.01, "the last row ends at the bottom: {last:?}");
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);

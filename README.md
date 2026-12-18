@@ -149,6 +149,9 @@ fn main() {
   - **`.follow_end()`** opens at the end and stays there as the content grows, while the view
     rests there: a chat being written. Scrolling away stops following; back at the end it starts
     again.
+  - **`.control(ScrollControl::new())`** drives it from a handler (`to_end()`, `to_start()`,
+    `to_y(y)`) and says whether it is within half its height of its end (`near_end()`, a signal
+    set only when that changes): a chat's "newest" button.
   - **Nesting**, as browsers do it (`src/ui/scrolling.rs`): a touchpad gesture attaches each
     axis, at its first push that way, to the innermost area under the pointer that can still move
     in that direction. It stays with that area until the fingers lift. An inner list at its end

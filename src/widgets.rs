@@ -57,6 +57,54 @@ pub struct Scroll<V> {
     content: V,
     axes: Axes,
     follow_end: bool,
+    control: Option<ScrollControl>,
+}
+
+/// Drives a scroll area from outside, and says where it is: made with `ScrollControl::new()`,
+/// given to `scroll(…).control(c)`, then used from handlers (a "newest" button).
+#[derive(Clone)]
+pub struct ScrollControl {
+    area: Rc<RefCell<Option<(NodeId, std::rc::Weak<RefCell<crate::ui::Ui>>)>>>,
+    near_end: Signal<bool>,
+}
+
+impl ScrollControl {
+    /// One for a scroll area not built yet; its signal is owned by the current scope.
+    pub fn new() -> ScrollControl {
+        ScrollControl { area: Rc::default(), near_end: reactive::signal(true) }
+    }
+
+    fn with(&self, f: impl FnOnce(&mut crate::ui::Ui, NodeId) -> bool) -> bool {
+        let Some((id, ui)) = self.area.borrow().as_ref().and_then(|(id, ui)| Some((*id, ui.upgrade()?))) else { return false };
+        let moved = f(&mut ui.borrow_mut(), id);
+        moved
+    }
+
+    /// Whether the area is within half its height of its end (true until it is built).
+    pub fn near_end(&self) -> Signal<bool> {
+        self.near_end
+    }
+
+    /// Jumps to the end: following its end, it follows again.
+    pub fn to_end(&self) -> bool {
+        self.with(|ui, id| ui.scroll_to_end(id))
+    }
+
+    pub fn to_start(&self) -> bool {
+        self.with(|ui, id| ui.scroll_to_start(id))
+    }
+
+    /// Jumps so that its content's `y` (logical, from the content's top) is at the top of what
+    /// shows.
+    pub fn to_y(&self, y: f32) -> bool {
+        self.with(|ui, id| ui.scroll_to_y(id, y))
+    }
+}
+
+impl Default for ScrollControl {
+    fn default() -> ScrollControl {
+        ScrollControl::new()
+    }
 }
 
 /// Shows `content` clipped to its own box, scrolled up and down by the wheel, the touchpad or
@@ -64,7 +112,7 @@ pub struct Scroll<V> {
 /// and has nothing to scroll. Scrolling moves the content without laying anything out again, and
 /// damages only this box. Scroll areas nest: see `ui::scrolling` for which one a gesture moves.
 pub fn scroll<V: View>(content: V) -> Scroll<V> {
-    Scroll { content, axes: Axes::VERTICAL, follow_end: false }
+    Scroll { content, axes: Axes::VERTICAL, follow_end: false, control: None }
 }
 
 impl<V> Scroll<V> {
@@ -86,6 +134,12 @@ impl<V> Scroll<V> {
         self.follow_end = true;
         self
     }
+
+    /// Lets `control` drive it and say where it is.
+    pub fn control(mut self, control: ScrollControl) -> Scroll<V> {
+        self.control = Some(control);
+        self
+    }
 }
 
 impl<V: View> View for Scroll<V> {
@@ -96,6 +150,10 @@ impl<V: View> View for Scroll<V> {
         cx.ui.borrow_mut().set_children(id, &[content]);
         if self.follow_end {
             cx.ui.borrow_mut().set_follow_end(id, true);
+        }
+        if let Some(control) = self.control {
+            *control.area.borrow_mut() = Some((id, Rc::downgrade(&cx.ui)));
+            cx.ui.borrow_mut().set_near_end_signal(id, control.near_end);
         }
         id
     }

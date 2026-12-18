@@ -71,6 +71,10 @@ pub(super) struct ScrollState {
     pinned: bool,
     /// The offsets its content was last placed or painted at: where what it holds was on screen.
     pub(super) shown: (f32, f32),
+    /// Told whether it is within half its height of its end (`ScrollControl::near_end`).
+    pub(super) near_end: Option<crate::reactive::Signal<bool>>,
+    /// Its own height, from the last layout pass.
+    viewport: f32,
 }
 
 impl ScrollState {
@@ -110,6 +114,20 @@ impl ScrollState {
         if follow && s.unattended() {
             let to_end = s.max() - s.position();
             s.jump(to_end);
+        }
+        self.viewport = size.1;
+        self.tell_near_end();
+    }
+
+    /// Tells its `near_end` signal, if it has one, whether it is within half its height of its end:
+    /// set only when that changes.
+    fn tell_near_end(&self) {
+        if let Some(near) = self.near_end {
+            let s = self.scroller(Axis::Y);
+            let now = s.max() - s.position() <= self.viewport / 2.0;
+            if near.is_alive() && near.get_untracked() != now {
+                near.set(now);
+            }
         }
     }
 
@@ -247,6 +265,38 @@ impl Ui {
         id
     }
 
+    /// Tells `into` whether it is within half its height of its end.
+    pub fn set_near_end_signal(&mut self, id: NodeId, into: crate::reactive::Signal<bool>) {
+        if let Some(state) = self.state_mut(id) {
+            state.near_end = Some(into);
+            state.tell_near_end();
+        }
+    }
+
+    /// Jumps to its end (and, following its end, follows it again); a motion under way stops.
+    pub fn scroll_to_end(&mut self, id: NodeId) -> bool {
+        let Some(state) = self.state(id) else { return false };
+        let s = state.scroller(Axis::Y);
+        let d = s.max() - s.position();
+        self.scroll_axis_by(id, Axis::Y, d)
+    }
+
+    /// Jumps to its start.
+    pub fn scroll_to_start(&mut self, id: NodeId) -> bool {
+        let Some(state) = self.state(id) else { return false };
+        let d = -state.scroller(Axis::Y).position();
+        self.scroll_axis_by(id, Axis::Y, d)
+    }
+
+    /// Jumps so that its content's `y` (logical, from the content's top) is at the top of what
+    /// shows, as far as the content goes.
+    pub fn scroll_to_y(&mut self, id: NodeId, y: f32) -> bool {
+        let Some(state) = self.state(id) else { return false };
+        let s = state.scroller(Axis::Y);
+        let d = y.clamp(0.0, s.max().max(0.0)) - s.position();
+        self.scroll_axis_by(id, Axis::Y, d)
+    }
+
     /// Keeps it at its end as its content grows, while it is there; it starts there.
     pub fn set_follow_end(&mut self, id: NodeId, on: bool) {
         if let Some(state) = self.state_mut(id) {
@@ -322,6 +372,7 @@ impl Ui {
         if let Some(state) = self.state_mut(id) {
             state.update_pinned();
             state.shown = state.offset();
+            state.tell_near_end();
         }
         // Rows of a list in it may come near the view.
         self.bands_dirty = !self.lists.is_empty();
