@@ -420,6 +420,11 @@ pub struct Ui {
     group_dirty: bool,
     /// A held selection scrolling its area (`scrolling.rs`).
     edge: Option<scrolling::EdgeScroll>,
+    /// How many times a group's members were found by walking its tree (for tests).
+    group_walks: Cell<u32>,
+    /// Counts additions and removals of nodes (a group's members found are good until it moves).
+    tree_gen: u64,
+    members_cache: RefCell<groups::MembersCache>,
 }
 
 impl Ui {
@@ -475,6 +480,9 @@ impl Ui {
             group: None,
             group_dirty: false,
             edge: None,
+            group_walks: Cell::new(0),
+            tree_gen: 0,
+            members_cache: RefCell::new(None),
         };
         ui.size_window();
         ui
@@ -843,7 +851,8 @@ impl Ui {
             }
         }
         self.node_mut(parent).children.splice(range, new.iter().copied());
-        self.group_dirty |= self.group.is_some();
+        self.tree_gen += 1;
+        self.group_dirty |= self.in_selection_group(parent);
         let shown = self.node(parent).shown;
         for &c in new {
             let node = self.node_mut(c);
@@ -864,6 +873,8 @@ impl Ui {
             return;
         }
         self.damage_sub_now(id);
+        self.tree_gen += 1;
+        self.group_dirty |= self.in_selection_group(id);
         if let Some(p) = self.node(id).parent
             && self.is_alive(p)
         {
@@ -879,7 +890,6 @@ impl Ui {
         self.remove_subtree(id);
         self.layout_dirty = true;
         self.layers_dirty = true;
-        self.group_dirty |= self.group.is_some();
     }
 
     fn remove_subtree(&mut self, id: NodeId) {
@@ -1464,7 +1474,7 @@ impl Ui {
                     t.want_ghosts = true;
                 }
             }
-            self.group_dirty |= self.group.is_some();
+            self.group_dirty |= self.in_selection_group(id);
             self.layout_changed(id);
         }
     }
@@ -2276,8 +2286,6 @@ impl Ui {
         }
     }
 
-    /// `s` is told its size, logical, after each layout pass that gives it a new one (and the
-    /// first).
     /// `s` is told its box within its parent's, logical, after each layout pass that moves or
     /// sizes it (and the first).
     pub fn set_place_watch(&mut self, id: NodeId, s: Signal<LRect>) {
@@ -2288,6 +2296,8 @@ impl Ui {
         }
     }
 
+    /// `s` is told its size, logical, after each layout pass that gives it a new one (and the
+    /// first).
     pub fn set_measure(&mut self, id: NodeId, s: Signal<(f32, f32)>) {
         self.node_mut(id).measure = Some(s);
         if self.node(id).placed {
@@ -2423,6 +2433,7 @@ impl Ui {
 
     pub fn pointer_leave(&mut self) {
         self.leave_bar();
+        self.edge = None;
         self.set_watched(&[]);
         self.set_hovered(None);
         self.set_hovered_link(None);
@@ -2582,6 +2593,8 @@ impl Ui {
             return None;
         }
         let pressed = self.pressed.take();
+        // A held selection stops scrolling its area, whatever became of its text.
+        self.edge = None;
         for s in pressed.and_then(|n| self.get(n)).map_or(&[][..], |n| &n.pressed) {
             s.set(false);
         }

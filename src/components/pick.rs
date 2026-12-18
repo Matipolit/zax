@@ -2,7 +2,8 @@
 //! and gives the list the focus; then Up and Down (Home and End) move the selection. The pointer
 //! tints the row under it (`quick`). One highlight stands behind the selected row and slides to
 //! the next one chosen (`standard`); a row that moves (one above it grew) takes it along at once.
-//! The first selection shows at once, and none hides it.
+//! The first selection shows at once, and none hides it, as does a key no row has. A row selected
+//! far from the view (not laid out) takes the highlight at once when it comes near.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,13 +37,16 @@ where
     PickList { rows, selected, key: Rc::new(key), view: Rc::new(move |row| AnyView::new(view(row))) }
 }
 
-/// What every row shares: where the highlight goes (the selected row's box in the list), the row
-/// it was last at, and whether it is to slide there (another row was chosen) or jump.
+/// A row as the list knows it: its node, whether it is the selected one (reading the selection
+/// and its value), and its box in the list.
+type Entry = (NodeId, Rc<dyn Fn() -> bool>, Signal<LRect>);
+
+/// What every row shares: the rows there are (and a count bumped as they come and go), and the
+/// list's node.
 #[derive(Clone)]
 struct Shared {
-    target: Signal<Option<LRect>>,
-    at: Rc<Cell<Option<NodeId>>>,
-    slide: Rc<Cell<bool>>,
+    rows: Rc<RefCell<Vec<Entry>>>,
+    changed: Signal<u32>,
     list: Signal<Option<NodeId>>,
 }
 
@@ -52,7 +56,7 @@ where
     K: PartialEq + Clone + 'static,
 {
     fn build(self, cx: &mut Cx) -> NodeId {
-        let shared = Shared { target: reactive::signal(None), at: Rc::new(Cell::new(None)), slide: Rc::new(Cell::new(false)), list: reactive::signal(None) };
+        let shared = Shared { rows: Default::default(), changed: reactive::signal(0), list: reactive::signal(None) };
         let (selected, key, view, rows) = (self.selected, self.key, self.view, self.rows);
         let row_view = {
             let (shared, key) = (shared.clone(), key.clone());
@@ -84,17 +88,7 @@ where
             };
             selected.set(Some(rows.row(to).with_untracked(|r| key(r))));
         };
-        let container = frame(cx, list, &shared, Rc::new(step));
-        // Nothing selected: no highlight.
-        let target = shared.target;
-        let at = shared.at.clone();
-        reactive::effect(move || {
-            if selected.with(Option::is_none) {
-                at.set(None);
-                target.set(None);
-            }
-        });
-        container
+        frame(cx, list, &shared, Rc::new(step))
     }
 }
 
@@ -116,10 +110,39 @@ fn frame(cx: &mut Cx, list: NodeId, shared: &Shared, step: Rc<dyn Fn(isize)>) ->
         (container, highlight)
     };
     shared.list.set(Some(list));
-    let target = shared.target;
-    let slide = shared.slide.clone();
+    // Where the highlight is: the selected row's box, if it has one (a row far from the view has
+    // none until it comes near); the row it was last on; and whether it is to slide there.
+    let target: Signal<Option<LRect>> = reactive::signal(None);
+    let toward = reactive::signal(0.0f32);
+    let last: Rc<Cell<Option<NodeId>>> = Default::default();
+    let slide = Rc::new(Cell::new(false));
+    let (rows, changed) = (shared.rows.clone(), shared.changed);
+    {
+        let slide = slide.clone();
+        reactive::effect(move || {
+            changed.get();
+            let found = rows.borrow().iter().find(|(_, mine, _)| mine()).map(|&(row, _, place)| (row, place));
+            // A row is never less than 32 tall: none is a row not placed yet.
+            let at = found.map(|(row, place)| (row, place.get())).filter(|(_, r)| r.h > 0.0);
+            match at {
+                Some((row, r)) => {
+                    // Another row chosen while the highlight shows: it slides; else it is there
+                    // at once (its first showing, or its row moved).
+                    let showing = target.get_untracked().is_some();
+                    slide.set(showing && last.get().is_some_and(|l| l != row));
+                    last.set(Some(row));
+                    toward.set(r.y);
+                    target.set(Some(r));
+                }
+                None => {
+                    last.set(None);
+                    target.set(None);
+                }
+            }
+        });
+    }
     let standard = theme.motion.standard;
-    let y = motion::animated_by(Prop::Dyn(Rc::new(move || target.get().map_or(0.0, |r| r.y))), move |_| if slide.replace(false) { standard } else { Transition::None });
+    let y = motion::animated_by(Prop::Dyn(Rc::new(move || toward.get())), move |_| if slide.replace(false) { standard } else { Transition::None });
     let ui = cx.ui.clone();
     reactive::effect(move || {
         let t = target.get();
@@ -192,33 +215,14 @@ impl View for PickRow {
             }
         });
         tint(cx, row, hover, &theme);
-        // Selected, it tells the highlight where it is: sliding there from another row, else at
-        // once (its first place, or it moved).
-        let Shared { target, at, slide, .. } = self.shared;
-        let mine = self.mine;
-        let at_cleanup = at.clone();
-        reactive::effect(move || {
-            if !mine() {
-                return;
-            }
-            // Not placed yet (a row is never less than 32 tall).
-            let r = place.get();
-            if r.h <= 0.0 {
-                return;
-            }
-            let before = at.replace(Some(row));
-            if before.is_some_and(|b| b != row) {
-                slide.set(true);
-            }
-            target.set(Some(r));
-        });
-        // Gone while selected: the highlight goes too.
+        // The list knows it while it lives.
+        let Shared { rows, changed, .. } = self.shared;
+        rows.borrow_mut().push((row, self.mine, place));
+        changed.update(|c| *c = c.wrapping_add(1));
         reactive::on_cleanup(move || {
-            if at_cleanup.get() == Some(row) {
-                at_cleanup.set(None);
-                if target.is_alive() {
-                    target.set(None);
-                }
+            rows.borrow_mut().retain(|(r, _, _)| *r != row);
+            if changed.is_alive() {
+                changed.update(|c| *c = c.wrapping_add(1));
             }
         });
         row

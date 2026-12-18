@@ -2327,3 +2327,200 @@ fn a_long_line_with_spaces_scrolls_sideways_too() {
     let t = d.ui.borrow().bounds(node(&d, &long));
     assert!(t.h < 30.0, "in Markdown too: {t:?}");
 }
+
+// Step 5 final review: findings, each first as a failing test.
+
+#[test]
+fn a_replacement_off_a_character_boundary_doesnt_panic() {
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| {
+        let v = cx.signal("aé".to_owned());
+        sig = Some(v);
+        column((crate::text_input().value(v).autofocus(true),)).padding(20.0)
+    });
+    d.update();
+    let text = d.ui.borrow().focused().unwrap();
+    d.ui.borrow_mut().edit_replace(text, 2..3, "x");
+    d.update();
+    assert_eq!(sig.unwrap().get_untracked(), "ax", "both ends moved down to a character's start");
+}
+
+#[test]
+fn a_source_is_given_its_caret_on_a_character_boundary() {
+    let seen = Rc::new(Cell::new(true));
+    let s = seen.clone();
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        let source = move |t: &str, c: usize| {
+            s.set(s.get() && t.is_char_boundary(c));
+            None
+        };
+        column((crate::text_input().value(v).suggest(source).autofocus(true),)).padding(20.0)
+    });
+    d.update();
+    type_text(&mut d, "abc");
+    sig.unwrap().set("éé".into());
+    d.update();
+    assert!(seen.get(), "the caret, kept from \"abc\", is past é's first byte");
+}
+
+#[test]
+fn edge_scrolling_stops_at_the_release_even_if_the_pressed_text_is_gone() {
+    let (mut d, rows) = group_rows(500);
+    let from = at_byte(&d, &row_text(0), 2);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, 340.0);
+    d.update();
+    rows.remove(0);
+    d.update();
+    d.release();
+    d.update();
+    assert!(!d.animating(), "nothing scrolls on");
+}
+
+#[test]
+fn a_group_selection_keeps_going_when_its_end_text_is_built_anew() {
+    let mut sig = None;
+    let mut d = button_driver(|cx| {
+        let s = cx.signal("intro text\n\nsecond part".to_owned());
+        sig = Some(s);
+        crate::AnyView::new(markdown(s).width(400.0).selection_group())
+    });
+    let (from, to) = (at_byte(&d, "intro text", 6), at_byte(&d, "second part", 3));
+    drag(&mut d, from, to);
+    sig.unwrap().set("intro text\n\n- second part".into());
+    d.update();
+    assert_eq!(selection(&d, "intro text"), Some(6..10), "still selected from where it began");
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert!(d.take_copy().is_some_and(|c| c.starts_with("text\n\n")), "and copied across");
+}
+
+#[test]
+fn a_drag_in_a_long_group_doesnt_walk_the_tree_for_each_motion() {
+    let (mut d, _) = group_rows(1000);
+    let from = at_byte(&d, &row_text(0), 2);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    let to = at_byte(&d, &row_text(3), 2);
+    d.pointer_move(to.0, to.1);
+    let walks = d.ui.borrow().group_walks();
+    for i in 0..20 {
+        d.pointer_move(to.0 + i as f32, to.1);
+    }
+    assert_eq!(d.ui.borrow().group_walks(), walks, "the members are kept between motions");
+    d.release();
+}
+
+#[test]
+fn the_highlight_hides_for_a_key_no_row_has() {
+    let (mut d, _, sel) = pick_driver(4);
+    click(&mut d, "thread 1");
+    sel.set(Some("gone".into()));
+    d.update();
+    assert_eq!(highlight(&d), None);
+}
+
+#[test]
+fn a_row_selected_far_from_the_view_takes_the_highlight_at_once_when_it_comes() {
+    let (mut sel, mut d) = (None, None);
+    let dr = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let r = crate::Rows::new((0..300).map(|i| format!("thread {i}")));
+        let s = cx.signal(None::<String>);
+        sel = Some(s);
+        crate::scroll(pick_list(r, s, |t: &String| t.clone(), |t: Signal<String>| text(move || t.get())))
+    });
+    d.replace(dr);
+    let mut d = d.unwrap();
+    d.update();
+    click(&mut d, "thread 0");
+    run_for(&mut d, Instant::now(), 800);
+    press_key(&mut d, KeyEvent::key(Key::End));
+    assert_eq!(sel.unwrap().get_untracked().as_deref(), Some("thread 299"));
+    let soft = Theme::default().accent_soft;
+    let lit = |d: &Driver| instances(d, crate::Rect::new(0, 0, 400, 300)).into_iter().find(|i| i.color == soft).map(|i| (i.rect[1], i.rect[3]));
+    assert_eq!(lit(&d), None, "not left on the row before");
+    d.pointer_move(200.0, 150.0);
+    d.scroll(20000.0);
+    d.update();
+    assert_eq!(lit(&d), Some(row_box(&d, "thread 299")), "there when it comes, no slide");
+}
+
+#[test]
+fn suggestions_that_stay_the_same_build_nothing_as_you_type() {
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |_| {
+        let source = |t: &str, c: usize| t.starts_with('/').then(|| Suggestions { range: 0..c, items: vec![suggestion("/one"), suggestion("/two")] });
+        column((crate::text_input().suggest(source).autofocus(true),)).padding(20.0)
+    });
+    d.update();
+    type_text(&mut d, "/");
+    let shaped = d.ui.borrow().text.shaped;
+    type_text(&mut d, "a");
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 1, "the field's text alone");
+}
+
+#[test]
+fn edge_scrolling_resumes_a_frame_at_a_time() {
+    let (mut d, rows) = group_rows(40);
+    let area = d.ui.borrow().root().unwrap();
+    d.pointer_move(200.0, 150.0);
+    d.scroll(5000.0);
+    d.update();
+    let label = (0..40).rev().map(row_text).find(|t| d.ui.borrow().find_text(t).is_some_and(|n| d.ui.borrow().bounds(n).y < 250.0)).unwrap();
+    let from = at_byte(&d, &label, 2);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, 340.0);
+    d.update();
+    // Its end, estimated from the jump, is made good as the last rows are laid out; then it stalls.
+    let start = Instant::now();
+    for k in 1..=20 {
+        d.animate(start + Duration::from_millis(16 * k));
+        d.update();
+    }
+    assert!(!d.ui.borrow().animating(), "at the end: stalled");
+    for i in 0..10 {
+        rows.push(format!("new row {i}"));
+    }
+    d.update();
+    let before = d.ui.borrow().scroll_offset(area);
+    d.pointer_move(from.0, 340.0);
+    d.animate(start + Duration::from_millis(2400));
+    d.update();
+    let step = d.ui.borrow().scroll_offset(area) - before;
+    assert!(step > 0.0 && step <= 21.0, "one frame's step, not a jump: {step}");
+    d.release();
+}
+
+#[test]
+fn dragging_in_a_one_line_field_doesnt_scroll_the_page() {
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| {
+        let v = cx.signal("some words in a field".to_owned());
+        crate::scroll(column((crate::text_input().value(v), column(Vec::<crate::AnyView>::new()).height(2000.0))).padding(20.0))
+    });
+    d.update();
+    let from = at_byte(&d, "some words in a field", 3);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, 320.0);
+    d.update();
+    assert!(!d.ui.borrow().animating(), "nothing scrolls (the border's ease aside)");
+    d.release();
+}
+
+#[test]
+fn edge_scrolling_stops_when_the_held_text_goes_without_a_release() {
+    let (mut d, rows) = group_rows(500);
+    let from = at_byte(&d, &row_text(0), 2);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, 340.0);
+    d.update();
+    rows.remove(0);
+    d.update();
+    d.animate(Instant::now() + Duration::from_millis(16));
+    d.update();
+    assert!(!d.ui.borrow().animating(), "no release came, but nothing is held to follow");
+}

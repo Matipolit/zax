@@ -10,6 +10,9 @@
 //! whole wherever it is, laid out or not: copying takes what is far from the view too. Copying
 //! joins the members' parts a blank line apart.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use super::caret::{self, Pos, Sel};
 use super::editing::EditMode;
 use super::{Kind, NodeId, Ui};
@@ -30,7 +33,21 @@ pub(super) struct GroupSel {
     at: usize,
     /// The members it last drew a part in.
     marked: Vec<NodeId>,
+    /// Where its ends were among the members when last drawn: an end whose text is built anew
+    /// (a paragraph streaming into a list) goes to the member now there.
+    anchor_i: usize,
+    focus_i: usize,
 }
+
+/// A group's members in order, and each one's place among them.
+#[derive(Debug, Default)]
+pub(super) struct Members {
+    list: Vec<NodeId>,
+    index: HashMap<NodeId, usize>,
+}
+
+/// The members last found: of which group, as the tree was at which change, and them.
+pub(super) type MembersCache = Option<(NodeId, u64, Rc<Members>)>;
 
 /// Where a point falls in a group: on a member's text (a point in its layout), or before or
 /// after one (over a gap).
@@ -41,6 +58,11 @@ enum Place {
 }
 
 impl Ui {
+    /// How many times a group's members were found by walking its tree.
+    pub fn group_walks(&self) -> u32 {
+        self.group_walks.get()
+    }
+
     /// Makes `id` a selection group: a selection can run across the texts under it.
     pub fn set_selection_group(&mut self, id: NodeId, on: bool) {
         self.node_mut(id).group = on;
@@ -65,8 +87,24 @@ impl Ui {
     }
 
     /// A group's members, in order: its read-only selectable texts, not those of a group
-    /// inside it.
-    fn members(&self, group: NodeId) -> Vec<NodeId> {
+    /// inside it. Found again only when nodes were added or removed since they were last found:
+    /// a drag's motions reuse them.
+    fn members(&self, group: NodeId) -> Rc<Members> {
+        if let Some((g, at, m)) = &*self.members_cache.borrow()
+            && *g == group
+            && *at == self.tree_gen
+        {
+            return m.clone();
+        }
+        let list = self.walk_members(group);
+        let index = list.iter().enumerate().map(|(i, &m)| (m, i)).collect();
+        let m = Rc::new(Members { list, index });
+        *self.members_cache.borrow_mut() = Some((group, self.tree_gen, m.clone()));
+        m
+    }
+
+    fn walk_members(&self, group: NodeId) -> Vec<NodeId> {
+        self.group_walks.set(self.group_walks.get() + 1);
         let mut out = Vec::new();
         let mut stack: Vec<NodeId> = self.node(group).children.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
@@ -91,12 +129,32 @@ impl Ui {
         }
     }
 
-    /// The group selection, if its ends are still there; one whose ends are gone is dropped.
+    /// The group selection, if its group is still there. An end whose text went (built anew in
+    /// its place) goes to the member now where it was, its place in it kept within its text;
+    /// with no members left, the selection goes.
     fn live_group(&mut self) -> Option<&GroupSel> {
         let g = self.group.as_deref()?;
-        if !self.is_alive(g.anchor) || !self.is_alive(g.focus) || !self.is_alive(g.group) {
+        let (group, anchor, focus) = (g.group, g.anchor, g.focus);
+        if !self.is_alive(group) {
             self.clear_group(false);
             return None;
+        }
+        if !self.is_alive(anchor) || !self.is_alive(focus) {
+            let members = self.members(group);
+            let Some(last) = members.list.len().checked_sub(1) else {
+                self.clear_group(false);
+                return None;
+            };
+            let g = self.group.as_deref().unwrap();
+            let anchor = if self.is_alive(anchor) { anchor } else { members.list[g.anchor_i.min(last)] };
+            let focus = if self.is_alive(focus) { focus } else { members.list[g.focus_i.min(last)] };
+            let (la, lf) = (self.text_len(anchor), self.text_len(focus));
+            let g = self.group.as_deref_mut().unwrap();
+            g.anchor = anchor;
+            g.focus = focus;
+            g.lo = g.lo.min(la);
+            g.hi = g.hi.min(la);
+            g.at = g.at.min(lf);
         }
         self.group.as_deref()
     }
@@ -125,7 +183,7 @@ impl Ui {
             None => (selection.anchor.at, selection.anchor.at, None),
         };
         let marked = self.group.take().map(|g| g.marked).unwrap_or_default();
-        self.group = Some(Box::new(GroupSel { group, anchor: id, lo, hi, unit, focus: id, at: selection.focus.at, marked }));
+        self.group = Some(Box::new(GroupSel { group, anchor: id, lo, hi, unit, focus: id, at: selection.focus.at, marked, anchor_i: 0, focus_i: 0 }));
         self.apply_group();
     }
 
@@ -136,7 +194,7 @@ impl Ui {
         let (group, anchor, lo, hi, unit) = (g.group, g.anchor, g.lo, g.hi, g.unit);
         let Some((target, place)) = self.place_in_group(group, x, y) else { return true };
         let members = self.members(group);
-        let index = |m: NodeId| members.iter().position(|&x| x == m);
+        let index = |m: NodeId| members.index.get(&m).copied();
         let (Some(ia), Some(it)) = (index(anchor), index(target)) else { return true };
         let len = self.text_len(target);
         // Where the end goes in the target: by letters, or to the edge of the word or line
@@ -182,7 +240,7 @@ impl Ui {
         }
         let mut above = None;
         let mut first = None;
-        for m in self.members(group) {
+        for &m in &self.members(group).list {
             if !self.node(m).placed || !self.node(m).shown {
                 continue;
             }
@@ -209,7 +267,7 @@ impl Ui {
         let Some(g) = self.group.as_deref() else { return };
         let (group, anchor, focus) = (g.group, g.anchor, g.focus);
         let members = self.members(group);
-        let index = |m: NodeId| members.iter().position(|&x| x == m);
+        let index = |m: NodeId| members.index.get(&m).copied();
         let (Some(ia), Some(ifo)) = (index(anchor), index(focus)) else {
             self.clear_group(false);
             return;
@@ -225,7 +283,7 @@ impl Ui {
         } else {
             let forward = ifo > ia;
             let (first, last) = if forward { (ia, ifo) } else { (ifo, ia) };
-            for (i, &m) in members.iter().enumerate().take(last + 1).skip(first) {
+            for (i, &m) in members.list.iter().enumerate().take(last + 1).skip(first) {
                 let len = self.text_len(m);
                 let sel = if i == ia {
                     if forward { Sel { anchor: start(lo), focus: Pos::at(la), h: None } } else { Sel { anchor: Pos::at(hi), focus: start(0), h: None } }
@@ -251,19 +309,24 @@ impl Ui {
             }
         }
         for &(m, sel) in &parts {
+            // Only those whose part changed: after Ctrl+A in a long chat, a token streamed in
+            // touches one.
+            let e = self.edit_state(m).unwrap();
+            if e.grouped && e.selection.range() == sel.range() {
+                continue;
+            }
             let sel = match self.block_of(m) {
                 Some(b) => Sel { anchor: caret::snap(b, sel.anchor), focus: caret::snap(b, sel.focus), h: None },
                 None => sel,
             };
             let e = self.edit_state_mut(m).unwrap();
-            let changed = e.selection != sel || !e.grouped;
             e.selection = sel;
             e.grouped = true;
-            if changed {
-                self.refresh_marks(m);
-            }
+            self.refresh_marks(m);
         }
-        self.group.as_deref_mut().unwrap().marked = parts.into_iter().map(|(m, _)| m).collect();
+        let g = self.group.as_deref_mut().unwrap();
+        g.marked = parts.into_iter().map(|(m, _)| m).collect();
+        (g.anchor_i, g.focus_i) = (ia, ifo);
     }
 
     /// A member no longer shows a part of the group selection; `collapse`: nor has one.
@@ -308,10 +371,10 @@ impl Ui {
     pub(super) fn group_select_all(&mut self, id: NodeId) -> bool {
         let Some(group) = self.group_of(id) else { return false };
         let members = self.members(group);
-        let (Some(&first), Some(&last)) = (members.first(), members.last()) else { return false };
+        let (Some(&first), Some(&last)) = (members.list.first(), members.list.last()) else { return false };
         let marked = self.group.take().map(|g| g.marked).unwrap_or_default();
         let at = self.text_len(last);
-        self.group = Some(Box::new(GroupSel { group, anchor: first, lo: 0, hi: 0, unit: None, focus: last, at, marked }));
+        self.group = Some(Box::new(GroupSel { group, anchor: first, lo: 0, hi: 0, unit: None, focus: last, at, marked, anchor_i: 0, focus_i: 0 }));
         self.apply_group();
         true
     }
@@ -322,6 +385,19 @@ impl Ui {
         if self.live_group().is_some() {
             self.apply_group();
         }
+    }
+
+    /// Whether `id` is the selection's group or under it: a change there may change the selection.
+    pub(super) fn in_selection_group(&self, id: NodeId) -> bool {
+        let Some(group) = self.group.as_deref().map(|g| g.group) else { return false };
+        let mut at = Some(id);
+        while let Some(n) = at.filter(|&n| self.is_alive(n)) {
+            if n == group {
+                return true;
+            }
+            at = self.node(n).parent;
+        }
+        false
     }
 
     /// The focus moves to `to`: a group selection it isn't in goes.

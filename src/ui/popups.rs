@@ -271,14 +271,14 @@ impl Ui {
         self.popup(id).is_none_or(|p| p.dismissed)
     }
 
-    /// A press outside the menus open (in the window, or in another popup): they close, and the
-    /// press is theirs. Returns whether any did.
     /// Whether the pointer is in a popup that doesn't take the keyboard (a field's suggestions):
     /// a press there on what takes no focus leaves the focus where it is.
     pub(super) fn pointer_in_keyless_popup(&self) -> bool {
         self.pointer_popup().and_then(|p| self.popup(p)).is_some_and(|p| !p.spec.grab)
     }
 
+    /// A press outside the menus open (in the window, or in another popup): they close, and the
+    /// press is theirs. Returns whether any did.
     pub(super) fn press_outside_menus(&mut self) -> bool {
         let inside = self.pointer_popup();
         let menus: Vec<NodeId> = self.popup_ids.iter().copied().filter(|&id| Some(id) != inside && self.popup(id).is_some_and(|p| p.spec.grab && !p.dismissed)).collect();

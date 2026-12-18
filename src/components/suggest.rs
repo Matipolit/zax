@@ -72,7 +72,7 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
     let offered: Signal<Option<Suggestions>> = reactive::signal(None);
     let dismissed = reactive::signal(false);
     reactive::effect(move || {
-        let now = if focus.get() { value.with(|t| source(t, caret.get().min(t.len()))) } else { None };
+        let now = if focus.get() { value.with(|t| source(t, t.floor_char_boundary(caret.get()))) } else { None };
         let now = now.filter(|s| !s.items.is_empty()).map(|mut s| {
             s.items.truncate(MOST);
             s
@@ -91,10 +91,17 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
             start.set(r);
         }
     });
-    let highlight = reactive::signal(0usize);
-    // Other suggestions: the first is highlighted again.
+    // The suggestions alone (the word they replace changes with each key; they may not): the
+    // rows are built again only when these change, and the first is highlighted again.
+    let items: Signal<Vec<Suggestion>> = reactive::signal(Vec::new());
     reactive::effect(move || {
-        offered.with(|o| o.as_ref().map(|s| s.items.len()));
+        if let Some(now) = offered.with(|o| o.as_ref().map(|s| s.items.clone())) {
+            items.set(now);
+        }
+    });
+    let highlight = reactive::signal(0usize);
+    reactive::effect(move || {
+        items.with(|_| ());
         highlight.set(0);
     });
     let ui = cx.ui.clone();
@@ -125,12 +132,13 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
         Side::Above => Popup::above(),
         _ => Popup::below(),
     };
-    let content = Rc::new(move |cx: &mut Cx| build_list(cx, offered, highlight, take.clone()));
+    let content = Rc::new(move |cx: &mut Cx| build_list(cx, items, highlight, take.clone()));
     attach_popup(cx, text, open, spec.align_start().at_text(start), content);
 }
 
-/// The popup's list: a row per suggestion offered, built again when they change.
-fn build_list(cx: &mut Cx, offered: Signal<Option<Suggestions>>, highlight: Signal<usize>, take: Rc<dyn Fn(usize)>) -> NodeId {
+/// The popup's list: a row per suggestion, built again when they change (and kept while it
+/// fades out).
+fn build_list(cx: &mut Cx, items: Signal<Vec<Suggestion>>, highlight: Signal<usize>, take: Rc<dyn Fn(usize)>) -> NodeId {
     let theme = cx.theme.clone();
     let list = cx.ui.borrow_mut().new_box(
         BoxStyle::default(),
@@ -145,8 +153,7 @@ fn build_list(cx: &mut Cx, offered: Signal<Option<Suggestions>>, highlight: Sign
     let mut built: Option<Scope> = None;
     let mut cx = cx.fork();
     reactive::effect(move || {
-        // Nothing offered: it is closing, and keeps what it showed while it fades.
-        let Some(items) = offered.with(|o| o.as_ref().map(|s| s.items.clone())) else { return };
+        let items = items.get();
         if let Some(old) = built.take() {
             old.dispose();
         }

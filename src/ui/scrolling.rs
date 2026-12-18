@@ -631,7 +631,9 @@ impl Ui {
     /// The pointer is at `x`, `y` with a selection in `id` held: past its area's top or bottom,
     /// the area is to scroll; inside, it stops.
     pub(super) fn edge_scroll_at(&mut self, id: NodeId, x: f32, y: f32) {
-        let Some((area, shows)) = self.vertical_area(id) else {
+        // A one-line field has no lines to bring into view: the area around it stays.
+        let one_line = self.edit_state(id).is_some_and(|e| e.mode == super::EditMode::Edit { multiline: false });
+        let Some((area, shows)) = self.vertical_area(id).filter(|_| !one_line) else {
             self.edge = None;
             return;
         };
@@ -653,7 +655,8 @@ impl Ui {
     /// over what came into view.
     pub(super) fn tick_edge(&mut self, now: Instant) {
         let Some(e) = self.edge.filter(|e| !e.stalled) else { return };
-        if !self.is_alive(e.area) {
+        let held = self.pressed.is_some_and(|p| self.is_alive(p) && self.edit_state(p).is_some_and(|s| s.dragging));
+        if !self.is_alive(e.area) || !held {
             self.edge = None;
             return;
         }
@@ -661,7 +664,8 @@ impl Ui {
         let step = (e.out / 2.0).clamp(-EDGE_STEP, EDGE_STEP) * ms / 16.0;
         let moved = self.scroll_axis_by(e.area, Axis::Y, step);
         if let Some(edge) = self.edge.as_mut() {
-            edge.last = Some(now);
+            // Stalled, it starts again a frame at a time, not by all the time it waited.
+            edge.last = moved.then_some(now);
             edge.stalled = !moved;
         }
         if moved {

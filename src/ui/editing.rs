@@ -33,7 +33,7 @@ pub(super) struct EditState {
     pub(super) under: Vec<Instance>,
     pub(super) over: Vec<Instance>,
     /// A press on it is held: moving the pointer extends the selection.
-    dragging: bool,
+    pub(super) dragging: bool,
     /// What a double or triple press chose (and whether it was a word): a drag goes on from it
     /// by whole words or lines.
     held: Option<(Sel, bool)>,
@@ -205,7 +205,6 @@ impl Ui {
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = false;
         }
-        self.edge = None;
     }
 
     /// A key, for the focused text if it is selectable or editable. Returns whether it used it.
@@ -437,11 +436,12 @@ impl Ui {
     /// Replaces `range` of an editor's text (bytes, at character boundaries) with `insert`, the
     /// caret after it, as if typed: its value is told.
     pub fn edit_replace(&mut self, id: NodeId, range: Range<usize>, insert: &str) {
-        let len = match &self.node(id).kind {
-            Kind::Text(t) if t.edit.is_some() => t.text.len(),
+        let range = match &self.node(id).kind {
+            // Within the text, each end moved down to a character's start: the range comes from
+            // outside (a source of suggestions, perhaps reading a text already changed).
+            Kind::Text(t) if t.edit.is_some() => t.text.floor_char_boundary(range.start)..t.text.floor_char_boundary(range.end),
             _ => return,
         };
-        let range = range.start.min(len)..range.end.min(len);
         if range.start <= range.end {
             self.apply_edit(id, range, insert);
         }
