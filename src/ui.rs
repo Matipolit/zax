@@ -2126,6 +2126,11 @@ impl Ui {
         }
     }
 
+    /// Its scale about its centre.
+    pub fn scale_of(&self, id: NodeId) -> f32 {
+        self.node(id).scale
+    }
+
     /// Its opacity, 0 to 1.
     pub fn opacity_of(&self, id: NodeId) -> f32 {
         self.node(id).opacity

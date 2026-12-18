@@ -2,9 +2,11 @@
 //! theme (see the components design in `docs/superpowers/specs`).
 
 mod buttons;
+mod chips;
 pub(crate) mod tooltip;
 
 pub use buttons::{Button, IconButton, button, icon_button};
+pub use chips::{Badge, Chip, Separator, badge, chip, separator};
 
 use crate::theme::Theme;
 use crate::ui::Color;

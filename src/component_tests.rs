@@ -308,3 +308,71 @@ fn a_tooltips_view_removed_during_the_delay_opens_nothing() {
     assert_eq!(d.next_deadline(), None);
 }
 
+
+// Chips, badges, separators.
+
+use crate::components::{Tone, badge, chip, separator};
+
+#[test]
+fn a_chip_appears_and_settles() {
+    let mut d = button_driver(|_| crate::AnyView::new(chip("notes.md")));
+    let c = parent_of(&d, "notes.md");
+    assert!(d.ui.borrow().opacity_of(c) < 0.5, "it starts faint");
+    assert!(d.ui.borrow().scale_of(c) < 1.0, "and small");
+    settle(&mut d, Instant::now());
+    assert_eq!((d.ui.borrow().opacity_of(c), d.ui.borrow().scale_of(c)), (1.0, 1.0));
+    assert!(!d.animating());
+}
+
+#[test]
+fn a_chips_remove_button_calls_on_remove() {
+    let removed = Rc::new(Cell::new(0));
+    let r = removed.clone();
+    let mut d = button_driver(move |_| crate::AnyView::new(chip("notes.md").on_remove(move || r.set(r.get() + 1))));
+    settle(&mut d, Instant::now());
+    let c = parent_of(&d, "notes.md");
+    let x = *d.ui.borrow().children(c).last().unwrap();
+    let b = d.ui.borrow().bounds(x);
+    assert_eq!((b.w, b.h), (20.0, 20.0), "a 20 px remove button");
+    d.pointer_move(b.x + b.w / 2.0, b.y + b.h / 2.0);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(removed.get(), 1);
+    click(&mut d, "notes.md");
+    assert_eq!(removed.get(), 1, "the label isn't the remove button");
+}
+
+#[test]
+fn a_badges_tone_colours_its_text_and_background() {
+    let d = button_driver(|_| crate::AnyView::new(badge("3 new").tone(Tone::Positive)));
+    let t = Theme::default();
+    assert_eq!(background(&d, parent_of(&d, "3 new")), Some(Tone::Positive.soft(&t)));
+    assert!(glyph_colors(&d, node(&d, "3 new")).iter().all(|c| *c == t.positive));
+}
+
+#[test]
+fn a_dot_badge_is_8_px() {
+    let d = button_driver(|_| crate::AnyView::new(crate::row((badge("").tone(Tone::Negative).dot(), text("beside")))));
+    let row = d.ui.borrow().parent(node(&d, "beside")).unwrap();
+    let dot = d.ui.borrow().children(row)[0];
+    let b = d.ui.borrow().bounds(dot);
+    assert_eq!((b.w, b.h), (8.0, 8.0));
+    assert_eq!(background(&d, dot), Some(Theme::default().negative));
+}
+
+#[test]
+fn a_separator_is_a_hairline_across_its_column_or_row() {
+    let d = button_driver(|_| {
+        crate::AnyView::new(column((text("above"), separator(), crate::row((text("left"), separator().vertical(), text("right"))).height(40.0))).width(200.0).align_start())
+    });
+    let col = d.ui.borrow().parent(node(&d, "above")).unwrap();
+    let rule = d.ui.borrow().children(col)[1];
+    let b = d.ui.borrow().bounds(rule);
+    assert_eq!((b.w, b.h), (200.0, 1.0), "across its column, though the column aligns its children at the start");
+    let row = d.ui.borrow().parent(node(&d, "left")).unwrap();
+    let rule = d.ui.borrow().children(row)[1];
+    let b = d.ui.borrow().bounds(rule);
+    assert_eq!((b.w, b.h), (1.0, 40.0), "down its row");
+    assert_eq!(background(&d, rule), Some(Theme::default().border));
+}

@@ -84,7 +84,7 @@ impl Button {
 
 impl View for Button {
     fn build(self, cx: &mut Cx) -> NodeId {
-        build_button(cx, Look { kind: self.kind, small: self.small, square: false }, self.icon, Some(self.label), self.enabled)
+        build_button(cx, Look::labelled(self.kind, self.small), self.icon, Some(self.label), self.enabled)
     }
 }
 
@@ -116,15 +116,36 @@ impl IconButton {
 
 impl View for IconButton {
     fn build(self, cx: &mut Cx) -> NodeId {
-        build_button(cx, Look { kind: Kind::Ghost, small: self.small, square: true }, Some(self.icon), None, self.enabled)
+        build_button(cx, Look::square(self.small), Some(self.icon), None, self.enabled)
     }
 }
 
 #[derive(Clone, Copy)]
 struct Look {
     kind: Kind,
-    small: bool,
+    height: f32,
     square: bool,
+    small_text: bool,
+    icon: f32,
+    radius: f32,
+}
+
+impl Look {
+    fn labelled(kind: Kind, small: bool) -> Look {
+        Look { kind, height: if small { 28.0 } else { 36.0 }, square: false, small_text: small, icon: 16.0, radius: radius::MEDIUM }
+    }
+
+    fn square(small: bool) -> Look {
+        Look { kind: Kind::Ghost, height: if small { 28.0 } else { 36.0 }, square: true, small_text: false, icon: if small { 16.0 } else { 20.0 }, radius: radius::MEDIUM }
+    }
+}
+
+/// A 20 px round ghost button with an `X`: a chip's remove.
+pub(crate) fn remove_button(cx: &mut Cx, on_remove: crate::ui::Handler) -> NodeId {
+    let look = Look { kind: Kind::Ghost, height: 20.0, square: true, small_text: false, icon: 12.0, radius: radius::FULL };
+    let id = build_button(cx, look, Some(Icon::X), None, Prop::Const(true));
+    cx.ui.borrow_mut().set_on_click(id, on_remove, reactive::Scope::current());
+    id
 }
 
 /// Its background, its label's colour, and whether it has a hairline. A ghost's background is
@@ -147,8 +168,8 @@ fn colours(theme: &Theme, kind: Kind) -> (Color, Color, bool) {
 fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop<String>>, enabled: Prop<bool>) -> NodeId {
     let theme = cx.theme.clone();
     let (base, fg, hairline) = colours(&theme, look.kind);
-    let h = if look.small { 28.0 } else { 36.0 };
-    let pad = if look.square { 0.0 } else if look.small { space::M } else { space::L };
+    let h = look.height;
+    let pad = if look.square { 0.0 } else if look.small_text { space::M } else { space::L };
     let side = LengthPercentageAuto::length(h);
     let style = Style {
         flex_direction: FlexDirection::Row,
@@ -162,14 +183,13 @@ fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop
         ..Style::default()
     };
     let border = if hairline { 1.0 } else { 0.0 };
-    let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(base), border, border_color: theme.border, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
+    let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(base), border, border_color: theme.border, radius: look.radius, ..BoxStyle::default() }, style);
     let mut children = Vec::new();
     if let Some(glyph) = glyph {
-        let size = if look.square && !look.small { 20.0 } else { 16.0 };
-        children.push(icon(glyph).size(size).color(fg).build(cx));
+        children.push(icon(glyph).size(look.icon).color(fg).build(cx));
     }
     if let Some(label) = label {
-        let size = if look.small { theme.type_scale.small.size } else { theme.type_scale.body.size };
+        let size = if look.small_text { theme.type_scale.small.size } else { theme.type_scale.body.size };
         children.push(text_of(label).size(size).color(fg).build(cx));
     }
     let (hover, pressed, on) = (reactive::signal(false), reactive::signal(false), reactive::signal(true));
