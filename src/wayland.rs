@@ -252,6 +252,10 @@ impl Window {
     /// Maps it again: the first commit with no buffer, and its configure waited for; the next
     /// frame shows it.
     pub fn remap(&mut self) -> Result<()> {
+        // A configure sent before the unmap reached the compositor (a resize, a focus change)
+        // isn't the answer to this commit: take what is on its way first.
+        self.queue.roundtrip(&mut self.state)?;
+        self.state.configured = false;
         self.surface.commit();
         while !self.state.configured {
             self.queue.blocking_dispatch(&mut self.state)?;
@@ -481,6 +485,9 @@ impl Window {
                     Err(rustix::io::Errno::INTR) => 0,
                     Err(e) => return Err(e),
                 };
+                if !fds[1].revents().is_empty() {
+                    crate::mail::clear_wake();
+                }
                 Ok((ready, fds[0].revents(), fds.get(2).map(|f| f.revents())))
             })?;
             if ready > 0 && !wayland.is_empty() {

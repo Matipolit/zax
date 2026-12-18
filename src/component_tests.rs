@@ -2821,3 +2821,42 @@ fn an_elided_text_that_changes_is_cut_again() {
     let right = d.ui.borrow().text_glyphs(id).iter().map(|g| g.rect[2]).fold(0.0f32, f32::max);
     assert!(right <= 150.5, "cut to its box again: {right}");
 }
+
+// Review of the lifecycle branch: findings, first as failing tests.
+
+#[test]
+fn a_hidden_window_runs_no_spinner() {
+    let mut win = None;
+    let mut d = button_driver(|cx| {
+        win = Some(cx.window());
+        crate::AnyView::new(spinner())
+    });
+    assert!(d.next_deadline().is_some(), "shown, it spins");
+    win.unwrap().hide();
+    d.update();
+    assert!(d.next_deadline().is_none(), "hidden, nothing wakes");
+}
+
+#[test]
+fn a_channel_whose_scope_is_gone_drops_its_handler_at_once() {
+    let held = Rc::new(());
+    let h = held.clone();
+    let mut d = button_driver(|cx| {
+        let scope = crate::reactive::Scope::current().child();
+        let _tx = scope.run(|| cx.channel(move |_: ()| {
+            let _ = &h;
+        }));
+        scope.dispose();
+        crate::AnyView::new(text("x"))
+    });
+    d.update();
+    assert_eq!(Rc::strong_count(&held), 1, "what the handler held is let go");
+}
+
+#[test]
+fn an_elided_text_with_spans_cut_at_a_space_keeps_its_spans_within_the_text() {
+    let mut d = button_driver(|_| crate::AnyView::new(rich(vec![span("bold words "), span("and the rest of a long line").weight(600)]).elide().width(90.0)));
+    d.update();
+    let id = d.ui.borrow().find_text("bold words and the rest of a long line").unwrap();
+    assert!(d.ui.borrow().text_glyphs(id).iter().map(|g| g.rect[2]).fold(0.0f32, f32::max) <= 90.5);
+}

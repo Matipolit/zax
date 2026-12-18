@@ -72,9 +72,11 @@ impl<T: Send> Sender<T> {
 trait Mailbox {
     /// Runs the handler for what has arrived; false once its scope is gone.
     fn deliver(&mut self) -> bool;
+    fn id(&self) -> u64;
 }
 
 struct Receiver<T> {
+    id: u64,
     inner: Arc<Inner<T>>,
     handler: Box<dyn FnMut(T)>,
     scope: Scope,
@@ -96,9 +98,14 @@ impl<T> Mailbox for Receiver<T> {
         }
         true
     }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
 }
 
 thread_local! {
+    static NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static WAKE: Arc<Wake> = Arc::new(Wake::new());
     static MAILBOXES: RefCell<Vec<Box<dyn Mailbox>>> = const { RefCell::new(Vec::new()) };
 }
@@ -107,9 +114,22 @@ thread_local! {
 pub(crate) fn channel<T: Send + 'static>(handler: impl FnMut(T) + 'static) -> Sender<T> {
     let inner = Arc::new(Inner { queue: Mutex::new(VecDeque::new()), closed: AtomicBool::new(false), wake: WAKE.with(Arc::clone) });
     let scope = Scope::current();
+    let id = NEXT_ID.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
     let closing = inner.clone();
-    reactive::on_cleanup(move || closing.closed.store(true, Ordering::Release));
-    MAILBOXES.with(|m| m.borrow_mut().push(Box::new(Receiver { inner: inner.clone(), handler: Box::new(handler), scope })));
+    // Its scope gone, its handler goes at once, and what it holds with it (while handlers run,
+    // the delivery drops it instead).
+    reactive::on_cleanup(move || {
+        closing.closed.store(true, Ordering::Release);
+        MAILBOXES.with(|m| {
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m.retain(|b| b.id() != id);
+            }
+        });
+    });
+    MAILBOXES.with(|m| m.borrow_mut().push(Box::new(Receiver { id, inner: inner.clone(), handler: Box::new(handler), scope })));
     Sender { inner }
 }
 
@@ -130,6 +150,15 @@ pub(crate) fn deliver() -> bool {
         *m = boxes;
     });
     true
+}
+
+/// The loop's poll found the eventfd readable: it is read, so that a write that came after the
+/// loop last looked (its flag already cleared) doesn't keep the poll waking.
+pub(crate) fn clear_wake() {
+    WAKE.with(|w| {
+        let mut buf = [0u8; 8];
+        let _ = rustix::io::read(&w.fd, &mut buf);
+    });
 }
 
 /// Whether something was sent since the loop last looked.

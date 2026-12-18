@@ -553,10 +553,9 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
     // Whether the window is mapped (`WindowControl::hide` unmaps it); and a token to ask for the
     // focus with once a frame shows: from the launcher that started us, or a later `show`.
     let mut mapped = true;
+    // The token is used once; it stays in the environment (other threads may be reading it, and
+    // a used token does nothing).
     let mut activate_with: Option<String> = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty());
-    // SAFETY: the run loop's thread reads it once here, before the app starts any thread of its
-    // own in this process's UI (the token is for this window alone).
-    unsafe { std::env::remove_var("XDG_ACTIVATION_TOKEN") };
     loop {
         let mut urgent = false;
         for input in std::mem::take(&mut win.state.input) {
@@ -693,6 +692,10 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
             match request {
                 crate::ui::WindowRequest::Quit => quit = true,
                 crate::ui::WindowRequest::Hide if mapped => {
+                    // Its popups go first: they belong to what is unmapped.
+                    for id in driver.ui.borrow().popups() {
+                        driver.ui.borrow_mut().popup_dismissed(id);
+                    }
                     win.unmap();
                     mapped = false;
                     window_shown = false;

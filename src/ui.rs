@@ -448,6 +448,8 @@ pub struct Ui {
     window_shown: Option<Signal<bool>>,
     window_requests: Vec<WindowRequest>,
     on_close: Option<(CloseHandler, Scope)>,
+    /// The window was asked to hide: nothing in it is in view (a spinner stops, a clock waits).
+    window_hidden: bool,
 }
 
 /// What the app asks of its window (`Cx::window`): the run loop does it.
@@ -524,6 +526,7 @@ impl Ui {
             window_shown: None,
             window_requests: Vec::new(),
             on_close: None,
+            window_hidden: false,
         };
         ui.size_window();
         ui
@@ -1413,8 +1416,9 @@ impl Ui {
             if self.get(id).is_none() {
                 continue;
             }
-            // Not placed (in a row of a list never laid out, say): not in view.
-            let in_view = self.placed_of(id).is_some_and(|p| {
+            // Not placed (in a row of a list never laid out, say), or the window hidden: not in
+            // view.
+            let in_view = !self.window_hidden && self.placed_of(id).is_some_and(|p| {
                 let mut r = p.local.snap(self.scale);
                 if let Some(c) = p.clip {
                     r = r.intersect(&c);
@@ -1568,6 +1572,7 @@ impl Ui {
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
                 t.style.size = size;
                 t.block = None;
+                t.elided = None;
             }
             self.layout_changed(id);
         }
@@ -2167,7 +2172,8 @@ impl Ui {
                 let content = (n.size.0 - left - right).max(0.0) * ui.scale;
                 if t.elide {
                     assert_eq!(block.broken_at, None, "{id:?}, elided, is one line");
-                    assert!(block.size.0 <= content + 0.5 || t.elided.is_none(), "{id:?} is cut to its box");
+                    // At its narrowest the ellipsis alone may be wider than its box.
+                    assert!(block.size.0 <= content + 0.5 || t.elided.is_none_or(|(kept, _)| kept == 0), "{id:?} is cut to its box");
                 } else {
                     assert_eq!(block.broken_at, wrap_width(content, t.natural.max(block_natural(block))), "{id:?} is broken at its content width");
                 }
@@ -2757,6 +2763,15 @@ impl Ui {
 
     /// Asks the run loop to show, hide or quit.
     pub fn request_window(&mut self, r: WindowRequest) {
+        let hidden = match r {
+            WindowRequest::Hide => true,
+            WindowRequest::Show(_) => false,
+            WindowRequest::Quit => self.window_hidden,
+        };
+        if hidden != self.window_hidden {
+            self.window_hidden = hidden;
+            self.views_dirty = !self.watched.is_empty();
+        }
         self.window_requests.push(r);
     }
 
@@ -3008,8 +3023,10 @@ fn elide(text: &mut TextSystem, t: &mut TextNode, max: f32, scale: f32) {
     let bounds: Vec<usize> = t.text.char_indices().map(|(i, _)| i).collect();
     let shaped = |text: &mut TextSystem, k: usize| {
         let end = bounds.get(k).copied().unwrap_or(t.text.len());
-        let cut = format!("{}{ELLIPSIS}", t.text[..end].trim_end());
+        let kept = t.text[..end].trim_end();
+        let cut = format!("{kept}{ELLIPSIS}");
         // The spans within what is kept; the ellipsis takes the last one's style.
+        let end = kept.len();
         let mut spans: Vec<_> = t.spans.iter().filter(|(r, _)| r.start < end).map(|(r, s)| (r.start..r.end.min(end), s.clone())).collect();
         if let Some(last) = spans.last_mut() {
             last.0.end = cut.len();

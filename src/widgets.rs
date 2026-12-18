@@ -129,7 +129,6 @@ impl Text {
         self
     }
 
-    /// The theme's dim color, for secondary text.
     /// One line, cut short with an ellipsis when its box is narrower; in a row it gives way to
     /// what is beside it. Not with `.selectable()`.
     pub fn elide(mut self) -> Text {
@@ -137,6 +136,7 @@ impl Text {
         self
     }
 
+    /// The theme's dim color, for secondary text.
     pub fn dim(mut self) -> Text {
         self.dim = true;
         self
@@ -221,13 +221,13 @@ impl Rich {
         self
     }
 
-    /// The user can select it and copy it.
     /// One line, cut short with an ellipsis when its box is narrower (see `Text::elide`).
     pub fn elide(mut self) -> Rich {
         self.elide = true;
         self
     }
 
+    /// The user can select it and copy it.
     pub fn selectable(mut self) -> Rich {
         self.selectable = true;
         self
