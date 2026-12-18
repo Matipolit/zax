@@ -308,65 +308,131 @@ fn close_inline(frames: &mut [Frame], inline: &mut Inline) {
 
 // Drawing.
 
-/// A block's shape: what it is and holds, without its text. While a new source keeps the shape
-/// (a reply streaming into its last paragraph), only the texts are set.
-#[derive(Clone, Debug, PartialEq)]
-enum Shape {
-    Para,
-    Heading(u8),
-    List(Option<u64>, Vec<(Option<bool>, Vec<Shape>)>),
-    Quote(Vec<Shape>),
+/// A block as built: its node, the scope its effects and signals live in, and what a new source
+/// sets in place. A new source is matched to it block by block: one of the same kind is updated
+/// (a paragraph's text set, a list's items matched in turn), any other is built anew alone. Text
+/// streaming into a reply then shapes only what changed, and a list growing an item builds that
+/// item: the others, and any selection in them, stay.
+struct Built {
+    node: NodeId,
+    scope: Scope,
+    kind: BuiltKind,
+}
+
+enum BuiltKind {
+    /// A paragraph (`None`) or a heading of that level.
+    Text(Option<u8>, Signal<Vec<Span>>),
+    Code(String, Signal<String>),
+    Table(Signal<String>),
     Rule,
-    Code(String),
-    Table,
+    Quote(Vec<Built>),
+    List(BuiltList),
 }
 
-fn shape(blocks: &[Md]) -> Vec<Shape> {
-    blocks
-        .iter()
-        .map(|b| match b {
-            Md::Para(_) => Shape::Para,
-            Md::Heading(l, _) => Shape::Heading(*l),
-            Md::List { start, items } => Shape::List(*start, items.iter().map(|i| (i.task, shape(&i.blocks))).collect()),
-            Md::Quote(inner) => Shape::Quote(shape(inner)),
-            Md::Rule => Shape::Rule,
-            Md::Code { lang, .. } => Shape::Code(lang.clone()),
-            Md::Table(_) => Shape::Table,
-        })
-        .collect()
+struct BuiltList {
+    start: Option<u64>,
+    items: Vec<BuiltItem>,
+    /// Each item's marker column, and its text's measured size (none for a task's box): every
+    /// column is as wide as the widest.
+    markers: Signal<Vec<Marker>>,
 }
 
-/// A block's text, depth first: what a source of the same shape sets.
-enum Leaf {
-    Spans(Signal<Vec<Span>>),
-    Text(Signal<String>),
+type Marker = (NodeId, Option<Signal<(f32, f32)>>);
+
+struct BuiltItem {
+    task: Option<bool>,
+    row: NodeId,
+    /// The column its blocks stack in.
+    body: NodeId,
+    scope: Scope,
+    blocks: Vec<Built>,
 }
 
-fn leaf_values(blocks: &[Md], out: &mut Vec<LeafValue>) {
-    for b in blocks {
-        match b {
-            Md::Para(s) | Md::Heading(_, s) => out.push(LeafValue::Spans(s.clone())),
-            Md::List { items, .. } => {
-                for i in items {
-                    leaf_values(&i.blocks, out);
-                }
-            }
-            Md::Quote(inner) => leaf_values(inner, out),
-            Md::Rule => {}
-            Md::Code { text, .. } | Md::Table(text) => out.push(LeafValue::Text(text.clone())),
+/// What a new source changes, block by block, in `built` (the children of `parent`): those of
+/// the same kind are updated, others built anew in place, the rest added or removed.
+fn reconcile(cx: &mut Cx, built: &mut Vec<Built>, new: &[Md], parent: NodeId, owner: Scope, look: &Look) {
+    let mut moved = false;
+    for (i, md) in new.iter().enumerate() {
+        if i >= built.len() {
+            built.push(build(cx, md, owner, look));
+            moved = true;
+        } else if !update(cx, &mut built[i], md, look) {
+            let fresh = build(cx, md, owner, look);
+            let old = std::mem::replace(&mut built[i], fresh);
+            drop_built(cx, old);
+            moved = true;
         }
+    }
+    for old in built.drain(new.len().min(built.len())..) {
+        drop_built(cx, old);
+        moved = true;
+    }
+    if moved {
+        let nodes: Vec<NodeId> = built.iter().map(|b| b.node).collect();
+        cx.ui.borrow_mut().set_children(parent, &nodes);
     }
 }
 
-enum LeafValue {
-    Spans(Vec<Span>),
-    Text(String),
+/// Sets what `md` says in `b`, if it is a block of the same kind; returns whether it was.
+fn update(cx: &mut Cx, b: &mut Built, md: &Md, look: &Look) -> bool {
+    match (&mut b.kind, md) {
+        (BuiltKind::Text(None, s), Md::Para(spans)) => s.set(spans.clone()),
+        (BuiltKind::Text(Some(l), s), Md::Heading(level, spans)) if *l == *level => s.set(spans.clone()),
+        (BuiltKind::Code(l, s), Md::Code { lang, text }) if l == lang => s.set(text.clone()),
+        (BuiltKind::Table(s), Md::Table(source)) => s.set(source.clone()),
+        (BuiltKind::Rule, Md::Rule) => {}
+        (BuiltKind::Quote(inner), Md::Quote(blocks)) => reconcile(cx, inner, blocks, b.node, b.scope, look),
+        (BuiltKind::List(list), Md::List { start, items }) if list.start == *start => update_list(cx, list, b.node, b.scope, items, look),
+        _ => return false,
+    }
+    true
 }
 
-type LinkFn = Rc<RefCell<dyn FnMut(&str)>>;
-/// What is shown: its blocks' shape, their texts, and the scope and nodes they were built in.
-type Shown = (Vec<Shape>, Vec<Leaf>, Scope, Vec<NodeId>);
-type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
+/// A list's items matched in turn: an item with the same box has its blocks reconciled; one
+/// whose box changed is built anew, as are those added; those gone are removed.
+fn update_list(cx: &mut Cx, list: &mut BuiltList, node: NodeId, scope: Scope, items: &[MdItem], look: &Look) {
+    let mut moved = false;
+    for (i, item) in items.iter().enumerate() {
+        match list.items.get_mut(i) {
+            Some(b) if b.task == item.task => reconcile(cx, &mut b.blocks, &item.blocks, b.body, b.scope, look),
+            Some(_) => {
+                let (fresh, marker) = build_item(cx, list.start, i, item, scope, look);
+                list.markers.update(|m| m[i] = marker);
+                let old = std::mem::replace(&mut list.items[i], fresh);
+                drop_item(cx, old);
+                moved = true;
+            }
+            None => {
+                let (fresh, marker) = build_item(cx, list.start, i, item, scope, look);
+                list.markers.update(|m| m.push(marker));
+                list.items.push(fresh);
+                moved = true;
+            }
+        }
+    }
+    if list.items.len() > items.len() {
+        // Out of the widths' reach before their nodes go.
+        list.markers.update(|m| m.truncate(items.len()));
+        for old in list.items.drain(items.len()..) {
+            drop_item(cx, old);
+        }
+        moved = true;
+    }
+    if moved {
+        let rows: Vec<NodeId> = list.items.iter().map(|i| i.row).collect();
+        cx.ui.borrow_mut().set_children(node, &rows);
+    }
+}
+
+fn drop_built(cx: &Cx, b: Built) {
+    b.scope.dispose();
+    cx.ui.borrow_mut().remove(b.node);
+}
+
+fn drop_item(cx: &Cx, i: BuiltItem) {
+    i.scope.dispose();
+    cx.ui.borrow_mut().remove(i.row);
+}
 
 pub struct Markdown {
     source: Prop<String>,
@@ -375,10 +441,13 @@ pub struct Markdown {
     code_link: Option<CodeLink>,
 }
 
+type LinkFn = Rc<RefCell<dyn FnMut(&str)>>;
+type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
+
 /// Markdown: paragraphs, headings, lists (task lists too), quotes, rules, code fences (as
 /// `code_block`s), inline code, bold, italic, strikethrough and links; tables as their source.
-/// One text per paragraph or list item, selectable within it. A new source that keeps the
-/// blocks' shape (text streaming in) sets their texts and builds nothing.
+/// One text per paragraph or list item, selectable within it. A new source changes only the
+/// blocks that changed: text streaming in sets their texts, and a new item builds that item.
 pub fn markdown(source: impl IntoProp<String>) -> Markdown {
     Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None }
 }
@@ -419,8 +488,7 @@ impl View for Markdown {
         let owner = Scope::current();
         let code_link = self.code_link;
         let mut cx = cx.fork();
-        // What is shown: its shape, its texts, the scope and nodes it was built in.
-        let mut shown: Option<Shown> = None;
+        let mut shown: Vec<Built> = Vec::new();
         let source = self.source;
         reactive::effect(move || {
             let text = match &source {
@@ -428,33 +496,7 @@ impl View for Markdown {
                 Prop::Dyn(f) => f(),
             };
             let blocks = parse(&text, code_link.as_deref());
-            let new_shape = shape(&blocks);
-            if let Some((old, leaves, _, _)) = &shown
-                && *old == new_shape
-            {
-                let mut values = Vec::new();
-                leaf_values(&blocks, &mut values);
-                for (leaf, value) in leaves.iter().zip(values) {
-                    match (leaf, value) {
-                        (Leaf::Spans(s), LeafValue::Spans(v)) => s.set(v),
-                        (Leaf::Text(s), LeafValue::Text(v)) => s.set(v),
-                        _ => {}
-                    }
-                }
-                return;
-            }
-            if let Some((_, _, scope, nodes)) = shown.take() {
-                scope.dispose();
-                let mut ui = cx.ui.borrow_mut();
-                for n in nodes {
-                    ui.remove(n);
-                }
-            }
-            let scope = owner.child();
-            let mut leaves = Vec::new();
-            let nodes = scope.run(|| blocks.iter().map(|b| build_block(&mut cx, b, &look, &mut leaves)).collect::<Vec<_>>());
-            cx.ui.borrow_mut().set_children(column, &nodes);
-            shown = Some((new_shape, leaves, scope, nodes));
+            reconcile(&mut cx, &mut shown, &blocks, column, owner, &look);
         });
         column
     }
@@ -464,81 +506,102 @@ fn lp(v: f32) -> LengthPercentage {
     LengthPercentage::length(v)
 }
 
+/// Builds `md` in a scope of its own under `owner`.
+fn build(cx: &mut Cx, md: &Md, owner: Scope, look: &Look) -> Built {
+    let scope = owner.child();
+    let (node, kind) = scope.run(|| build_block(cx, md, scope, look));
+    Built { node, scope, kind }
+}
+
 /// A paragraph's (or item's) text: its spans in a signal, selectable, its links handed on.
-fn text_block(cx: &mut Cx, spans: Vec<Span>, size: TypeSize, look: &Look, leaves: &mut Vec<Leaf>) -> NodeId {
+fn text_block(cx: &mut Cx, spans: Vec<Span>, size: TypeSize, look: &Look) -> (NodeId, Signal<Vec<Span>>) {
     let s = reactive::signal(spans);
-    leaves.push(Leaf::Spans(s));
     let mut r = rich(move || s.get()).size(size).selectable();
     if let Some(f) = &look.on_link {
         let f = f.clone();
         r = r.on_link(move |t| (f.borrow_mut())(t));
     }
-    r.build(cx)
+    (r.build(cx), s)
 }
 
-fn build_block(cx: &mut Cx, block: &Md, look: &Look, leaves: &mut Vec<Leaf>) -> NodeId {
+fn build_block(cx: &mut Cx, block: &Md, scope: Scope, look: &Look) -> (NodeId, BuiltKind) {
     let theme = look.theme.clone();
     match block {
-        Md::Para(spans) => text_block(cx, spans.clone(), look.size, look, leaves),
+        Md::Para(spans) => {
+            let (node, s) = text_block(cx, spans.clone(), look.size, look);
+            (node, BuiltKind::Text(None, s))
+        }
         Md::Heading(level, spans) => {
             let size = theme.type_scale.heading_step(look.size.size, *level as u16).unwrap_or(look.size);
-            text_block(cx, spans.clone(), size, look, leaves)
+            let (node, s) = text_block(cx, spans.clone(), size, look);
+            (node, BuiltKind::Text(Some(*level), s))
         }
         Md::List { start, items } => {
-            let mut markers = Vec::new();
-            let rows: Vec<NodeId> = items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    let (marker, measured) = marker(cx, *start, i, item.task, look);
-                    markers.push((marker, measured));
-                    let inner: Vec<NodeId> = item.blocks.iter().map(|b| build_block(cx, b, look, leaves)).collect();
-                    let mut ui = cx.ui.borrow_mut();
-                    let body = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, flex_grow: 1.0, gap: taffy::Size { width: lp(0.0), height: lp(space::S) }, ..Style::default() });
-                    ui.set_children(body, &inner);
-                    let row = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Row, align_items: AlignItems::START, ..Style::default() });
-                    ui.set_children(row, &[marker, body]);
-                    row
-                })
-                .collect();
+            let mut built = Vec::with_capacity(items.len());
+            let mut markers = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let (b, marker) = build_item(cx, *start, i, item, scope, look);
+                built.push(b);
+                markers.push(marker);
+            }
+            let markers = reactive::signal(markers);
             // Every marker column as wide as the widest marker and a gap, 24 at least: "2024." doesn't
             // run into its item, and the items stay aligned.
             let ui = cx.ui.clone();
             reactive::effect(move || {
-                let widest = markers.iter().filter_map(|(_, m)| m.map(|m| m.get().0)).fold(0.0f32, f32::max);
-                let w = (((widest + space::S) / 4.0).ceil() * 4.0).max(MARKER);
-                let mut ui = ui.borrow_mut();
-                for &(column, _) in &markers {
-                    ui.update_style(column, |s| s.size.width = Dimension::length(w));
-                }
+                markers.with(|markers| {
+                    let widest = markers.iter().filter_map(|(_, m)| m.map(|m| m.get().0)).fold(0.0f32, f32::max);
+                    let w = (((widest + space::S) / 4.0).ceil() * 4.0).max(MARKER);
+                    let mut ui = ui.borrow_mut();
+                    for &(column, _) in markers {
+                        ui.update_style(column, |s| s.size.width = Dimension::length(w));
+                    }
+                });
             });
             let mut ui = cx.ui.borrow_mut();
             let list = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::XS) }, ..Style::default() });
+            let rows: Vec<NodeId> = built.iter().map(|b: &BuiltItem| b.row).collect();
             ui.set_children(list, &rows);
-            list
+            (list, BuiltKind::List(BuiltList { start: *start, items: built, markers }))
         }
         Md::Quote(inner) => {
-            let nodes: Vec<NodeId> = inner.iter().map(|b| build_block(cx, b, look, leaves)).collect();
+            let built: Vec<Built> = inner.iter().map(|b| build(cx, b, scope, look)).collect();
             let mut ui = cx.ui.borrow_mut();
             let quote = ui.new_box(
                 BoxStyle { stripe: Some(theme.text_faint), ..BoxStyle::default() },
                 Style { flex_direction: FlexDirection::Column, padding: taffy::Rect { left: lp(space::L), right: lp(0.0), top: lp(0.0), bottom: lp(0.0) }, gap: taffy::Size { width: lp(0.0), height: lp(space::M) }, ..Style::default() },
             );
+            let nodes: Vec<NodeId> = built.iter().map(|b| b.node).collect();
             ui.set_children(quote, &nodes);
-            quote
+            (quote, BuiltKind::Quote(built))
         }
-        Md::Rule => separator().build(cx),
+        Md::Rule => (separator().build(cx), BuiltKind::Rule),
         Md::Code { lang, text } => {
             let s = reactive::signal(text.clone());
-            leaves.push(Leaf::Text(s));
-            code_block(move || s.get()).lang(lang.clone()).build(cx)
+            (code_block(move || s.get()).lang(lang.clone()).build(cx), BuiltKind::Code(lang.clone(), s))
         }
         Md::Table(source) => {
             let s = reactive::signal(source.clone());
-            leaves.push(Leaf::Text(s));
-            scroll(rich(move || vec![span(s.get()).mono()]).size(theme.type_scale.small).selectable()).horizontal().build(cx)
+            let node = scroll(rich(move || vec![span(s.get()).mono()]).size(theme.type_scale.small).selectable()).horizontal().build(cx);
+            (node, BuiltKind::Table(s))
         }
     }
+}
+
+/// Item `i` of a list, in a scope of its own under `owner`: its marker column and its blocks.
+fn build_item(cx: &mut Cx, start: Option<u64>, i: usize, item: &MdItem, owner: Scope, look: &Look) -> (BuiltItem, Marker) {
+    let scope = owner.child();
+    scope.run(|| {
+        let marker = marker(cx, start, i, item.task, look);
+        let blocks: Vec<Built> = item.blocks.iter().map(|b| build(cx, b, scope, look)).collect();
+        let mut ui = cx.ui.borrow_mut();
+        let body = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, flex_grow: 1.0, gap: taffy::Size { width: lp(0.0), height: lp(space::S) }, ..Style::default() });
+        let inner: Vec<NodeId> = blocks.iter().map(|b| b.node).collect();
+        ui.set_children(body, &inner);
+        let row = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Row, align_items: AlignItems::START, ..Style::default() });
+        ui.set_children(row, &[marker.0, body]);
+        (BuiltItem { task: item.task, row, body, scope, blocks }, marker)
+    })
 }
 
 /// The marker column of a list item (a bullet, its number, or a task's box), and its text's

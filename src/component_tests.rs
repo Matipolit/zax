@@ -1650,3 +1650,76 @@ fn a_tint_past_the_end_covers_to_the_end() {
     let second = d.ui.borrow().position_of(id, 6).unwrap();
     assert_eq!((blue.rect[1], blue.rect[3]), (second.y, b.y + b.h));
 }
+
+// Step 5: what any app's chat needs, kept general.
+
+#[test]
+fn a_new_list_item_builds_only_that_item() {
+    let (mut d, source, _) = md_driver("intro\n\n- a\n- b");
+    let kept = ["intro", "a", "b"].map(|t| node(&d, t));
+    let shaped = d.ui.borrow().text.shaped;
+    source.set("intro\n\n- a\n- b\n- c".into());
+    d.update();
+    assert_eq!(["intro", "a", "b"].map(|t| node(&d, t)), kept, "the items it had are kept");
+    assert!(d.ui.borrow().find_text("c").is_some());
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 2, "the new item and its bullet shaped, nothing else");
+    let (fresh, _, _) = md_driver("intro\n\n- a\n- b\n- c");
+    assert_eq!(d.ui.borrow().node_count(), fresh.ui.borrow().node_count(), "as many nodes as built at once");
+}
+
+#[test]
+fn a_selection_in_an_item_survives_the_next_item() {
+    let (mut d, source, _) = md_driver("- first item\n- b");
+    let id = node(&d, "first item");
+    d.ui.borrow_mut().set_selection(id, 0..5);
+    source.set("- first item\n- b\n- c".into());
+    d.update();
+    assert_eq!(selection(&d, "first item"), Some(0..5));
+}
+
+#[test]
+fn a_block_that_changes_kind_rebuilds_alone() {
+    let (mut d, source, _) = md_driver("first\n\nsecond");
+    let first = node(&d, "first");
+    source.set("first\n\n- second".into());
+    d.update();
+    assert_eq!(node(&d, "first"), first, "the block before it is kept");
+    assert!(d.ui.borrow().find_text("•").is_some(), "the paragraph became a list");
+    let (fresh, _, _) = md_driver("first\n\n- second");
+    assert_eq!(d.ui.borrow().node_count(), fresh.ui.borrow().node_count(), "the paragraph's nodes are gone");
+}
+
+#[test]
+fn nested_list_items_stream_in_place() {
+    let (mut d, source, _) = md_driver("- a\n  - b");
+    let kept = ["a", "b"].map(|t| node(&d, t));
+    source.set("- a\n  - b\n  - c\n- d".into());
+    d.update();
+    assert_eq!(["a", "b"].map(|t| node(&d, t)), kept);
+    assert!(d.ui.borrow().find_text("c").is_some() && d.ui.borrow().find_text("d").is_some());
+}
+
+#[test]
+fn an_appended_number_widens_every_marker_column() {
+    let nine: String = (1..=9).map(|i| format!("{i}. item{i}\n")).collect();
+    let (mut d, source, _) = md_driver(&nine);
+    let before = d.ui.borrow().bounds(node(&d, "item1")).x;
+    source.set(format!("{nine}10. item10\n"));
+    d.update();
+    let (first, tenth) = (d.ui.borrow().bounds(node(&d, "item1")).x, d.ui.borrow().bounds(node(&d, "item10")).x);
+    assert!(first > before, "wider for \"10.\": {before} then {first}");
+    assert_eq!(first, tenth, "items aligned");
+    assert!(d.ui.borrow().find_text("10.").is_some());
+}
+
+#[test]
+fn items_removed_or_ticked_leave_nothing_behind() {
+    let (mut d, source, _) = md_driver("- [ ] a\n- b\n- c");
+    let b = node(&d, "b");
+    source.set("- [x] a\n- b".into());
+    d.update();
+    assert_eq!(node(&d, "b"), b, "the item after a ticked box is kept");
+    let (fresh, _, _) = md_driver("- [x] a\n- b");
+    assert_eq!(d.ui.borrow().node_count(), fresh.ui.borrow().node_count(), "the old box and the removed item are gone");
+    assert_eq!(d.design_lint(), Vec::<String>::new());
+}
