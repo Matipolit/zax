@@ -66,6 +66,8 @@ pub struct SpanStyle {
     pub link: Option<String>,
     /// Takes no width and draws nothing; its line keeps its height.
     pub hidden: bool,
+    /// Figures all of one width (`tnum`), for numbers that change in place.
+    pub tabular: bool,
 }
 
 /// A piece of styled text.
@@ -81,6 +83,12 @@ pub fn span(text: impl Into<String>) -> Span {
 }
 
 impl Span {
+    /// Figures all of one width: a clock, a count that changes in place.
+    pub fn tabular(mut self) -> Span {
+        self.style.tabular = true;
+        self
+    }
+
     /// Weight 600.
     pub fn bold(self) -> Span {
         self.weight(600)
@@ -581,6 +589,9 @@ impl TextSystem {
             }
             if s.strike {
                 builder.push(StyleProperty::Strikethrough(true), r.clone());
+            }
+            if s.tabular {
+                builder.push(StyleProperty::FontFeatures("\"tnum\" on".into()), r.clone());
             }
             if s.background.is_some() || s.link.is_some() {
                 marks.resize(i + 1, (None, false));

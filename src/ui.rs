@@ -254,6 +254,8 @@ struct Node {
     focus: Option<Signal<bool>>,
     /// A press on it focuses this instead (a field's text, pressed in the field's padding).
     focus_to: Option<NodeId>,
+    /// Takes no press, click or focus, nor does anything under it; still takes hover.
+    disabled: bool,
     scroll: Option<Box<ScrollState>>,
 }
 
@@ -558,6 +560,49 @@ impl Ui {
         self.get(id).is_some()
     }
 
+    /// The window's root view, once built.
+    pub fn root(&self) -> Option<NodeId> {
+        self.root
+    }
+
+    pub fn children(&self, id: NodeId) -> Vec<NodeId> {
+        self.node(id).children.clone()
+    }
+
+    /// Disabled, it and everything under it take no press, click or focus (hover still: a
+    /// disabled button's tooltip shows), and the pointer over it has its default look. Disabling
+    /// what holds the focus takes the focus away.
+    pub fn set_enabled(&mut self, id: NodeId, on: bool) {
+        self.node_mut(id).disabled = !on;
+        if !on && self.focused.is_some_and(|f| self.is_within(f, id)) {
+            self.set_focus(None);
+        }
+    }
+
+    /// Whether it and every view above it are enabled.
+    pub fn is_enabled(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(n) = at.and_then(|a| self.get(a)) {
+            if n.disabled {
+                return false;
+            }
+            at = n.parent;
+        }
+        true
+    }
+
+    /// Whether `id` is `ancestor` or under it.
+    fn is_within(&self, id: NodeId, ancestor: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(a) = at {
+            if a == ancestor {
+                return true;
+            }
+            at = self.get(a).and_then(|n| n.parent);
+        }
+        false
+    }
+
     fn insert(&mut self, kind: Kind, style: Style) -> NodeId {
         let id = match self.free.pop() {
             Some(index) => NodeId { index, generation: self.nodes[index as usize].0 + 1 },
@@ -611,6 +656,7 @@ impl Ui {
             pressed: Vec::new(),
             focus: None,
             focus_to: None,
+            disabled: false,
             scroll: None,
         };
         self.nodes[id.index as usize] = (id.generation, Some(node));
@@ -2163,8 +2209,15 @@ impl Ui {
         self.set_hovered(over);
         let link = self.link_in(&hits, x, y);
         self.set_hovered_link(link);
-        // A link's pointer, else the nearest view under it that has a look of its own.
-        self.cursor = if link.is_some() { CursorShape::Pointer } else { hits.iter().find_map(|&(id, _)| self.node(id).cursor).unwrap_or_default() };
+        // A link's pointer, else the nearest view under it that has a look of its own; over a
+        // disabled view, the default.
+        self.cursor = if over.is_some_and(|n| !self.is_enabled(n)) {
+            CursorShape::Default
+        } else if link.is_some() {
+            CursorShape::Pointer
+        } else {
+            hits.iter().find_map(|&(id, _)| self.node(id).cursor).unwrap_or_default()
+        };
     }
 
     pub fn pointer_leave(&mut self) {
@@ -2296,8 +2349,9 @@ impl Ui {
             return;
         }
         let hits = self.hits(x, y);
-        self.pressed_link = self.link_in(&hits, x, y);
-        let node = self.takes_pointer(&hits);
+        self.pressed_link = self.link_in(&hits, x, y).filter(|&(id, _)| self.is_enabled(id));
+        // A disabled view is pressed by nothing, and passes the press to nothing under it.
+        let node = self.takes_pointer(&hits).filter(|&n| self.is_enabled(n));
         self.pressed = node;
         for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);

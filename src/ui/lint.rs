@@ -68,8 +68,11 @@ impl Ui {
         }
         lengths.extend([("min width", lpa(style.min_size.width)), ("min height", lpa(style.min_size.height)), ("max width", lpa(style.max_size.width))]);
         for (what, v) in lengths {
+            // A 1 px width or height is a hairline (a separator), as a border is.
+            let hairline = v == Some(1.0) && (what == "width" || what == "height");
             if let Some(v) = v
                 && v % 4.0 != 0.0
+                && !hairline
             {
                 out.push(format!("{}: {what} {v} is off the 4 px grid", name()));
             }

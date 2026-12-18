@@ -65,6 +65,7 @@ mod ui;
 mod view;
 mod wayland;
 mod widgets;
+pub mod components;
 
 pub use app::{Driver, Options, PaintStats, run};
 pub use taffy;
@@ -81,3 +82,5 @@ pub use widgets::{Editor, Popup, Rows, button, column, editor, for_each, for_row
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod component_tests;

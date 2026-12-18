@@ -9,7 +9,7 @@ use crate::ui::NodeId;
 use crate::{AnyView, Cx, Driver, Key, KeyEvent, editor, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
 
 /// The demo's window, as the design's target code writes it.
-fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
+pub(crate) fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
     let count = cx.signal(0);
     let spinning = cx.signal(spin);
     column((
@@ -34,39 +34,39 @@ fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
     .align_start()
 }
 
-fn driver(spin: bool, focus: bool) -> Driver {
+pub(crate) fn driver(spin: bool, focus: bool) -> Driver {
     let d = Driver::new(1.25, (1000, 800), Theme::default(), move |cx| demo(cx, spin, focus));
     d.ui.borrow_mut().take_damage();
     d
 }
 
-fn node(d: &Driver, text: &str) -> NodeId {
+pub(crate) fn node(d: &Driver, text: &str) -> NodeId {
     d.ui.borrow().find_text(text).unwrap_or_else(|| panic!("no text {text:?}"))
 }
 
 /// Moves the pointer to the middle of the text's box.
-fn point_at(d: &mut Driver, text: &str) {
+pub(crate) fn point_at(d: &mut Driver, text: &str) {
     let b = d.ui.borrow().bounds(node(d, text));
     d.pointer_move(b.x + b.w / 2.0, b.y + b.h / 2.0);
 }
 
-fn click(d: &mut Driver, text: &str) {
+pub(crate) fn click(d: &mut Driver, text: &str) {
     point_at(d, text);
     d.press();
     d.release();
     d.update();
 }
 
-fn damage(d: &mut Driver) -> Region {
+pub(crate) fn damage(d: &mut Driver) -> Region {
     d.update();
     d.ui.borrow_mut().take_damage()
 }
 
-fn touches(region: &Region, r: Rect) -> bool {
+pub(crate) fn touches(region: &Region, r: Rect) -> bool {
     region.rects().iter().any(|x| x.intersects(&r))
 }
 
-fn extent(d: &Driver, text: &str) -> Rect {
+pub(crate) fn extent(d: &Driver, text: &str) -> Rect {
     d.ui.borrow().extent(node(d, text))
 }
 
@@ -191,16 +191,16 @@ fn dropping_the_driver_frees_everything_it_made() {
 // for_each
 
 #[derive(Clone, Debug, PartialEq)]
-struct Row {
+pub(crate) struct Row {
     id: u32,
     text: String,
 }
 
-fn rows(items: &[(u32, &str)]) -> Vec<Row> {
+pub(crate) fn rows(items: &[(u32, &str)]) -> Vec<Row> {
     items.iter().map(|(id, t)| Row { id: *id, text: (*t).to_owned() }).collect()
 }
 
-fn list_driver(items: Vec<Row>) -> (Driver, Signal<Vec<Row>>) {
+pub(crate) fn list_driver(items: Vec<Row>) -> (Driver, Signal<Vec<Row>>) {
     let mut list = None;
     let d = Driver::new(1.0, (800, 600), Theme::default(), |cx| {
         let items = cx.signal(items);
@@ -282,7 +282,7 @@ fn a_spinners_first_step_is_one_step_after_it_starts() {
 // scroll
 
 /// A 300-tall window: a header, then a scroll area filling the rest, holding 50 rows.
-fn scroll_driver() -> Driver {
+pub(crate) fn scroll_driver() -> Driver {
     let d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
         let items = cx.signal((0..50u32).map(|i| Row { id: i, text: format!("Row {i}") }).collect::<Vec<_>>());
         column((text("Header"), scroll(for_each(items, |r: &Row| r.id, |r: Signal<Row>| text(move || r.with(|r| r.text.clone())))).grow(1.0)))
@@ -327,12 +327,12 @@ thread_local! {
 
 // Scrolling physics, end to end.
 
-fn row0_y(d: &Driver) -> f32 {
+pub(crate) fn row0_y(d: &Driver) -> f32 {
     d.ui.borrow().bounds(node(d, "Row 0")).y
 }
 
 /// Steps animations every 16 ms from `from` until they stop; returns how many frames it took.
-fn settle(d: &mut Driver, from: Instant) -> usize {
+pub(crate) fn settle(d: &mut Driver, from: Instant) -> usize {
     let mut frames = 0;
     while d.animating() && frames < 1000 {
         frames += 1;
@@ -438,7 +438,7 @@ fn a_swipe_stays_with_its_list_when_the_pointer_drifts() {
 use crate::{Transition, motion::Animatable};
 
 /// A title, then a 100×40 panel shown or not (by opacity, or by offset), then a footer.
-fn panel_driver(by_offset: bool) -> (Driver, Signal<bool>) {
+pub(crate) fn panel_driver(by_offset: bool) -> (Driver, Signal<bool>) {
     let mut open = None;
     let d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
         let shown = cx.signal(true);
@@ -457,7 +457,7 @@ fn panel_driver(by_offset: bool) -> (Driver, Signal<bool>) {
     (d, open.unwrap())
 }
 
-fn settle_at(d: &mut Driver, from: Instant) -> usize {
+pub(crate) fn settle_at(d: &mut Driver, from: Instant) -> usize {
     let mut frames = 0;
     while d.animating() && frames < 1000 {
         frames += 1;
@@ -513,7 +513,7 @@ fn an_animated_color_fades_through_linear_light() {
 
 /// `n` rows of text, "row 0" to "row n-1", shown by `for_rows` with a gap of 10 and a padding of
 /// 8, in a window 300 wide.
-fn rows_driver(n: usize) -> (Driver, Rows<String>) {
+pub(crate) fn rows_driver(n: usize) -> (Driver, Rows<String>) {
     let mut store = None;
     let d = Driver::new(1.0, (300, 600), Theme::default(), |_| {
         let rows = Rows::new((0..n).map(|i| format!("row {i}")));
@@ -525,7 +525,7 @@ fn rows_driver(n: usize) -> (Driver, Rows<String>) {
     (d, store.unwrap())
 }
 
-fn y_of(d: &Driver, text: &str) -> f32 {
+pub(crate) fn y_of(d: &Driver, text: &str) -> f32 {
     d.ui.borrow().bounds(node(d, text)).y
 }
 
@@ -657,7 +657,7 @@ fn a_spinner_pushed_out_of_view_by_layout_runs_no_timer() {
 
 /// 500 rows of uneven height (one to four lines: estimates are wrong), shown by `for_rows` in a
 /// scroll area 200 tall, in a window 300 wide; `follow`: the area follows its end.
-fn long_rows(follow: bool) -> (Driver, Rows<String>) {
+pub(crate) fn long_rows(follow: bool) -> (Driver, Rows<String>) {
     let mut store = None;
     let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
         let rows = Rows::new((0..500).map(|i| format!("row {i} {}", "and more words to wrap ".repeat(i % 4 * 2))));
@@ -669,11 +669,11 @@ fn long_rows(follow: bool) -> (Driver, Rows<String>) {
     (d, store.unwrap())
 }
 
-fn row_text(i: usize) -> String {
+pub(crate) fn row_text(i: usize) -> String {
     format!("row {i} {}", "and more words to wrap ".repeat(i % 4 * 2))
 }
 
-fn screen_y(d: &Driver, i: usize) -> f32 {
+pub(crate) fn screen_y(d: &Driver, i: usize) -> f32 {
     y_of(d, &row_text(i))
 }
 
@@ -857,7 +857,7 @@ fn measuring_costs_at_most_one_more_pass() {
 
 // Styled text and links.
 
-fn rich_driver(spans: Vec<crate::Span>) -> (Driver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+pub(crate) fn rich_driver(spans: Vec<crate::Span>) -> (Driver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
     let clicked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = clicked.clone();
     let d = Driver::new(1.25, (1000, 800), Theme::default(), move |_| {
@@ -867,7 +867,7 @@ fn rich_driver(spans: Vec<crate::Span>) -> (Driver, std::rc::Rc<std::cell::RefCe
     (d, clicked)
 }
 
-fn instances(d: &Driver, r: Rect) -> Vec<crate::render::Instance> {
+pub(crate) fn instances(d: &Driver, r: Rect) -> Vec<crate::render::Instance> {
     let mut region = Region::new();
     region.add(r);
     d.ui.borrow().batches(&region).into_iter().flat_map(|b| b.instances).collect()
@@ -900,11 +900,11 @@ fn inline_code_gets_a_background_behind_its_glyphs_and_inside_its_ink() {
     assert!(inside.iter().all(|&n| n > bg), "drawn under them");
 }
 
-fn link_driver() -> (Driver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+pub(crate) fn link_driver() -> (Driver, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
     rich_driver(vec![crate::span("see "), crate::span("the docs").link("https://example.com"), crate::span(" for more")])
 }
 
-fn underlines(d: &Driver, link: crate::LRect) -> usize {
+pub(crate) fn underlines(d: &Driver, link: crate::LRect) -> usize {
     let theme = Theme::default();
     let r = crate::LRect::new(link.x, link.y, link.w, link.h + 6.0).cover(1.25);
     instances(d, r).iter().filter(|i| i.params[2] == 0.0 && i.color == theme.link && i.bounds().height() <= 3).count()
@@ -1135,11 +1135,11 @@ fn watching_a_buttons_press_keeps_its_own_tint() {
 
 // Keys.
 
-type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+pub(crate) type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
 
 /// A column logging "outer", holding a field logging "inner" (handling the key if `inner_takes`),
 /// and a window handler logging "window".
-fn key_driver(inner_takes: bool) -> (Driver, Log) {
+pub(crate) fn key_driver(inner_takes: bool) -> (Driver, Log) {
     let log: Log = Default::default();
     let (l1, l2, l3) = (log.clone(), log.clone(), log.clone());
     let d = Driver::new(1.0, (600, 400), Theme::default(), move |cx| {
@@ -1250,31 +1250,31 @@ fn a_key_that_doesnt_repeat_sets_no_timer() {
 
 const FOX: &str = "The quick brown fox jumps";
 
-fn select_driver(zoom: f32) -> Driver {
+pub(crate) fn select_driver(zoom: f32) -> Driver {
     let d = Driver::new(1.0, (600, 400), Theme::default(), move |_| column((text(FOX).selectable().scale(zoom), text("elsewhere"))).padding(40.0).gap(40.0).align_start());
     d.ui.borrow_mut().take_damage();
     d
 }
 
 /// Where the caret would stand before byte `at` of `text`: the middle of its line there.
-fn at_byte(d: &Driver, text: &str, at: usize) -> (f32, f32) {
+pub(crate) fn at_byte(d: &Driver, text: &str, at: usize) -> (f32, f32) {
     let r = d.ui.borrow().position_of(node(d, text), at).unwrap();
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
-fn press_at(d: &mut Driver, (x, y): (f32, f32)) {
+pub(crate) fn press_at(d: &mut Driver, (x, y): (f32, f32)) {
     d.pointer_move(x, y);
     d.press();
     d.release();
     d.update();
 }
 
-fn selection(d: &Driver, text: &str) -> Option<std::ops::Range<usize>> {
+pub(crate) fn selection(d: &Driver, text: &str) -> Option<std::ops::Range<usize>> {
     d.ui.borrow().selection(node(d, text))
 }
 
 /// The quads of the selection colour painted where `text` is.
-fn selection_quads(d: &Driver, text: &str) -> Vec<crate::render::Instance> {
+pub(crate) fn selection_quads(d: &Driver, text: &str) -> Vec<crate::render::Instance> {
     let soft = Theme::default().accent_soft;
     let e = extent(d, text).outset(8);
     instances(d, e).into_iter().filter(|i| i.color == soft).collect()
@@ -1391,7 +1391,7 @@ fn selectable_text_shows_the_text_cursor() {
 
 // Editing.
 
-fn edit_driver(initial: &str, multiline: bool) -> (Driver, Signal<String>, Log) {
+pub(crate) fn edit_driver(initial: &str, multiline: bool) -> (Driver, Signal<String>, Log) {
     let log: Log = Default::default();
     let l = log.clone();
     let mut value = None;
@@ -1412,7 +1412,7 @@ fn edit_driver(initial: &str, multiline: bool) -> (Driver, Signal<String>, Log) 
 }
 
 /// Focuses the editor showing `text` and puts its selection at `range`.
-fn edit_at(d: &mut Driver, text: &str, range: std::ops::Range<usize>) -> NodeId {
+pub(crate) fn edit_at(d: &mut Driver, text: &str, range: std::ops::Range<usize>) -> NodeId {
     let id = node(d, text);
     click(d, text);
     d.ui.borrow_mut().set_selection(id, range);
@@ -1420,18 +1420,18 @@ fn edit_at(d: &mut Driver, text: &str, range: std::ops::Range<usize>) -> NodeId 
     id
 }
 
-fn sel(d: &Driver, id: NodeId) -> std::ops::Range<usize> {
+pub(crate) fn sel(d: &Driver, id: NodeId) -> std::ops::Range<usize> {
     d.ui.borrow().selection(id).unwrap()
 }
 
-fn typed(d: &mut Driver, s: &str) {
+pub(crate) fn typed(d: &mut Driver, s: &str) {
     for c in s.chars() {
         d.key(&KeyEvent::typed(&c.to_string()));
     }
     d.update();
 }
 
-fn press_key(d: &mut Driver, ev: KeyEvent) {
+pub(crate) fn press_key(d: &mut Driver, ev: KeyEvent) {
     d.key(&ev);
     d.update();
 }
@@ -1621,7 +1621,7 @@ fn the_caret_is_drawn_while_focused() {
 // The styling hook.
 
 /// Bold between pairs of `**`, the stars themselves symbols, as Kapelle's runs mark them.
-fn bold_runs(text: &str) -> Vec<crate::style::StyleRun> {
+pub(crate) fn bold_runs(text: &str) -> Vec<crate::style::StyleRun> {
     use crate::style::{STRONG, SYMBOL, StyleRun};
     let stars: Vec<usize> = text.match_indices("**").map(|(i, _)| i).collect();
     let mut runs = Vec::new();
@@ -1637,7 +1637,7 @@ fn bold_runs(text: &str) -> Vec<crate::style::StyleRun> {
     runs
 }
 
-fn styled_driver(initial: &str) -> (Driver, Signal<String>, std::rc::Rc<std::cell::Cell<usize>>) {
+pub(crate) fn styled_driver(initial: &str) -> (Driver, Signal<String>, std::rc::Rc<std::cell::Cell<usize>>) {
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
     let c = calls.clone();
     let mut value = None;
@@ -1655,7 +1655,7 @@ fn styled_driver(initial: &str) -> (Driver, Signal<String>, std::rc::Rc<std::cel
     (d, value.unwrap(), calls)
 }
 
-fn glyph_colors(d: &Driver, id: NodeId) -> Vec<crate::Color> {
+pub(crate) fn glyph_colors(d: &Driver, id: NodeId) -> Vec<crate::Color> {
     d.ui.borrow().text_glyphs(id).iter().map(|g| g.color).collect()
 }
 
@@ -1769,7 +1769,7 @@ fn pasting_into_a_single_line_editor_keeps_one_line() {
 
 // Popups.
 
-fn popup_driver(spec: crate::Popup) -> (Driver, Signal<bool>, Log) {
+pub(crate) fn popup_driver(spec: crate::Popup) -> (Driver, Signal<bool>, Log) {
     let log: Log = Default::default();
     let l = log.clone();
     let mut open = None;
@@ -1795,7 +1795,7 @@ fn popup_driver(spec: crate::Popup) -> (Driver, Signal<bool>, Log) {
 }
 
 /// Runs frames and timers from `from` for `ms` milliseconds.
-fn run_for(d: &mut Driver, from: Instant, ms: u64) {
+pub(crate) fn run_for(d: &mut Driver, from: Instant, ms: u64) {
     for i in 0..=ms / 8 {
         let at = from + Duration::from_millis(i * 8);
         d.run_timers(at);
@@ -1804,7 +1804,7 @@ fn run_for(d: &mut Driver, from: Instant, ms: u64) {
     }
 }
 
-fn open_popup(d: &mut Driver, open: Signal<bool>) -> NodeId {
+pub(crate) fn open_popup(d: &mut Driver, open: Signal<bool>) -> NodeId {
     open.set(true);
     d.update();
     let popups = d.ui.borrow().popups();
@@ -1813,7 +1813,7 @@ fn open_popup(d: &mut Driver, open: Signal<bool>) -> NodeId {
 }
 
 /// The popup's root: its card's place and size, unscaled by its animation.
-fn card_of(d: &Driver, text: &str) -> NodeId {
+pub(crate) fn card_of(d: &Driver, text: &str) -> NodeId {
     let ui = d.ui.borrow();
     let mut at = node(d, text);
     while let Some(p) = ui.parent(at) {
@@ -1822,7 +1822,7 @@ fn card_of(d: &Driver, text: &str) -> NodeId {
     at
 }
 
-fn anchor_box(d: &Driver) -> crate::LRect {
+pub(crate) fn anchor_box(d: &Driver) -> crate::LRect {
     let ui = d.ui.borrow();
     ui.bounds(ui.parent(node(d, "Menu")).unwrap())
 }
@@ -2269,3 +2269,6 @@ fn arrows_through_a_wrapped_paragraph_go_a_character_at_a_time() {
     }
     assert_eq!(at, 16);
 }
+
+/// A font family whose figures are proportional unless asked otherwise.
+pub(crate) const PROPORTIONAL_FIGURES: &str = "Space Grotesk";

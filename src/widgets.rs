@@ -355,7 +355,8 @@ impl View for Button {
 
 pub struct Spinner;
 
-/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing.
+/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing. 22 px
+/// unless given a `.size(w, h)`.
 pub fn spinner() -> Spinner {
     Spinner
 }

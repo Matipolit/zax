@@ -1,0 +1,35 @@
+//! The components: finished parts built from the views in `widgets`, every value taken from the
+//! theme (see the components design in `docs/superpowers/specs`).
+
+use crate::theme::Theme;
+use crate::ui::Color;
+
+/// What a status-coloured part says: nothing in particular, the accent's, or a status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tone {
+    #[default]
+    Neutral,
+    Accent,
+    Positive,
+    Negative,
+    Warning,
+}
+
+impl Tone {
+    /// Its colour: for text, icons and dots.
+    pub fn color(self, theme: &Theme) -> Color {
+        match self {
+            Tone::Neutral => theme.text_dim,
+            Tone::Accent => theme.accent,
+            Tone::Positive => theme.positive,
+            Tone::Negative => theme.negative,
+            Tone::Warning => theme.warning,
+        }
+    }
+
+    /// Its colour, faint: behind its text (a badge, a banner).
+    pub fn soft(self, theme: &Theme) -> Color {
+        let [r, g, b, _] = self.color(theme);
+        [r, g, b, 0.14]
+    }
+}
