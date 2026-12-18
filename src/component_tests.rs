@@ -2860,3 +2860,25 @@ fn an_elided_text_with_spans_cut_at_a_space_keeps_its_spans_within_the_text() {
     let id = d.ui.borrow().find_text("bold words and the rest of a long line").unwrap();
     assert!(d.ui.borrow().text_glyphs(id).iter().map(|g| g.rect[2]).fold(0.0f32, f32::max) <= 90.5);
 }
+
+#[test]
+fn a_click_that_comes_with_the_pointer_entering_still_clicks() {
+    let clicks = Rc::new(Cell::new(0));
+    let c = clicks.clone();
+    let mut d = button_driver(move |_| crate::AnyView::new(icon_button(Icon::Settings).on_click(move || c.set(c.get() + 1)).tooltip("Settings")));
+    d.pointer_leave();
+    d.update();
+    // Enter, press and release in one batch, nothing between.
+    let at = {
+        let ui = d.ui.borrow();
+        let root = ui.root().unwrap();
+        let button = ui.children(ui.children(root)[0])[0];
+        let r = ui.bounds(button);
+        (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    };
+    d.pointer_move(at.0, at.1);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(clicks.get(), 1);
+}

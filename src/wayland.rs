@@ -467,7 +467,13 @@ impl Window {
 
     /// Handles what has arrived, then sleeps until more does or `timeout` passes.
     pub fn wait(&mut self, timeout: Option<Duration>) -> Result<()> {
-        self.queue.dispatch_pending(&mut self.state)?;
+        // Events another reader took off the socket for us (the Vulkan driver reads it while
+        // presenting): a click that came during the last frame is here, not on the socket, and
+        // nothing would wake the poll for it. Handled now, without sleeping.
+        if self.queue.dispatch_pending(&mut self.state)? > 0 {
+            self.queue.flush()?;
+            return Ok(());
+        }
         self.queue.flush()?;
         if let Some(guard) = self.queue.prepare_read() {
             let ts = timeout.map(|t| rustix::time::Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos() as i64 });
