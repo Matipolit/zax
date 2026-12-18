@@ -1452,10 +1452,13 @@ impl Ui {
     pub fn set_text(&mut self, id: NodeId, text: &str) {
         if self.is_editing(id) {
             // An editor's own spans are its styler's: only another text changes it (its own
-            // edits come back here through its value, the same).
-            if let Kind::Text(t) = &self.node(id).kind
-                && t.text != text
-            {
+            // edits come back here through its value, the same). A password's text is its
+            // secret, not the dots shown.
+            let same = match self.secret_of(id) {
+                Some(secret) => secret == text,
+                None => matches!(&self.node(id).kind, Kind::Text(t) if t.text == text),
+            };
+            if !same {
                 self.set_edit_text(id, text);
             }
             return;

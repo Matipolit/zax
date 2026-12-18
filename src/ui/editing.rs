@@ -49,6 +49,22 @@ pub(super) struct EditState {
     pub(super) grouped: bool,
     /// Told where its caret is (a byte of its text) when that changes.
     caret: Option<Signal<usize>>,
+    /// A password's text: the node shows a dot per character (each `DOT.len()` bytes, so a
+    /// place in the dots is a character of this), and nothing of it is copied.
+    secret: Option<String>,
+}
+
+/// What a password shows for each character.
+const DOT: &str = "•";
+
+fn dots(secret: &str) -> String {
+    DOT.repeat(secret.chars().count())
+}
+
+/// The bytes of `secret` that the dots in `range` (bytes of the dots) stand for.
+fn secret_range(secret: &str, range: Range<usize>) -> Range<usize> {
+    let byte = |dot: usize| secret.char_indices().nth(dot / DOT.len()).map_or(secret.len(), |(i, _)| i);
+    byte(range.start)..byte(range.end)
 }
 
 /// An editor's styling: its text and the caret's hard line (bytes) in, styled spans out.
@@ -75,10 +91,25 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false, caret: None }));
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false, caret: None, secret: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
+    }
+
+    /// Makes an editor a password field: its text shows as dots, and isn't copied or cut.
+    pub fn set_password(&mut self, id: NodeId) {
+        let text = match &self.node(id).kind {
+            Kind::Text(t) if t.edit.is_some() => t.text.clone(),
+            _ => return,
+        };
+        self.edit_state_mut(id).unwrap().secret = Some(String::new());
+        self.set_edit_text(id, &text);
+    }
+
+    /// A password's text, if it is one.
+    pub(super) fn secret_of(&self, id: NodeId) -> Option<&str> {
+        self.edit_state(id)?.secret.as_deref()
     }
 
     pub(super) fn edit_state(&self, id: NodeId) -> Option<&EditState> {
@@ -112,8 +143,11 @@ impl Ui {
         self.select(id, Sel { anchor, focus, h: None });
     }
 
-    /// The text selected, if any.
+    /// The text selected, if any (never a password's).
     pub fn selected_text(&self, id: NodeId) -> Option<String> {
+        if self.secret_of(id).is_some() {
+            return None;
+        }
         let r = self.selection(id).filter(|r| !r.is_empty())?;
         match &self.node(id).kind {
             Kind::Text(t) => t.text.get(r).map(str::to_owned),
@@ -305,6 +339,21 @@ impl Ui {
     /// (so a next key in the same batch moves through it), laid out at the next pass, and told to
     /// its value.
     fn apply_edit(&mut self, id: NodeId, range: Range<usize>, insert: &str) {
+        if let Some(secret) = self.secret_of(id) {
+            // The edit goes into the password; the node shows its dots, the caret after the
+            // characters put in.
+            let r = secret_range(secret, range.clone());
+            let mut now = secret.to_owned();
+            now.replace_range(r, insert);
+            let caret = range.start / DOT.len() * DOT.len() + DOT.len() * insert.chars().count();
+            self.edit_state_mut(id).unwrap().secret = Some(now.clone());
+            self.change_text(id, dots(&now), Vec::new(), Some(caret));
+            if let Some(v) = self.edit_state(id).and_then(|e| e.value) {
+                v.set(now);
+            }
+            self.edit_activity(id);
+            return;
+        }
         let text = match &self.node(id).kind {
             Kind::Text(t) => {
                 let mut s = String::with_capacity(t.text.len() + insert.len());
@@ -539,6 +588,17 @@ impl Ui {
 
     /// Its text replaced from outside: styled, shaped once, its selection kept within it.
     pub(super) fn set_edit_text(&mut self, id: NodeId, text: &str) {
+        if self.secret_of(id).is_some() {
+            self.edit_state_mut(id).unwrap().secret = Some(text.to_owned());
+            let shown = dots(text);
+            let caret = shown.floor_char_boundary(self.edit_state(id).map_or(0, |e| e.selection.focus.at));
+            self.change_text(id, shown, Vec::new(), None);
+            if let Some(e) = self.edit_state_mut(id) {
+                e.selection = Sel::caret(Pos::at(caret));
+            }
+            self.refresh_marks(id);
+            return;
+        }
         // The old caret's byte, on a character of the new text.
         let caret = text.floor_char_boundary(self.edit_state(id).map_or(0, |e| e.selection.focus.at));
         let spans = self.spans_for(id, text, caret);

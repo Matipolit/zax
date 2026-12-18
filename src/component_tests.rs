@@ -2615,3 +2615,62 @@ fn hiding_showing_and_quitting_are_asked_of_the_loop_and_shown_says_so() {
     assert_eq!(d.take_window_requests(), [WindowRequest::Show(Some("token".into())), WindowRequest::Quit]);
     assert_eq!(d.take_window_requests(), []);
 }
+
+// Password fields.
+
+fn password_driver() -> (Driver, Signal<String>) {
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        column((crate::text_input().value(v).password().autofocus(true),)).padding(20.0)
+    });
+    d.update();
+    (d, sig.unwrap())
+}
+
+#[test]
+fn a_password_field_shows_a_dot_per_character_and_keeps_the_text() {
+    let (mut d, value) = password_driver();
+    type_text(&mut d, "héll");
+    let shaped = d.ui.borrow().text.shaped;
+    type_text(&mut d, "o");
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 1, "a key shapes the dots once: its value coming back changes nothing");
+    assert_eq!(value.get_untracked(), "héllo");
+    assert!(d.ui.borrow().find_text("•••••").is_some(), "a dot per character");
+    assert!(d.ui.borrow().find_text("héllo").is_none(), "never the text");
+    press_key(&mut d, KeyEvent::key(Key::Backspace));
+    assert_eq!(value.get_untracked(), "héll");
+    press_key(&mut d, KeyEvent::key(Key::Home));
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    type_text(&mut d, "x");
+    assert_eq!(value.get_untracked(), "hxéll", "edits land where the dots say");
+    press_key(&mut d, KeyEvent::key(Key::End).shift());
+    type_text(&mut d, "y");
+    assert_eq!(value.get_untracked(), "hxy", "a selection of dots replaces those characters");
+}
+
+#[test]
+fn a_password_is_neither_copied_nor_cut() {
+    let (mut d, value) = password_driver();
+    type_text(&mut d, "secret");
+    press_key(&mut d, KeyEvent::typed("a").ctrl());
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    press_key(&mut d, KeyEvent::typed("x").ctrl());
+    assert_eq!(d.take_copy(), None);
+    assert_eq!(value.get_untracked(), "secret");
+}
+
+#[test]
+fn a_password_set_from_outside_shows_as_dots() {
+    let (mut d, value) = password_driver();
+    value.set("ab".into());
+    d.update();
+    assert!(d.ui.borrow().find_text("••").is_some());
+    press_key(&mut d, KeyEvent::key(Key::Home));
+    type_text(&mut d, "x");
+    assert_eq!(value.get_untracked(), "xab");
+    d.paste("cd");
+    d.update();
+    assert_eq!(value.get_untracked(), "xcdab");
+}

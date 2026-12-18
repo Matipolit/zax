@@ -64,14 +64,21 @@ pub struct TextInput {
     autofocus: Prop<bool>,
     enabled: Prop<bool>,
     suggest: Option<Source>,
+    password: bool,
 }
 
 /// A one-line field: its text is `value` (two-way).
 pub fn text_input() -> TextInput {
-    TextInput { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), suggest: None }
+    TextInput { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), suggest: None, password: false }
 }
 
 impl TextInput {
+    /// A password: a dot shows for each character, and nothing of it is copied or cut.
+    pub fn password(mut self) -> TextInput {
+        self.password = true;
+        self
+    }
+
     /// Its text, two-way: typing sets it, setting it replaces the text.
     pub fn value(mut self, value: Signal<String>) -> TextInput {
         self.value = Some(value);
@@ -117,6 +124,9 @@ impl View for TextInput {
         let (holder, text, focus) = editor.build_parts(cx);
         {
             let mut ui = cx.ui.borrow_mut();
+            if self.password {
+                ui.set_password(text);
+            }
             ui.update_style(holder, |s| s.flex_grow = 1.0);
             ui.set_children(field, &[holder]);
         }
