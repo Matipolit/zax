@@ -59,6 +59,8 @@ fn main() {
                 fake.button(BTN_LEFT, 1);
                 fake.button(BTN_LEFT, 0);
             }
+            "press" => fake.button(BTN_LEFT, 1),
+            "release" => fake.button(BTN_LEFT, 0),
             "key" => key(args.next().unwrap().parse().unwrap()),
             "down" => fake.keyboard_key(args.next().unwrap().parse().unwrap(), 1),
             "up" => fake.keyboard_key(args.next().unwrap().parse().unwrap(), 0),

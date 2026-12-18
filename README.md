@@ -92,18 +92,29 @@ fn main() {
   - `banner(text)` (`.tone()`, `.action()`, `.shown()`): grows open and closed.
   - `text_input()` (`.value`, `.placeholder`, `.autofocus`, `.enabled`), `text_area()`
     (`.max_lines`, `.styling`): grows with its lines, then scrolls, keeping the caret in view;
-    `selectable(text)`.
+    `selectable(text)`. Both fields take `.suggest(source)`: completions for the word at the
+    caret (`suggestion(label)` with `.detail()`, `.insert()`), in a popup beside that word; Up and
+    Down, Enter or Tab, Escape, or a click, and the field keeps its focus.
 - **Blocks** (`GALLERY_PART=6` and `7`):
   - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`): paragraphs, headings,
     lists and task lists, quotes, rules, fences, inline styles and links; tables as their source.
-    One text per paragraph or item; a new source of the same shape (a reply streaming) sets texts
-    and builds nothing.
+    One text per paragraph or item; a new source changes only the blocks that changed (a reply
+    streaming sets their texts; a list growing an item builds that item alone).
   - `code_block(code)` (`.lang()`, `.spans()`, `.tints()`, `.wrap()`): a copy button whose icon
     turns to a check for 1.5 s; the code selectable, scrolling sideways unless wrapped.
   - `disclosure(header, body)` (`.open()`): its body built on first open, growing to its height.
   - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;
     `.corners([…])`, a radius per corner; `.stripe(color)`, a bar down a view's side.
   - `cx.clipboard().copy(text)` from a handler; `LineTint`s behind a text's lines.
+- **Chat parts, general** (`GALLERY_PART=8`):
+  - `.selection_group()` on any view: one selection runs across the selectable texts it holds (a
+    drag, Shift and a press, by words or lines after a double or triple press); Ctrl+A takes them
+    all, Ctrl+C copies the parts a blank line apart (rows far from the view too), Escape or a
+    press elsewhere clears it.
+  - A selection dragged past its scroll area's top or bottom scrolls it, faster further out.
+  - `pick_list(rows, selected, key, view)`: rows picked by key; the pointer tints a row, and one
+    highlight slides to the row chosen; Up, Down, Home and End once it has the focus.
+  - `.popup(…)` with `Popup::…().at_text(byte)` stands beside a byte of its view's text.
   - A `for_each` keeps, moves, inserts and removes item views by key, and gives each item a
     `Signal` of its value, so an item whose value changes updates in place. Any change to the
     `Vec` still compares every item to find what changed.

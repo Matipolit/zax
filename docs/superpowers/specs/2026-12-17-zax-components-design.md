@@ -1,14 +1,23 @@
 # zax components: a design language and the pieces Kapelle's window is made of
 
 Status: approved (2026-12-17). Steps 0 (the heavy scene), 1 (values and foundations 1–6), 2
-(foundations 7–10: keyboard, editing, clipboard, popups) and 3 (the basic components) are done;
-step 4 (the universal blocks) is next.
+(foundations 7–10: keyboard, editing, clipboard, popups), 3 (the basic components), 4 (the
+universal blocks) and 5 (the general chat parts) are done; Kapelle's own rows are next, in the
+Kapelle project.
 
 Revised 2026-12-18: zax holds only universal components. What is Kapelle's own (its chat rows:
 the message stripe, tool rows, question and approval cards, queued rows; and the composites: the
 composer, the model picker, the sidebar) moves to the Kapelle project that will use zax, built
 there from zax's parts; there is no such repository yet. What that work finds zax lacks in general
 comes back to zax.
+
+Revised 2026-12-18 (step 5): what Kapelle's chat, composer and sidebar need that any app's would
+was brought forward into zax: selecting across texts (`.selection_group()`, Kapelle's
+ChatSelection: a drag across blocks, copied a blank line apart; this lifts the non-goal of
+selecting across text blocks), scrolling while a selection is held past its area, Markdown lists
+that grow an item at a time without building the list again, suggestions at a field's caret (the
+composer's `/` commands, as general completions), and a list to pick from whose highlight slides
+(`pick_list`, the sidebar's selection).
 
 ## Intent
 
@@ -39,7 +48,7 @@ Spinner, Composer, ModelPicker, Sidebar); read them for what each part shows and
 - Accessibility, keyboard navigation between controls (Tab order), right-to-left text.
 - An input method (zwp_text_input_v3). Dead keys and compose sequences through xkb are in.
 - Selecting across several text blocks at once (Kapelle's ChatSelection). Selecting within one
-  block and copying it is in.
+  block and copying it is in. (Brought in by step 5: `.selection_group()`.)
 - Syntax highlighting of code. A code block takes coloured spans if given them, so Kapelle's core
   can supply them later.
 - Images in the chat, Markdown tables, the primary selection (middle-click paste).
@@ -284,8 +293,10 @@ Each step ends with tests, the gallery updated and screenshots taken, and is pla
    layout per paragraph is left for large drafts.
 3. Basic components. Done.
 4. The universal blocks: stripes, panels (with per-corner radii), disclosures, Markdown, code
-   blocks.
-5. (In the Kapelle project, once it exists:) Kapelle's chat rows and composites.
+   blocks. Done.
+5. The general chat parts: selection groups, scrolling while selecting, lists streaming an item at
+   a time, suggestions, `pick_list`. Done.
+6. (In the Kapelle project, once it exists:) Kapelle's chat rows and composites.
 
 ## How it is checked
 

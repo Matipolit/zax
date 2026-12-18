@@ -280,3 +280,18 @@ streaming Markdown (`streaming_into_the_last_paragraph_shapes_it_alone`): a new 
 nodes: one text per paragraph or list item (`markdown_draws_a_text_per_paragraph_and_item`: 7 texts
   for 5 blocks' texts and 2 bullets); a code block is one text layout
 timings: not taken (the machine was shared); counts only
+
+## 23. General chat parts (2026-12-18, step 5)
+
+idle (headless KWin, `tools/sample.py` 10 s, left still): the chat parts (a pick list, messages in
+  a selection group, a composer with suggestions) 0 wake-ups, 0% CPU; the whole gallery the same
+streaming a list (`a_new_list_item_builds_only_that_item`): a new item shapes 2 texts (the item
+  and its bullet) and builds that item's nodes alone; before, the list was built again whole
+selecting across texts: a drag draws only the members whose part changed; members far from the
+  view (not laid out) are selected and copied from their text, nothing laid out for them
+  (`ctrl_a_in_a_long_list_copies_the_rows_far_from_the_view_too`: 500 rows)
+scrolling while selecting: frames only while the area can still move; held past an area at its
+  end, none (`a_selection_held_past_an_area_that_cant_move_wants_no_frames`)
+found: a horizontal scroll area fitted its content to its own width: code with spaces wrapped
+  instead of scrolling (`a_long_line_with_spaces_scrolls_sideways_too`)
+timings: not taken (the machine was shared); counts only
