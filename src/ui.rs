@@ -121,7 +121,14 @@ struct TextNode {
     edit: Option<Box<EditState>>,
     /// Runs of lines drawn tinted behind the glyphs, across its whole box.
     tints: Vec<LineTint>,
+    /// One line, cut short with an ellipsis when its box is narrower (`elide`); and the
+    /// characters its shape now keeps, if it was cut, with the width it was cut for.
+    elide: bool,
+    elided: Option<(usize, f32)>,
 }
+
+/// What an elided text ends in.
+const ELLIPSIS: &str = "…";
 
 /// A run of a text's lines (its `\n`-separated lines, counted from 0) tinted behind its glyphs,
 /// across the text's whole box: a diff's added and removed lines.
@@ -768,13 +775,13 @@ impl Ui {
 
     /// Text set as `style` says.
     pub fn new_styled_text(&mut self, text: &str, style: TextStyle) -> NodeId {
-        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new() })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new(), elide: false, elided: None })), Style::default())
     }
 
     /// Text made of `spans`, each styled its own way over `style`.
     pub fn new_rich(&mut self, spans: &[Span], style: TextStyle) -> NodeId {
         let (text, spans) = join_spans(spans);
-        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new() })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new(), elide: false, elided: None })), Style::default())
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
@@ -1525,6 +1532,7 @@ impl Ui {
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
                 t.text = text;
                 t.spans = spans;
+                t.elided = None;
                 // The old shape stays for the new one to keep what it can of; what was on screen
                 // stays known until the next pass compares it with the new.
                 if let Some(old) = t.block.take() {
@@ -1535,6 +1543,18 @@ impl Ui {
                 }
             }
             self.group_dirty |= self.in_selection_group(id);
+            self.layout_changed(id);
+        }
+    }
+
+    /// Keeps it to one line, cut short with an ellipsis when its box is narrower.
+    pub fn set_elide(&mut self, id: NodeId, on: bool) {
+        if let Kind::Text(t) = &mut self.node_mut(id).kind
+            && t.elide != on
+        {
+            t.elide = on;
+            t.elided = None;
+            t.block = None;
             self.layout_changed(id);
         }
     }
@@ -1753,7 +1773,8 @@ impl Ui {
             // a paragraph damages its last lines, not all of them).
             // Not with line tints: a reflow moves them while their glyphs may stay, so the whole
             // text is repainted.
-            Some(painted) if same_place && !bars_moved && !matches!(&self.node(id).kind, Kind::Text(t) if !t.tints.is_empty()) => self.damage_text_change(id, &old, &new, &painted),
+            // Nor elided: its shape is a cut of its text, not its text.
+            Some(painted) if same_place && !bars_moved && !matches!(&self.node(id).kind, Kind::Text(t) if !t.tints.is_empty() || t.elide) => self.damage_text_change(id, &old, &new, &painted),
             _ if content || moved || bars_moved || !was_placed => {
                 self.damage_in(old.surface, old_own);
                 if self.node(id).shown {
@@ -1943,9 +1964,13 @@ impl Ui {
             let [left, _, right, _] = node.inset;
             let content_width = (node.size.0 - left - right).max(0.0);
             ensure_block(&mut self.text, t, scale);
+            if t.elide {
+                elide(&mut self.text, t, content_width * scale, scale);
+            }
             let natural = t.natural;
             let block = t.block.as_mut().unwrap();
-            TextSystem::break_lines(block, wrap_width(content_width * scale, natural.max(block_natural(block))));
+            let wrap = if t.elide { None } else { wrap_width(content_width * scale, natural.max(block_natural(block))) };
+            TextSystem::break_lines(block, wrap);
             // Glyph quads come later: at once if it shows (`rasterize_if_in_view`), else once it
             // comes into view.
             if !block.rasterized {
@@ -2140,7 +2165,12 @@ impl Ui {
                 let block = t.block.as_ref().expect("a placed text is shaped");
                 let [left, _, right, _] = n.inset;
                 let content = (n.size.0 - left - right).max(0.0) * ui.scale;
-                assert_eq!(block.broken_at, wrap_width(content, t.natural.max(block_natural(block))), "{id:?} is broken at its content width");
+                if t.elide {
+                    assert_eq!(block.broken_at, None, "{id:?}, elided, is one line");
+                    assert!(block.size.0 <= content + 0.5 || t.elided.is_none(), "{id:?} is cut to its box");
+                } else {
+                    assert_eq!(block.broken_at, wrap_width(content, t.natural.max(block_natural(block))), "{id:?} is broken at its content width");
+                }
             }
             if let Some(state) = n.list.as_deref() {
                 let raw = ui.taffy.style(n.taffy).unwrap().gap.height.into_raw();
@@ -2961,11 +2991,58 @@ fn block_natural(block: &TextBlock) -> f32 {
     if block.broken_at.is_none() { block.size.0 } else { 0.0 }
 }
 
+/// Cuts an elided text's shape to what fits `max` (physical pixels) with an ellipsis, or gives
+/// it back its whole text when that fits: the longest prefix that fits, by bisection over its
+/// characters (a few shapes, and only when its width or text changes).
+fn elide(text: &mut TextSystem, t: &mut TextNode, max: f32, scale: f32) {
+    if t.natural <= max + 0.5 {
+        if t.elided.take().is_some() {
+            t.block = None;
+            ensure_block(text, t, scale);
+        }
+        return;
+    }
+    if t.elided.is_some_and(|(_, at)| at == max) {
+        return;
+    }
+    let bounds: Vec<usize> = t.text.char_indices().map(|(i, _)| i).collect();
+    let shaped = |text: &mut TextSystem, k: usize| {
+        let end = bounds.get(k).copied().unwrap_or(t.text.len());
+        let cut = format!("{}{ELLIPSIS}", t.text[..end].trim_end());
+        // The spans within what is kept; the ellipsis takes the last one's style.
+        let mut spans: Vec<_> = t.spans.iter().filter(|(r, _)| r.start < end).map(|(r, s)| (r.start..r.end.min(end), s.clone())).collect();
+        if let Some(last) = spans.last_mut() {
+            last.0.end = cut.len();
+        }
+        let mut block = text.shape(&cut, &t.style, &spans, scale);
+        let w = TextSystem::size_at(&mut block, None).0;
+        (block, w)
+    };
+    let (mut lo, mut hi) = (0usize, bounds.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if shaped(text, mid).1 <= max + 0.5 { lo = mid } else { hi = mid - 1 }
+    }
+    t.block = Some(shaped(text, lo).0);
+    t.elided = Some((lo, max));
+}
+
 fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taffy::Size<Option<f32>>, available: taffy::Size<AvailableSpace>) -> taffy::Size<f32> {
     // Shaped first, whatever Taffy knows: a changed text's shape says what it painted before.
     ensure_block(text, t, scale);
     if let (Some(width), Some(height)) = (known.width, known.height) {
         return taffy::Size { width, height };
+    }
+    if t.elide {
+        // One line, as wide as it is unless less is given; at its narrowest, nothing (it
+        // gives way to what is beside it).
+        let line = TextSystem::size_at(t.block.as_mut().unwrap(), None).1;
+        let width = match available.width {
+            AvailableSpace::Definite(w) => (t.natural / scale).min(w),
+            AvailableSpace::MinContent => 0.0,
+            AvailableSpace::MaxContent => t.natural / scale,
+        };
+        return taffy::Size { width: known.width.unwrap_or(width), height: known.height.unwrap_or(line / scale) };
     }
     let block = t.block.as_mut().unwrap();
     let limit = known.width.or(match available.width {

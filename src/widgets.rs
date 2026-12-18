@@ -109,11 +109,12 @@ pub struct Text {
     color: Option<Prop<Color>>,
     dim: bool,
     selectable: bool,
+    elide: bool,
 }
 
 /// Text: a string, or a signal or closure that gives one.
 pub fn text(content: impl IntoProp<String>) -> Text {
-    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false }
+    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false, elide: false }
 }
 
 impl Text {
@@ -129,6 +130,13 @@ impl Text {
     }
 
     /// The theme's dim color, for secondary text.
+    /// One line, cut short with an ellipsis when its box is narrower; in a row it gives way to
+    /// what is beside it. Not with `.selectable()`.
+    pub fn elide(mut self) -> Text {
+        self.elide = true;
+        self
+    }
+
     pub fn dim(mut self) -> Text {
         self.dim = true;
         self
@@ -168,7 +176,9 @@ impl View for Text {
             let ui = cx.ui.clone();
             c.bind(move |c| ui.borrow_mut().set_text_color(id, c));
         }
-        if self.selectable {
+        if self.elide {
+            cx.ui.borrow_mut().set_elide(id, true);
+        } else if self.selectable {
             make_selectable(cx, id);
         }
         id
@@ -183,13 +193,14 @@ pub struct Rich {
     color: Option<Prop<Color>>,
     on_link: Option<LinkHandler>,
     selectable: bool,
+    elide: bool,
 }
 
 /// Text made of spans, each with its own weight, style, size, colour, code background or link:
 /// `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`. A link shows in
 /// the theme's link colour, underlines while hovered, and hands its target to `.on_link`.
 pub fn rich(spans: impl IntoProp<Vec<Span>>) -> Rich {
-    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false }
+    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false, elide: false }
 }
 
 impl Rich {
@@ -211,6 +222,12 @@ impl Rich {
     }
 
     /// The user can select it and copy it.
+    /// One line, cut short with an ellipsis when its box is narrower (see `Text::elide`).
+    pub fn elide(mut self) -> Rich {
+        self.elide = true;
+        self
+    }
+
     pub fn selectable(mut self) -> Rich {
         self.selectable = true;
         self
@@ -248,7 +265,9 @@ impl View for Rich {
         if let Some(h) = self.on_link {
             cx.ui.borrow_mut().set_on_link(id, h, Scope::current());
         }
-        if self.selectable {
+        if self.elide {
+            cx.ui.borrow_mut().set_elide(id, true);
+        } else if self.selectable {
             make_selectable(cx, id);
         }
         id
@@ -567,7 +586,7 @@ impl Editor {
             let holder = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
             (id, holder)
         };
-        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false }.build(cx);
+        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false, elide: false }.build(cx);
         {
             let mut ui = cx.ui.borrow_mut();
             ui.update_style(placeholder, |s| {

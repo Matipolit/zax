@@ -2770,3 +2770,54 @@ fn a_switch_rebuilds_its_view_when_its_key_changes_and_only_then() {
     assert!(d.ui.borrow().find_text("page 2").is_some() && d.ui.borrow().find_text("page 1").is_none());
     assert_eq!(d.ui.borrow().node_count(), count, "the old view's nodes are gone");
 }
+
+// Elided text: one line, cut short with an ellipsis.
+
+const LONG_LINE: &str = "a long line of words that will never fit in the box";
+
+fn elide_driver(width: Signal<f32>) -> Driver {
+    let mut d = Driver::new(1.0, (600, 200), Theme::default(), move |_| column((crate::row((text(LONG_LINE).elide().grow(1.0), crate::button("Go"))).gap(8.0).align_center().width(width),)).padding(20.0).align_start());
+    d.update();
+    d
+}
+
+#[test]
+fn an_elided_text_stays_on_one_line_inside_its_box() {
+    let width = crate::reactive::signal(200.0f32);
+    let mut d = elide_driver(width);
+    let id = node(&d, LONG_LINE);
+    let b = d.ui.borrow().bounds(id);
+    let line = Theme::default().type_scale.body.line;
+    assert_eq!(b.h, line, "one line");
+    let button = d.ui.borrow().bounds(parent_of(&d, "Go"));
+    assert!(b.x + b.w <= button.x, "it gives way to the button: {b:?} {button:?}");
+    let glyphs = d.ui.borrow().text_glyphs(id);
+    let right = glyphs.iter().map(|g| g.rect[2]).fold(0.0f32, f32::max);
+    assert!(right <= b.w + 0.5, "its glyphs stay in its box: {right} > {}", b.w);
+    let cut = glyphs.len();
+    let plain = button_driver(|_| crate::AnyView::new(text(LONG_LINE)));
+    let whole = plain.ui.borrow().text_glyphs(node(&plain, LONG_LINE)).len();
+    assert!(cut < whole, "cut short: {cut} of {whole}");
+    width.set(560.0);
+    d.update();
+    assert_eq!(d.ui.borrow().text_glyphs(id).len(), whole, "room enough: all of it, no ellipsis");
+    width.set(200.0);
+    d.update();
+    assert_eq!(d.ui.borrow().text_glyphs(id).len(), cut, "and cut again the same");
+}
+
+#[test]
+fn an_elided_text_that_changes_is_cut_again() {
+    let mut sig = None;
+    let mut d = button_driver(|cx| {
+        let s = cx.signal(LONG_LINE.to_owned());
+        sig = Some(s);
+        crate::AnyView::new(text(move || s.get()).elide().width(150.0))
+    });
+    let other = "another line, just as long, that will not fit either";
+    sig.unwrap().set(other.into());
+    d.update();
+    let id = node(&d, other);
+    let right = d.ui.borrow().text_glyphs(id).iter().map(|g| g.rect[2]).fold(0.0f32, f32::max);
+    assert!(right <= 150.5, "cut to its box again: {right}");
+}
