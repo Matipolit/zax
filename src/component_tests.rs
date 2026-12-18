@@ -1207,3 +1207,111 @@ fn changing_line_tints_repaints_only_the_text() {
     assert!(!region.is_empty() && region.rects().iter().all(|r| own.intersect(r) == *r));
     assert!(!touches(&region, extent(&d, "after")));
 }
+
+// Step 4: panels and disclosures.
+
+use crate::components::{PanelPart, disclosure, panel};
+
+#[test]
+fn a_panel_is_a_sunken_column_rounded_at_its_ends() {
+    let (d, p) = box_driver(|_| crate::AnyView::new(panel((text("one"), text("two")))));
+    let t = Theme::default();
+    assert_eq!(background(&d, p), Some(t.sunken));
+    let (one, two) = (d.ui.borrow().bounds(node(&d, "one")), d.ui.borrow().bounds(node(&d, "two")));
+    assert!(two.y > one.y, "a column");
+    let quads: Vec<_> = instances(&d, d.ui.borrow().extent(p)).into_iter().filter(|i| i.color == t.sunken).collect();
+    assert_eq!(quads[0].params[0], crate::radius::MEDIUM);
+}
+
+#[test]
+fn panel_parts_round_only_their_ends() {
+    let m = crate::radius::MEDIUM;
+    for (part, want) in [(PanelPart::First, [m, m, 0.0, 0.0]), (PanelPart::Middle, [0.0; 4]), (PanelPart::Last, [0.0, 0.0, m, m]), (PanelPart::Only, [m; 4])] {
+        let (d, b) = box_driver(move |_| crate::AnyView::new(column((text("row"),)).padding(8.0).panel_part(part)));
+        let t = Theme::default();
+        assert_eq!(background(&d, b), Some(t.sunken));
+        let q = instances(&d, d.ui.borrow().extent(b)).into_iter().find(|i| i.color == t.sunken).unwrap();
+        assert_eq!(q.uv, want, "{part:?}");
+    }
+}
+
+/// A disclosure headed "Details" whose body says "Inside", counting its builds; then a text
+/// "Next" under it.
+fn disclosure_driver() -> (Driver, Signal<bool>, Rc<Cell<u32>>) {
+    let builds = Rc::new(Cell::new(0));
+    let b = builds.clone();
+    let mut sig = None;
+    let d = button_driver(|cx| {
+        let open = cx.signal(false);
+        sig = Some(open);
+        crate::AnyView::new(column((
+            disclosure(text("Details"), move || {
+                b.set(b.get() + 1);
+                column((text("Inside"), text("More inside")))
+            })
+            .open(open),
+            text("Next"),
+        )))
+    });
+    (d, sig.unwrap(), builds)
+}
+
+#[test]
+fn a_disclosure_builds_its_body_on_first_open() {
+    let (mut d, open, builds) = disclosure_driver();
+    assert!(d.ui.borrow().find_text("Inside").is_none());
+    assert_eq!(builds.get(), 0);
+    click(&mut d, "Details");
+    assert!(open.get_untracked(), "a click on its header opens it");
+    assert_eq!(builds.get(), 1);
+    assert!(d.ui.borrow().find_text("Inside").is_some());
+}
+
+#[test]
+fn a_disclosure_opens_to_its_bodys_height_and_turns_its_chevron() {
+    let (mut d, open, _) = disclosure_driver();
+    let header = d.ui.borrow().parent(node(&d, "Details")).unwrap();
+    let chevron = d.ui.borrow().children(header)[0];
+    open.set(true);
+    d.update();
+    settle(&mut d, Instant::now());
+    let (inside, more, next) = (d.ui.borrow().bounds(node(&d, "Inside")), d.ui.borrow().bounds(node(&d, "More inside")), d.ui.borrow().bounds(node(&d, "Next")));
+    assert!(next.y >= more.y + more.h - 0.5 && inside.y > d.ui.borrow().bounds(header).y, "open to its whole body");
+    assert_eq!(d.ui.borrow().rotation_of(chevron), 90.0);
+    assert!(!d.animating());
+}
+
+#[test]
+fn a_closed_disclosure_keeps_its_body_and_takes_no_place() {
+    let (mut d, open, builds) = disclosure_driver();
+    open.set(true);
+    d.update();
+    settle(&mut d, Instant::now());
+    open.set(false);
+    d.update();
+    settle(&mut d, Instant::now());
+    let header = d.ui.borrow().bounds(d.ui.borrow().parent(node(&d, "Details")).unwrap());
+    let next = d.ui.borrow().bounds(node(&d, "Next"));
+    assert_eq!(next.y, header.y + header.h, "the next view right under the header");
+    open.set(true);
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(builds.get(), 1, "opened again, not built again");
+}
+
+#[test]
+fn a_disclosure_toggled_mid_way_retargets_and_settles() {
+    let (mut d, open, builds) = disclosure_driver();
+    open.set(true);
+    d.update();
+    let start = Instant::now();
+    d.animate(start + Duration::from_millis(60));
+    d.update();
+    open.set(false);
+    d.update();
+    settle(&mut d, start + Duration::from_millis(60));
+    let header = d.ui.borrow().bounds(d.ui.borrow().parent(node(&d, "Details")).unwrap());
+    assert_eq!(d.ui.borrow().bounds(node(&d, "Next")).y, header.y + header.h);
+    assert_eq!(builds.get(), 1);
+    assert!(!d.animating());
+}

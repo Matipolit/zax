@@ -1,6 +1,7 @@
 //! The components: finished parts built from the views in `widgets`, every value taken from the
 //! theme (see the components design in `docs/superpowers/specs`).
 
+mod blocks;
 mod buttons;
 mod chips;
 mod controls;
@@ -9,6 +10,8 @@ mod menus;
 mod status;
 pub(crate) mod tooltip;
 
+pub use blocks::{Disclosure, Panel, PanelPart, disclosure, panel};
+pub(crate) use blocks::apply_panel_part;
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};
 pub use controls::{Segmented, Toggle, segmented, toggle};

@@ -278,6 +278,7 @@ pub(crate) enum Modifier {
     Height(Prop<f32>),
     Tooltip(Prop<String>),
     Corners([f32; 4]),
+    PanelPart(crate::components::PanelPart),
     Stripe(Prop<Color>),
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
 }
@@ -323,6 +324,10 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
         Modifier::Tooltip(words) => crate::components::tooltip::attach(cx, id, words),
         Modifier::Corners(c) => ui.borrow_mut().set_corners(id, Some(c)),
+        Modifier::PanelPart(part) => {
+            let theme = cx.theme.clone();
+            crate::components::apply_panel_part(cx, id, part, &theme);
+        }
         Modifier::Stripe(p) => p.bind(move |c| ui.borrow_mut().set_stripe(id, Some(c))),
         Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
     }
@@ -416,6 +421,12 @@ pub trait ViewExt: View + Sized {
     /// rounded only at the panel's ends).
     fn corners(self, corners: [f32; 4]) -> Styled<Self> {
         styled(self, Modifier::Corners(corners))
+    }
+
+    /// That part of a panel spread over a list's rows: `sunken`, rounded only at the panel's
+    /// ends (see `components::panel`).
+    fn panel_part(self, part: crate::components::PanelPart) -> Styled<Self> {
+        styled(self, Modifier::PanelPart(part))
     }
 
     /// A 3 px bar down its left side, inside its box: a quote's, a speaker's. Give it room with

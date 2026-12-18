@@ -1198,6 +1198,14 @@ impl Ui {
     }
 
     /// Turns an icon clockwise by `degrees` about its centre, within its box: a paint change.
+    /// An icon's turn, degrees.
+    pub fn rotation_of(&self, id: NodeId) -> f32 {
+        match &self.node(id).kind {
+            Kind::Icon(i) => i.rotation.to_degrees(),
+            _ => 0.0,
+        }
+    }
+
     pub fn set_rotation(&mut self, id: NodeId, degrees: f32) {
         let r = degrees.to_radians();
         if let Kind::Icon(i) = &self.node(id).kind
