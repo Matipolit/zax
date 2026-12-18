@@ -405,6 +405,18 @@ pub struct TextBlock {
 }
 
 impl TextBlock {
+    /// Takes `color` for what has no colour of its own: its glyphs are made again, its shaping
+    /// and line breaks kept.
+    pub fn recolor(&mut self, color: [f32; 4]) {
+        if self.style.color != color {
+            self.style.color = color;
+            self.rasterized = false;
+            for p in &mut self.paras {
+                p.rasterized = false;
+            }
+        }
+    }
+
     /// The paragraph holding byte `at` (a line break belongs to the paragraph it ends).
     pub fn para_at(&self, at: usize) -> usize {
         self.paras.partition_point(|p| p.range.end < at).min(self.paras.len().saturating_sub(1))
@@ -700,10 +712,10 @@ impl TextSystem {
             Self::break_lines(block, broken_at);
         }
         block.rasterized = true;
-        let scale = block.scale;
+        let (scale, color) = (block.scale, block.style.color);
         for p in &mut block.paras {
             if !p.rasterized {
-                self.rasterize_para(p, scale);
+                self.rasterize_para(p, scale, color);
             }
         }
         let mut ink = Rect::EMPTY;
@@ -718,8 +730,10 @@ impl TextSystem {
         block.links = links;
     }
 
-    /// Makes one paragraph's quads, relative to its own origin.
-    fn rasterize_para(&mut self, para: &mut Para, scale: f32) {
+    /// Makes one paragraph's quads, relative to its own origin; what has no colour of its own is
+    /// `color`, the text's (so a new colour rasterizes again, without shaping again).
+    fn rasterize_para(&mut self, para: &mut Para, scale: f32, color: [f32; 4]) {
+        let text_color = color;
         para.rasterized = true;
         let mut glyphs = Vec::new();
         let mut decor = Vec::new();
@@ -734,7 +748,7 @@ impl TextSystem {
                 if brush.hidden {
                     continue;
                 }
-                let color = brush.color;
+                let color = para.spans.get(brush.span as usize).and_then(|(_, s)| s.color).unwrap_or(text_color);
                 // What its span draws besides glyphs: a background, a link's place, decorations.
                 let (x0, x1) = (run.offset(), run.offset() + run.advance());
                 let row = |y0: f32, y1: f32| Rect { x0: x0.floor() as i32, y0: y0.floor() as i32, x1: x1.ceil() as i32, y1: y1.ceil() as i32 };
@@ -760,7 +774,7 @@ impl TextSystem {
                 for (d, m) in [(&run.style().underline, (rm.underline_offset, rm.underline_size)), (&run.style().strikethrough, (rm.strikethrough_offset, rm.strikethrough_size))] {
                     if let Some(d) = d {
                         let r = bar(d.offset.unwrap_or(m.0), d.size.unwrap_or(m.1));
-                        decor.push(Instance::quad(r, d.brush.color, 0.0, 0.0));
+                        decor.push(Instance::quad(r, color, 0.0, 0.0));
                         ink = ink.union(&r);
                     }
                 }

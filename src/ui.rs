@@ -1157,8 +1157,11 @@ impl Ui {
             self.repaint(id, |ui| {
                 if let Kind::Text(t) = &mut ui.node_mut(id).kind {
                     t.style.color = color;
-                    // The color is in the glyph quads: reshaping keeps the line breaks and the size.
-                    t.block = None;
+                    // The colour is in the glyph quads alone: they are made again, the shaping
+                    // and line breaks kept.
+                    if let Some(b) = t.block.as_mut() {
+                        b.recolor(color);
+                    }
                 }
             });
         }
@@ -2124,6 +2127,11 @@ impl Ui {
         if self.node(id).placed {
             s.set(self.node(id).size);
         }
+    }
+
+    /// How far it is moved from where layout put it, logical.
+    pub fn offset_of(&self, id: NodeId) -> (f32, f32) {
+        self.node(id).offset
     }
 
     /// Its scale about its centre.

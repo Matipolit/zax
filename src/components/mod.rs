@@ -3,10 +3,12 @@
 
 mod buttons;
 mod chips;
+mod controls;
 pub(crate) mod tooltip;
 
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};
+pub use controls::{Segmented, Toggle, segmented, toggle};
 
 use crate::theme::Theme;
 use crate::ui::Color;

@@ -376,3 +376,145 @@ fn a_separator_is_a_hairline_across_its_column_or_row() {
     assert_eq!((b.w, b.h), (1.0, 40.0), "down its row");
     assert_eq!(background(&d, rule), Some(Theme::default().border));
 }
+
+// Toggles and segmented choices.
+
+use crate::components::{segmented, toggle};
+
+/// A toggle beside a label; the toggle's track and knob.
+fn toggle_driver() -> (Driver, Signal<bool>, NodeId, NodeId) {
+    let mut sig = None;
+    let d = button_driver(|cx| {
+        let on = cx.signal(false);
+        sig = Some(on);
+        crate::AnyView::new(crate::row((toggle(on), text("Wi-Fi"))).gap(8.0))
+    });
+    let row = d.ui.borrow().parent(node(&d, "Wi-Fi")).unwrap();
+    let track = d.ui.borrow().children(row)[0];
+    let knob = d.ui.borrow().children(track)[0];
+    (d, sig.unwrap(), track, knob)
+}
+
+fn click_node(d: &mut Driver, id: NodeId) {
+    let b = d.ui.borrow().bounds(id);
+    d.pointer_move(b.x + b.w / 2.0, b.y + b.h / 2.0);
+    d.press();
+    d.release();
+    d.update();
+}
+
+#[test]
+fn a_toggle_flips_on_click_and_its_knob_slides_then_settles() {
+    let (mut d, on, track, knob) = toggle_driver();
+    let t = Theme::default();
+    let b = d.ui.borrow().bounds(track);
+    assert_eq!((b.w, b.h), (36.0, 20.0));
+    assert_eq!(d.ui.borrow().offset_of(knob), (0.0, 0.0));
+    click_node(&mut d, track);
+    assert!(on.get_untracked(), "a click turns it on");
+    let start = Instant::now();
+    d.animate(start + Duration::from_millis(50));
+    d.update();
+    let mid = d.ui.borrow().offset_of(knob).0;
+    assert!(mid > 0.0 && mid < 16.0, "the knob on its way: {mid}");
+    d.pointer_leave();
+    settle(&mut d, start);
+    assert_eq!(d.ui.borrow().offset_of(knob), (16.0, 0.0), "at the far end");
+    assert_eq!(background(&d, track), Some(t.accent));
+    assert!(!d.animating());
+}
+
+#[test]
+fn a_toggle_clicked_twice_mid_slide_ends_where_it_started() {
+    let (mut d, on, track, knob) = toggle_driver();
+    click_node(&mut d, track);
+    let start = Instant::now();
+    d.animate(start + Duration::from_millis(50));
+    d.update();
+    click_node(&mut d, track);
+    assert!(!on.get_untracked());
+    settle(&mut d, start + Duration::from_millis(50));
+    assert_eq!(d.ui.borrow().offset_of(knob), (0.0, 0.0));
+}
+
+#[test]
+fn setting_a_toggles_signal_from_outside_moves_it() {
+    let (mut d, on, _, knob) = toggle_driver();
+    on.set(true);
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(d.ui.borrow().offset_of(knob), (16.0, 0.0));
+}
+
+/// A segmented choice of `options`; its choices (by their labels' parents) and pill.
+fn segmented_driver(options: &[&'static str], chosen: usize) -> (Driver, Signal<usize>) {
+    let mut sig = None;
+    let options: Vec<&'static str> = options.to_vec();
+    let d = button_driver(|cx| {
+        let s = cx.signal(chosen);
+        sig = Some(s);
+        crate::AnyView::new(segmented(options.clone(), s))
+    });
+    (d, sig.unwrap())
+}
+
+fn pill_of(d: &Driver, first: &str) -> NodeId {
+    let choice = parent_of(d, first);
+    let inner = d.ui.borrow().parent(choice).unwrap();
+    d.ui.borrow().children(inner)[0]
+}
+
+#[test]
+fn segmented_choices_share_one_width() {
+    let (d, _) = segmented_driver(&["A", "Longer", "Mid"], 0);
+    let widths: Vec<f32> = ["A", "Longer", "Mid"].iter().map(|l| d.ui.borrow().bounds(parent_of(&d, l)).w).collect();
+    assert!(widths.iter().all(|w| *w == widths[0]), "equal: {widths:?}");
+    assert!(widths[0] >= d.ui.borrow().bounds(node(&d, "Longer")).w, "as wide as the widest label");
+}
+
+#[test]
+fn choosing_a_segment_slides_the_pill_and_shapes_nothing() {
+    let (mut d, selected) = segmented_driver(&["Ask", "Edit", "Auto"], 0);
+    let pill = pill_of(&d, "Ask");
+    let auto = d.ui.borrow().bounds(parent_of(&d, "Auto"));
+    assert_eq!(d.ui.borrow().bounds(pill).x, d.ui.borrow().bounds(parent_of(&d, "Ask")).x, "under the chosen one");
+    click(&mut d, "Auto");
+    assert_eq!(selected.get_untracked(), 2);
+    let shaped = d.ui.borrow().text.shaped;
+    let start = Instant::now();
+    for i in 1..60 {
+        d.animate(start + Duration::from_millis(16 * i));
+        d.update();
+    }
+    assert_eq!(d.ui.borrow().text.shaped, shaped, "the labels' colours ease without shaping them again");
+    let p = d.ui.borrow().bounds(pill);
+    assert_eq!((p.x, p.w), (auto.x, auto.w), "under Auto");
+    assert!(!d.animating());
+}
+
+#[test]
+fn a_selected_index_out_of_range_shows_no_pill_and_does_not_panic() {
+    let (mut d, selected) = segmented_driver(&["One", "Two"], 5);
+    let pill = pill_of(&d, "One");
+    assert!(!d.ui.borrow().is_shown(pill));
+    selected.set(1);
+    d.update();
+    settle(&mut d, Instant::now());
+    assert!(d.ui.borrow().is_shown(pill));
+}
+
+#[test]
+fn a_new_text_colour_recolours_its_glyphs_without_shaping_again() {
+    let mut sig = None;
+    let mut d = button_driver(|cx| {
+        let c = cx.signal([1.0, 0.0, 0.0, 1.0]);
+        sig = Some(c);
+        crate::AnyView::new(text("coloured").color(move || c.get()))
+    });
+    let c = sig.unwrap();
+    let shaped = d.ui.borrow().text.shaped;
+    c.set([0.0, 0.0, 1.0, 1.0]);
+    d.update();
+    assert_eq!(d.ui.borrow().text.shaped, shaped, "no shaping for a colour");
+    assert!(glyph_colors(&d, node(&d, "coloured")).iter().all(|g| *g == [0.0, 0.0, 1.0, 1.0]), "every glyph in the new colour");
+}
