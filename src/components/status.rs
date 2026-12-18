@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use taffy::{AlignItems, Dimension, JustifyContent, Style};
 
+use super::Tone;
 use super::chips::appear;
 use crate::icons::Icon;
 use crate::reactive::{self, Signal};
@@ -183,5 +184,95 @@ impl View for Elapsed {
             }
         });
         id
+    }
+}
+
+// Banners.
+
+pub struct Banner {
+    text: Prop<String>,
+    tone: Tone,
+    action: Option<(Prop<String>, crate::ui::Handler)>,
+    shown: Prop<bool>,
+}
+
+/// An inline message (an error, a warning) with its tone's icon, on its tone's soft colour,
+/// perhaps with an action. Shown, it grows open to its height, fading in and sliding down 8 px
+/// (`standard`); hidden, it closes the same way and paints nothing.
+pub fn banner(text: impl IntoProp<String>) -> Banner {
+    Banner { text: text.into_prop(), tone: Tone::Warning, action: None, shown: Prop::Const(true) }
+}
+
+impl Banner {
+    pub fn tone(mut self, tone: Tone) -> Banner {
+        self.tone = tone;
+        self
+    }
+
+    /// A small button at its end.
+    pub fn action(mut self, label: impl IntoProp<String>, f: impl FnMut() + 'static) -> Banner {
+        self.action = Some((label.into_prop(), Rc::new(std::cell::RefCell::new(f))));
+        self
+    }
+
+    /// Whether it shows (true unless told).
+    pub fn shown(mut self, shown: impl IntoProp<bool>) -> Banner {
+        self.shown = shown.into_prop();
+        self
+    }
+}
+
+/// How far a banner slides down as it opens.
+const SLIDE: f32 = 8.0;
+
+impl View for Banner {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let tone = self.tone;
+        let glyph = if tone == Tone::Positive { Icon::CircleCheck } else { Icon::CircleAlert };
+        let words = match self.text {
+            Prop::Const(s) => crate::widgets::text(s),
+            Prop::Dyn(f) => crate::widgets::text(move || f()),
+        };
+        let mut parts = vec![
+            crate::view::AnyView::new(icon(glyph).size(16.0).color(tone.color(&theme))),
+            crate::view::AnyView::new(words.size(theme.type_scale.small.size).color(theme.text).grow(1.0)),
+        ];
+        if let Some((label, f)) = self.action {
+            parts.push(crate::view::AnyView::new(super::button(label).small().ghost().on_click(move || (f.borrow_mut())())));
+        }
+        let [r, g, b, _] = tone.color(&theme);
+        let measured = reactive::signal((0.0f32, 0.0f32));
+        let card = crate::widgets::row(parts)
+            .gap(crate::theme::space::S)
+            .padding(crate::theme::space::M)
+            .align_center()
+            .background(crate::theme::over(theme.surface, tone.soft(&theme)))
+            .border(1.0, [r, g, b, 0.3])
+            .radius(crate::theme::radius::MEDIUM)
+            .measure(measured)
+            .layout(|s: &mut Style| s.flex_shrink = 0.0)
+            .build(cx);
+        let outer = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: taffy::FlexDirection::Column, size: taffy::Size { width: Dimension::auto(), height: Dimension::length(0.0) }, ..Style::default() });
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_children(outer, &[card]);
+            ui.set_clip(outer, true);
+        }
+        // Opening: from closed when built, to whatever `shown` says.
+        let want = reactive::signal(false);
+        let open = crate::motion::animated(Prop::Dyn(Rc::new(move || if want.get() { 1.0f32 } else { 0.0 })), theme.motion.standard);
+        let ui = cx.ui.clone();
+        reactive::effect(move || {
+            let g = open.get();
+            let h = measured.get().1 * g;
+            let mut ui = ui.borrow_mut();
+            ui.update_style(outer, |s| s.size.height = Dimension::length(h));
+            ui.set_opacity(outer, g);
+            ui.set_visible(outer, g > 0.0);
+            ui.set_offset(card, (0.0, -SLIDE * (1.0 - g)));
+        });
+        self.shown.bind(move |s| want.set(s));
+        outer
     }
 }

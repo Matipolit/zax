@@ -806,3 +806,64 @@ fn a_state_mark_animates_only_on_change_and_settles() {
     d.update();
     assert!(!d.animating(), "the same status again changes nothing");
 }
+
+// Banners.
+
+use crate::components::banner;
+
+/// A banner; its card (the text's row) and the clipping box around it.
+fn banner_driver(make: impl FnOnce(&mut crate::Cx) -> crate::AnyView) -> (Driver, NodeId, NodeId) {
+    let d = button_driver(make);
+    let card = parent_of(&d, "Connection lost");
+    let outer = d.ui.borrow().parent(card).unwrap();
+    (d, card, outer)
+}
+
+#[test]
+fn a_banner_grows_in_and_settles() {
+    let (mut d, card, outer) = banner_driver(|_| crate::AnyView::new(banner("Connection lost").width(300.0)));
+    assert!(d.ui.borrow().bounds(outer).h < 1.0, "it starts closed");
+    settle(&mut d, Instant::now());
+    let (o, c) = (d.ui.borrow().bounds(outer), d.ui.borrow().bounds(card));
+    assert!(c.h >= 40.0, "a card: {c:?}");
+    assert_eq!(o.h, c.h, "open to its card's height");
+    assert_eq!(d.ui.borrow().opacity_of(outer), 1.0);
+    assert!(!d.animating());
+}
+
+#[test]
+fn hiding_a_banner_shrinks_it_to_nothing() {
+    let mut sig = None;
+    let (mut d, _, outer) = banner_driver(|cx| {
+        let shown = cx.signal(true);
+        sig = Some(shown);
+        crate::AnyView::new(banner("Connection lost").shown(shown).width(300.0))
+    });
+    settle(&mut d, Instant::now());
+    sig.unwrap().set(false);
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(d.ui.borrow().bounds(outer).h, 0.0);
+    assert!(!d.ui.borrow().is_shown(outer), "and paints nothing");
+}
+
+#[test]
+fn a_banners_action_runs() {
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let (mut d, _, _) = banner_driver(move |_| crate::AnyView::new(banner("Connection lost").action("Retry", move || r.set(r.get() + 1)).width(400.0)));
+    settle(&mut d, Instant::now());
+    click(&mut d, "Retry");
+    assert_eq!(runs.get(), 1);
+}
+
+#[test]
+fn a_banners_tone_picks_its_icon_and_colours() {
+    let t = Theme::default();
+    let (mut d, card, _) = banner_driver(|_| crate::AnyView::new(banner("Connection lost").tone(Tone::Positive).width(300.0)));
+    settle(&mut d, Instant::now());
+    assert_eq!(background(&d, card), Some(over(t.surface, Tone::Positive.soft(&t))));
+    let glyph = d.ui.borrow().children(card)[0];
+    let r = d.ui.borrow().extent(glyph);
+    assert!(instances(&d, r).iter().any(|i| i.color == t.positive), "the icon in the tone's colour");
+}
