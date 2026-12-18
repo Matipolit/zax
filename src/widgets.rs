@@ -555,11 +555,12 @@ pub struct Popup {
     grab: bool,
     input: bool,
     radius: Option<f32>,
+    at: Option<Signal<usize>>,
 }
 
 impl Popup {
     fn on(side: Side) -> Popup {
-        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None }
+        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None, at: None }
     }
 
     pub fn below() -> Popup {
@@ -608,6 +609,13 @@ impl Popup {
     /// A tooltip's: the pointer passes through it.
     pub fn no_input(mut self) -> Popup {
         self.input = false;
+        self
+    }
+
+    /// Beside byte `at` of its view's text (an editor's or a selectable text's), not its box: a
+    /// field's suggestions beside the word they complete. It follows the byte as it changes.
+    pub fn at_text(mut self, at: Signal<usize>) -> Popup {
+        self.at = Some(at);
         self
     }
 
@@ -683,6 +691,7 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
         ui.set_children(root, &[card]);
         ui.set_opacity(root, 0.0);
         ui.open_popup(root, anchor, PopupSpec { side: spec.side, align: spec.align, gap: spec.gap, grab: spec.grab, input: spec.input, margin }, Some(open));
+        ui.set_popup_at(root, spec.at);
         (root, card)
     };
     let shown = reactive::signal(false);

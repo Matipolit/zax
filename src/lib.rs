@@ -78,7 +78,7 @@ pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space
 pub use view::{AnyView, Clipboard, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq};
 pub use motion::{Ease, Transition};
 pub use text::{Span, SpanStyle, span};
-pub use components::{MenuItem, PanelPart, Status, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, text_area, text_input, toggle};
+pub use components::{MenuItem, PanelPart, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};
 pub use widgets::{Editor, Popup, Rows, column, editor, for_each, for_rows, icon, rich, row, scroll, spinner, text};
 
 #[cfg(test)]

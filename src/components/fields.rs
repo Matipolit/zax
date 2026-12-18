@@ -7,11 +7,12 @@ use std::rc::Rc;
 use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, LengthPercentageAuto, Style};
 
 use super::buttons::DISABLED;
+use super::suggest::{self, Source, Suggestions};
 use crate::motion;
 use crate::reactive::{self, Signal};
 use crate::style::StyleRun;
 use crate::theme::{radius, space};
-use crate::ui::{Axes, BoxStyle, CursorShape, NodeId};
+use crate::ui::{Axes, BoxStyle, CursorShape, NodeId, Side};
 use crate::view::{Cx, IntoProp, Prop, View};
 use crate::widgets::{Editor, StyleHook, Text, text};
 
@@ -62,11 +63,12 @@ pub struct TextInput {
     placeholder: Prop<String>,
     autofocus: Prop<bool>,
     enabled: Prop<bool>,
+    suggest: Option<Source>,
 }
 
 /// A one-line field: its text is `value` (two-way).
 pub fn text_input() -> TextInput {
-    TextInput { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true) }
+    TextInput { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), suggest: None }
 }
 
 impl TextInput {
@@ -92,6 +94,13 @@ impl TextInput {
         self.enabled = on.into_prop();
         self
     }
+
+    /// Offers what `source` gives for its text and caret in a popup below the word it replaces
+    /// (see `components::suggest`).
+    pub fn suggest(mut self, source: impl Fn(&str, usize) -> Option<Suggestions> + 'static) -> TextInput {
+        self.suggest = Some(Rc::new(source));
+        self
+    }
 }
 
 impl View for TextInput {
@@ -112,6 +121,9 @@ impl View for TextInput {
             ui.set_children(field, &[holder]);
         }
         dress(cx, field, text, focus, self.enabled, self.autofocus);
+        if let Some(source) = self.suggest {
+            suggest::attach(cx, field, text, value, focus, source, Side::Below);
+        }
         field
     }
 }
@@ -125,12 +137,13 @@ pub struct TextArea {
     enabled: Prop<bool>,
     max_lines: usize,
     styling: Option<StyleHook>,
+    suggest: Option<Source>,
 }
 
 /// A field of several lines: as tall as its text (one line at least) up to `max_lines`, its
 /// height following its lines (`standard`); past that it scrolls, keeping the caret in view.
 pub fn text_area() -> TextArea {
-    TextArea { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), max_lines: 8, styling: None }
+    TextArea { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), max_lines: 8, styling: None, suggest: None }
 }
 
 impl TextArea {
@@ -157,6 +170,13 @@ impl TextArea {
     /// The most lines it grows to before it scrolls (8 unless told).
     pub fn max_lines(mut self, n: usize) -> TextArea {
         self.max_lines = n.max(1);
+        self
+    }
+
+    /// Offers what `source` gives for its text and caret in a popup above the word it replaces
+    /// (a composer's commands: see `components::suggest`).
+    pub fn suggest(mut self, source: impl Fn(&str, usize) -> Option<Suggestions> + 'static) -> TextArea {
+        self.suggest = Some(Rc::new(source));
         self
     }
 
@@ -218,6 +238,9 @@ impl View for TextArea {
             ui.borrow_mut().update_style(field, |s| s.size.height = Dimension::length(h));
         });
         dress(cx, field, text, focus, self.enabled, self.autofocus);
+        if let Some(source) = self.suggest {
+            suggest::attach(cx, field, text, value, focus, source, Side::Above);
+        }
         field
     }
 }

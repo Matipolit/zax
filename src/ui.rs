@@ -2538,7 +2538,10 @@ impl Ui {
         }
         let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
         let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));
-        self.set_focus(target);
+        // In a field's suggestions, choosing one leaves the field its focus.
+        if target.is_some() || !self.pointer_in_keyless_popup() {
+            self.set_focus(target);
+        }
         if let Some(n) = target.filter(|&n| self.is_editing(n)) {
             self.edit_press(n, x, y, clicks);
             // A drag that started in the field's padding selects in its text.

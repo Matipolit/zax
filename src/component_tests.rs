@@ -1999,3 +1999,168 @@ fn a_selection_held_past_an_area_that_cant_move_wants_no_frames() {
     d.update();
     assert!(!d.animating());
 }
+
+// Suggestions at the caret.
+
+use crate::components::{Suggestions, suggestion};
+
+/// Kapelle's `/` commands: while the caret is in a first word that starts with a slash, the
+/// commands that begin with what follows it.
+fn slash(text: &str, caret: usize) -> Option<Suggestions> {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    if !text.starts_with('/') || caret < 1 || caret > end {
+        return None;
+    }
+    let query = &text[1..end];
+    let items = ["clear", "compact", "config", "help"].into_iter().filter(|c| c.starts_with(query)).map(|c| suggestion(format!("/{c}")).detail("does a thing").insert(format!("/{c} "))).collect();
+    Some(Suggestions { range: 0..end, items })
+}
+
+fn suggest_driver() -> (Driver, Signal<String>) {
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        column((crate::text_area().value(v).suggest(slash).autofocus(true), text("elsewhere"))).padding(20.0).gap(200.0).align_start()
+    });
+    d.update();
+    (d, sig.unwrap())
+}
+
+fn type_text(d: &mut Driver, s: &str) {
+    for c in s.chars() {
+        press_key(d, KeyEvent::typed(&c.to_string()));
+    }
+}
+
+/// Its fade over, whether no popup is left.
+fn closed(d: &mut Driver) -> bool {
+    run_for(d, Instant::now(), 400);
+    d.ui.borrow().popups().is_empty()
+}
+
+fn shown(d: &Driver, label: &str) -> bool {
+    d.ui.borrow().popups().iter().any(|&p| !d.ui.borrow().popup_is_dismissed(p)) && d.ui.borrow().find_text(label).is_some()
+}
+
+#[test]
+fn a_slash_opens_the_suggestions_beside_its_word() {
+    let (mut d, _) = suggest_driver();
+    type_text(&mut d, "/c");
+    let popups = d.ui.borrow().popups();
+    assert_eq!(popups.len(), 1, "opened");
+    for l in ["/clear", "/compact", "/config"] {
+        assert!(shown(&d, l), "{l}");
+    }
+    assert!(d.ui.borrow().find_text("/help").is_none(), "only those that match");
+    let text = d.ui.borrow().focused().unwrap();
+    let word = d.ui.borrow().position_of(text, 0).unwrap();
+    let anchor = d.ui.borrow().popup_info(popups[0]).unwrap().anchor;
+    assert_eq!(anchor[0], word.x.round() as i32, "at the word's start, not the field's");
+    type_text(&mut d, "l");
+    assert!(d.ui.borrow().find_text("/compact").is_none(), "filtered as it is typed");
+    assert_eq!(d.ui.borrow().popup_info(popups[0]).unwrap().anchor[0], anchor[0], "and it stays where the word starts");
+}
+
+#[test]
+fn arrows_move_the_highlight_and_enter_takes_it() {
+    let (mut d, value) = suggest_driver();
+    type_text(&mut d, "/c");
+    press_key(&mut d, KeyEvent::key(Key::Down));
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(value.get_untracked(), "/compact ", "the second, in place of the word; no line break");
+    let text = d.ui.borrow().focused().unwrap();
+    assert_eq!(d.ui.borrow().selection(text), Some(9..9), "the caret after it");
+    assert!(closed(&mut d), "closed: the caret left the word");
+}
+
+#[test]
+fn up_from_the_first_goes_to_the_last_and_tab_takes_it() {
+    let (mut d, value) = suggest_driver();
+    type_text(&mut d, "/c");
+    press_key(&mut d, KeyEvent::key(Key::Up));
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    assert_eq!(value.get_untracked(), "/config ");
+}
+
+#[test]
+fn escape_closes_them_until_the_word_is_gone() {
+    let (mut d, value) = suggest_driver();
+    type_text(&mut d, "/c");
+    press_key(&mut d, KeyEvent::key(Key::Escape));
+    assert!(closed(&mut d));
+    type_text(&mut d, "o");
+    assert!(closed(&mut d), "still closed");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(value.get_untracked(), "/co\n", "closed, Enter is the field's again");
+    value.set(String::new());
+    d.update();
+    type_text(&mut d, "/h");
+    assert!(shown(&d, "/help"), "a new word opens them again");
+}
+
+#[test]
+fn clicking_one_takes_it_and_keeps_the_focus() {
+    let (mut d, value) = suggest_driver();
+    type_text(&mut d, "/c");
+    let text = d.ui.borrow().focused().unwrap();
+    let p = d.ui.borrow().popups()[0];
+    d.pointer_surface(Some(p));
+    click(&mut d, "/clear");
+    d.pointer_surface(None);
+    assert_eq!(value.get_untracked(), "/clear ");
+    assert_eq!(d.ui.borrow().focused(), Some(text), "the field keeps the focus");
+}
+
+#[test]
+fn leaving_the_field_closes_them() {
+    let (mut d, _) = suggest_driver();
+    type_text(&mut d, "/c");
+    click(&mut d, "elsewhere");
+    assert!(closed(&mut d));
+    assert!(!d.animating(), "and nothing moves after");
+}
+
+/// Names after an `@`, anywhere in the text.
+fn mention(text: &str, caret: usize) -> Option<Suggestions> {
+    let at = text[..caret].rfind('@')?;
+    let word = &text[at + 1..caret];
+    if word.contains(char::is_whitespace) {
+        return None;
+    }
+    let items = ["alice", "albert", "bob"].into_iter().filter(|n| n.starts_with(word)).map(|n| suggestion(format!("@{n}"))).collect();
+    Some(Suggestions { range: at..caret, items })
+}
+
+#[test]
+fn a_mention_mid_line_opens_beside_its_at_sign_and_stays_there() {
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        column((crate::text_input().value(v).suggest(mention).autofocus(true),)).padding(20.0).align_start()
+    });
+    d.update();
+    type_text(&mut d, "hello @a");
+    let text = d.ui.borrow().focused().unwrap();
+    let p = d.ui.borrow().popups()[0];
+    let sign = d.ui.borrow().position_of(text, 6).unwrap().x.round() as i32;
+    assert_eq!(d.ui.borrow().popup_info(p).unwrap().anchor[0], sign);
+    type_text(&mut d, "l");
+    assert_eq!(d.ui.borrow().popup_info(p).unwrap().anchor[0], sign, "still at the @");
+    assert!(shown(&d, "@alice") && shown(&d, "@albert") && d.ui.borrow().find_text("@bob").is_none());
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(sig.unwrap().get_untracked(), "hello @alice");
+}
+
+#[test]
+fn moving_the_caret_into_the_word_opens_them_and_out_closes_them() {
+    let (mut d, _) = suggest_driver();
+    type_text(&mut d, "/c x");
+    assert!(closed(&mut d), "the caret past the word");
+    press_key(&mut d, KeyEvent::key(Key::Home));
+    press_key(&mut d, KeyEvent::key(Key::Right));
+    assert!(shown(&d, "/clear"), "back in it");
+    press_key(&mut d, KeyEvent::key(Key::End));
+    assert!(closed(&mut d), "out again");
+}

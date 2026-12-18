@@ -56,6 +56,8 @@ pub(super) struct PopupState {
     dismissed: bool,
     /// The anchor's box as last seen (window, logical, whole pixels).
     anchor_rect: [i32; 4],
+    /// Placed beside this byte of its anchor's text instead of its box.
+    at: Option<Signal<usize>>,
 }
 
 /// What the run loop needs to make a popup's surface and place it.
@@ -75,7 +77,7 @@ impl Ui {
     /// Shows `root` (a node of no parent) as a popup beside `anchor`; `open` is told false when
     /// it is dismissed.
     pub fn open_popup(&mut self, root: NodeId, anchor: NodeId, spec: PopupSpec, open: Option<Signal<bool>>) {
-        let popup = PopupState { anchor, spec, asked: (0, 0), configured: None, open, dismissed: false, anchor_rect: [0; 4] };
+        let popup = PopupState { anchor, spec, asked: (0, 0), configured: None, open, dismissed: false, anchor_rect: [0; 4], at: None };
         let n = self.node_mut(root);
         n.layer = Some(Box::new(LayerState { popup: Some(Box::new(popup)), ..LayerState::default() }));
         n.placed = false;
@@ -84,6 +86,26 @@ impl Ui {
         self.update_shown(root, true);
         self.mark_dirty(root);
         self.layout_dirty = true;
+    }
+
+    /// Places a popup beside byte `at` of its anchor's text (a caret's box there), not beside its
+    /// whole box: a field's suggestions beside the word they complete.
+    pub fn set_popup_at(&mut self, root: NodeId, at: Option<Signal<usize>>) {
+        if let Some(p) = self.popup_mut(root) {
+            p.at = at;
+        }
+    }
+
+    /// What a popup is placed beside: its anchor's box, or a place in its text; `None` if that
+    /// doesn't show.
+    fn anchor_place(&self, id: NodeId) -> Option<LRect> {
+        let p = self.popup(id).unwrap();
+        let shows = self.anchor_shown(p.anchor)?;
+        let Some(at) = p.at.filter(|s| s.is_alive()) else { return Some(shows) };
+        let Some(r) = self.position_of(p.anchor, at.get_untracked()) else { return Some(shows) };
+        let r = LRect::new(r.x, r.y, r.w.max(1.0), r.h);
+        let inside = r.x + r.w >= shows.x && r.x <= shows.x + shows.w && r.y + r.h > shows.y && r.y < shows.y + shows.h;
+        inside.then_some(r)
     }
 
     /// The popups open, in the order they opened (the last on top).
@@ -145,8 +167,7 @@ impl Ui {
 
     /// Where its card is to be, from its anchor's box and its size.
     fn ask_popup_place(&mut self, id: NodeId) {
-        let anchor = self.popup(id).unwrap().anchor;
-        let Some(a) = self.anchor_shown(anchor) else { return };
+        let Some(a) = self.anchor_place(id) else { return };
         let layout = *self.taffy.layout(self.node(id).taffy).unwrap();
         let (w, h) = (layout.size.width.ceil(), layout.size.height.ceil());
         let rect = [a.x.round() as i32, a.y.round() as i32, a.w.round() as i32, a.h.round() as i32];
@@ -188,7 +209,7 @@ impl Ui {
         for id in self.popup_ids.clone() {
             let anchor = self.popup(id).unwrap().anchor;
             let placed = self.get(anchor).is_some_and(|n| n.shown && n.placed);
-            if !self.get(anchor).is_some_and(|n| n.shown) || (placed && self.anchor_shown(anchor).is_none()) {
+            if !self.get(anchor).is_some_and(|n| n.shown) || (placed && self.anchor_place(id).is_none()) {
                 // Gone, hidden, or scrolled out of view.
                 self.popup_dismissed(id);
             } else if placed {
@@ -252,6 +273,12 @@ impl Ui {
 
     /// A press outside the menus open (in the window, or in another popup): they close, and the
     /// press is theirs. Returns whether any did.
+    /// Whether the pointer is in a popup that doesn't take the keyboard (a field's suggestions):
+    /// a press there on what takes no focus leaves the focus where it is.
+    pub(super) fn pointer_in_keyless_popup(&self) -> bool {
+        self.pointer_popup().and_then(|p| self.popup(p)).is_some_and(|p| !p.spec.grab)
+    }
+
     pub(super) fn press_outside_menus(&mut self) -> bool {
         let inside = self.pointer_popup();
         let menus: Vec<NodeId> = self.popup_ids.iter().copied().filter(|&id| Some(id) != inside && self.popup(id).is_some_and(|p| p.spec.grab && !p.dismissed)).collect();

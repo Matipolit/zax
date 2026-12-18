@@ -47,6 +47,8 @@ pub(super) struct EditState {
     pub(super) styled_line: Option<Range<usize>>,
     /// It shows a part of a group's selection (`groups.rs`): its marks show without the focus.
     pub(super) grouped: bool,
+    /// Told where its caret is (a byte of its text) when that changes.
+    caret: Option<Signal<usize>>,
 }
 
 /// An editor's styling: its text and the caret's hard line (bytes) in, styled spans out.
@@ -73,7 +75,7 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false }));
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false, caret: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -351,6 +353,9 @@ impl Ui {
         };
         if let Some(e) = self.edit_state_mut(id) {
             e.selection = selection;
+            if let Some(c) = e.caret {
+                c.set(selection.focus.at);
+            }
         }
     }
 
@@ -421,6 +426,27 @@ impl Ui {
         }
     }
 
+    /// Tells `caret` where its caret is (a byte of its text) each time that changes.
+    pub fn set_edit_caret(&mut self, id: NodeId, caret: Signal<usize>) {
+        if let Some(e) = self.edit_state_mut(id) {
+            caret.set(e.selection.focus.at);
+            e.caret = Some(caret);
+        }
+    }
+
+    /// Replaces `range` of an editor's text (bytes, at character boundaries) with `insert`, the
+    /// caret after it, as if typed: its value is told.
+    pub fn edit_replace(&mut self, id: NodeId, range: Range<usize>, insert: &str) {
+        let len = match &self.node(id).kind {
+            Kind::Text(t) if t.edit.is_some() => t.text.len(),
+            _ => return,
+        };
+        let range = range.start.min(len)..range.end.min(len);
+        if range.start <= range.end {
+            self.apply_edit(id, range, insert);
+        }
+    }
+
     /// Bumps `activity` on each edit or caret move (the caret's blink starts again).
     pub fn set_edit_activity(&mut self, id: NodeId, activity: Signal<u32>) {
         if let Some(e) = self.edit_state_mut(id) {
@@ -469,6 +495,9 @@ impl Ui {
     fn select(&mut self, id: NodeId, selection: Sel) {
         if let Some(e) = self.edit_state_mut(id) {
             e.selection = selection;
+            if let Some(c) = e.caret {
+                c.set(selection.focus.at);
+            }
         }
         let line = match &self.node(id).kind {
             Kind::Text(t) => t.edit.as_deref().filter(|e| e.styler.is_some()).map(|e| (hard_line(&t.text, e.selection.focus.at), e.styled_line.clone())),
