@@ -675,7 +675,7 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
     let (root, card) = {
         let mut ui = ui.borrow_mut();
         let card = ui.new_box(
-            BoxStyle { background: Some(theme.raised), border: 1.0, border_color: theme.border, radius: spec.radius.unwrap_or(radius::LARGE), shadow: Some(shadow) },
+            BoxStyle { background: Some(theme.raised), border: 1.0, border_color: theme.border, radius: spec.radius.unwrap_or(radius::LARGE), shadow: Some(shadow), ..BoxStyle::default() },
             Style { flex_direction: FlexDirection::Column, ..Style::default() },
         );
         ui.set_children(card, &[inner]);

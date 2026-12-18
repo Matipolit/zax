@@ -37,7 +37,7 @@ impl Ui {
             && let Some((a, ra)) = outer
         {
             let ra = ra.min(a.w / 2.0).min(a.h / 2.0);
-            let own = d.radius.min(b.w / 2.0).min(b.h / 2.0);
+            let own = d.corners.map_or(d.radius, |c| c.into_iter().fold(0.0, f32::max)).min(b.w / 2.0).min(b.h / 2.0);
             let (l, t, r, btm) = (b.x - a.x, b.y - a.y, a.x + a.w - b.x - b.w, a.y + a.h - b.y - b.h);
             for (i, j) in [(l, t), (r, t), (l, btm), (r, btm)] {
                 if i < ra && j < ra && i >= 0.0 && j >= 0.0 {
@@ -91,7 +91,8 @@ impl Ui {
                 }
             }
         }
-        let shape = if decorated && d.radius > 0.0 { Some((b, d.radius)) } else { outer };
+        let largest = d.corners.map_or(d.radius, |c| c.into_iter().fold(0.0, f32::max));
+        let shape = if decorated && largest > 0.0 { Some((b, largest)) } else { outer };
         let ctx = self.child_ctx(id, p);
         for &c in &n.children {
             let cn = self.node(c);

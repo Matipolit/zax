@@ -261,6 +261,8 @@ pub(crate) enum Modifier {
     Width(Prop<f32>),
     Height(Prop<f32>),
     Tooltip(Prop<String>),
+    Corners([f32; 4]),
+    Stripe(Prop<Color>),
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
 }
 
@@ -304,6 +306,8 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
         Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
         Modifier::Tooltip(words) => crate::components::tooltip::attach(cx, id, words),
+        Modifier::Corners(c) => ui.borrow_mut().set_corners(id, Some(c)),
+        Modifier::Stripe(p) => p.bind(move |c| ui.borrow_mut().set_stripe(id, Some(c))),
         Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
     }
 }
@@ -390,6 +394,18 @@ pub trait ViewExt: View + Sized {
 
     fn radius(self, radius: f32) -> Styled<Self> {
         styled(self, Modifier::Radius(radius))
+    }
+
+    /// A radius per corner: top-left, top-right, bottom-right, bottom-left (a panel's part,
+    /// rounded only at the panel's ends).
+    fn corners(self, corners: [f32; 4]) -> Styled<Self> {
+        styled(self, Modifier::Corners(corners))
+    }
+
+    /// A 3 px bar down its left side, inside its box: a quote's, a speaker's. Give it room with
+    /// padding.
+    fn stripe(self, color: impl IntoProp<Color>) -> Styled<Self> {
+        styled(self, Modifier::Stripe(color.into_prop()))
     }
 
     /// A shadow under it (the theme has `shadow_rest` and `shadow_float`), following its

@@ -1110,3 +1110,51 @@ fn a_text_area_built_with_a_draft_opens_at_its_height() {
     assert_eq!(height(&d, field), 3.0 * line + 16.0, "no growing on the way in");
     assert!(!d.animating());
 }
+
+// Step 4: corners and stripes.
+
+fn box_driver(make: impl FnOnce(&mut crate::Cx) -> crate::AnyView) -> (Driver, NodeId) {
+    let d = button_driver(make);
+    let root = d.ui.borrow().root().unwrap();
+    let b = d.ui.borrow().children(root)[0];
+    (d, b)
+}
+
+const RED: crate::Color = [0.9, 0.1, 0.1, 1.0];
+const BLUE: crate::Color = [0.1, 0.2, 0.9, 1.0];
+
+#[test]
+fn a_box_with_corners_draws_each_its_own_radius() {
+    let (d, b) = box_driver(|_| crate::AnyView::new(column(Vec::<crate::AnyView>::new()).size(100.0, 40.0).background(RED).corners([8.0, 0.0, 4.0, 12.0])));
+    let quads: Vec<_> = instances(&d, d.ui.borrow().extent(b)).into_iter().filter(|i| i.color == RED).collect();
+    assert_eq!(quads.len(), 1);
+    assert_eq!(quads[0].params[3], 1.0, "four radii");
+    assert_eq!(quads[0].uv, [8.0, 0.0, 4.0, 12.0], "top-left, top-right, bottom-right, bottom-left, physical");
+}
+
+#[test]
+fn a_stripe_is_drawn_down_the_left_edge_inside_the_box() {
+    let (d, b) = box_driver(|_| crate::AnyView::new(column((text("quoted"),)).padding(16.0).stripe(BLUE)));
+    let bounds = d.ui.borrow().bounds(b);
+    let quads: Vec<_> = instances(&d, d.ui.borrow().extent(b)).into_iter().filter(|i| i.color == BLUE).collect();
+    assert_eq!(quads.len(), 1);
+    let [x0, y0, x1, y1] = quads[0].rect;
+    assert_eq!((x0, y0, x1 - x0, y1 - y0), (bounds.x, bounds.y, 3.0, bounds.h));
+}
+
+#[test]
+fn a_stripes_colour_change_repaints_only_the_box() {
+    let mut sig = None;
+    let (mut d, b) = box_driver(|cx| {
+        let c = cx.signal(BLUE);
+        sig = Some(c);
+        crate::AnyView::new(column((column((text("quoted"),)).padding(16.0).stripe(move || c.get()), text("after"))).gap(8.0))
+    });
+    let quoted = d.ui.borrow().children(b)[0];
+    let own = d.ui.borrow().extent(quoted);
+    let after = extent(&d, "after");
+    sig.unwrap().set(RED);
+    let region = damage(&mut d);
+    assert!(!region.is_empty() && region.rects().iter().all(|r| own.intersect(r) == *r), "{:?} in {own:?}", region.rects());
+    assert!(!touches(&region, after));
+}

@@ -39,6 +39,12 @@ impl Instance {
         Instance { rect: rect_f(rect), color, uv: [0.0; 4], params: [radius, border, 0.0, 0.0], clip: UNCLIPPED }
     }
 
+    /// A rounded rectangle with a radius per corner: top-left, top-right, bottom-right,
+    /// bottom-left (physical pixels).
+    pub fn quad_corners(rect: Rect, color: [f32; 4], radii: [f32; 4], border: f32) -> Instance {
+        Instance { rect: rect_f(rect), color, uv: radii, params: [0.0, border, 0.0, 1.0], clip: UNCLIPPED }
+    }
+
     pub fn glyph(rect: Rect, uv: Rect, color: [f32; 4]) -> Instance {
         Instance { rect: rect_f(rect), color, uv: rect_f(uv), params: [0.0, 0.0, 1.0, 0.0], clip: UNCLIPPED }
     }

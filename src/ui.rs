@@ -88,9 +88,17 @@ pub struct BoxStyle {
     pub border: f32,
     pub border_color: Color,
     pub radius: f32,
+    /// A radius per corner instead (top-left, top-right, bottom-right, bottom-left): a panel's
+    /// part rounded only at the panel's ends. A shadow keeps `radius`.
+    pub corners: Option<[f32; 4]>,
+    /// A bar down its left side, inside its box (a quote's, a speaker's).
+    pub stripe: Option<Color>,
     /// Painted under it, past its box.
     pub shadow: Option<Shadow>,
 }
+
+/// How wide a stripe is: a decoration, like a border, not spacing.
+pub const STRIPE: f32 = 3.0;
 
 struct TextNode {
     text: String,
@@ -1000,7 +1008,7 @@ impl Ui {
         let scale = self.scale;
         let r = p.local.snap(scale);
         let d = &n.decor;
-        let mut e = if d.background.is_some() || d.border > 0.0 || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
+        let mut e = if d.background.is_some() || d.border > 0.0 || d.stripe.is_some() || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
         if let Some(s) = &d.shadow {
             e = e.union(&shadow_quad(p.local, s, d.radius, scale, p.zoom).bounds());
         }
@@ -1101,6 +1109,20 @@ impl Ui {
                 decor.border = width;
                 decor.border_color = color;
             });
+        }
+    }
+
+    /// A radius per corner (top-left, top-right, bottom-right, bottom-left), or none: `radius`.
+    pub fn set_corners(&mut self, id: NodeId, corners: Option<[f32; 4]>) {
+        if self.node(id).decor.corners != corners {
+            self.repaint(id, |ui| ui.node_mut(id).decor.corners = corners);
+        }
+    }
+
+    /// A bar down its left side, or none.
+    pub fn set_stripe(&mut self, id: NodeId, color: Option<Color>) {
+        if self.node(id).decor.stripe != color {
+            self.repaint(id, |ui| ui.node_mut(id).decor.stripe = color);
         }
     }
 
@@ -2026,11 +2048,21 @@ impl Ui {
         if let Some(s) = &d.shadow {
             push(out, shadow_quad(p.local, s, d.radius, scale, p.zoom));
         }
+        let k = scale * p.zoom;
+        let shape = |color: Color, border: f32| match d.corners {
+            Some(c) => Instance::quad_corners(r, color, c.map(|v| v * k), border),
+            None => Instance::quad(r, color, d.radius * k, border),
+        };
         if let Some(bg) = d.background {
-            push(out, Instance::quad(r, bg, d.radius * scale * p.zoom, 0.0));
+            push(out, shape(bg, 0.0));
         }
         if d.border > 0.0 {
-            push(out, Instance::quad(r, d.border_color, d.radius * scale * p.zoom, d.border * scale * p.zoom));
+            push(out, shape(d.border_color, d.border * k));
+        }
+        if let Some(c) = d.stripe {
+            let w = (STRIPE * k).round().max(1.0);
+            let bar = Rect { x1: r.x0 + w as i32, ..r };
+            push(out, Instance::quad(bar, c, w / 2.0, 0.0));
         }
         match &n.kind {
             Kind::Box => {}

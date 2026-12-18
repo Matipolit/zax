@@ -17,7 +17,7 @@ struct Inst {
     @location(0) rect: vec4<f32>,   // x0, y0, x1, y1
     @location(1) color: vec4<f32>,
     @location(2) uv: vec4<f32>,     // atlas pixels: x0, y0, x1, y1; a shadow's shape
-    @location(3) params: vec4<f32>, // radius, border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow), a glyph's turn (radians)
+    @location(3) params: vec4<f32>, // radius, border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow), a glyph's turn (radians) or, for a rect, 1: a radius per corner in uv (top-left, top-right, bottom-right, bottom-left)
     @location(4) clip: vec4<f32>,   // x0, y0, x1, y1: only this part is drawn
 }
 
@@ -118,7 +118,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     } else {
         let half = (in.rect.zw - in.rect.xy) * 0.5;
         let center = (in.rect.xy + in.rect.zw) * 0.5;
-        let r = min(in.params.x, min(half.x, half.y));
+        var radius = in.params.x;
+        if in.params.w > 0.5 {
+            // A radius per corner: the one of the corner this pixel is in.
+            let rel = in.px - center;
+            let top = select(in.shape.x, in.shape.y, rel.x >= 0.0);
+            let bottom = select(in.shape.w, in.shape.z, rel.x >= 0.0);
+            radius = select(bottom, top, rel.y < 0.0);
+        }
+        let r = min(radius, min(half.x, half.y));
         let q = abs(in.px - center) - half + vec2<f32>(r, r);
         let d = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
         coverage = clamp(0.5 - d, 0.0, 1.0);
