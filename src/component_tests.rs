@@ -1413,3 +1413,9 @@ fn a_code_block_is_one_text_layout() {
     }
     assert_eq!(texts(&d, card), 3, "the language, the button's label, and the code");
 }
+
+#[test]
+fn spans_ending_in_a_newline_dont_show_it() {
+    let d = code_driver(|| code_block("a\nb\n").spans(vec![crate::span("a\n"), crate::span("b\n").color(RED)]));
+    assert!(d.ui.borrow().find_text("a\nb").is_some());
+}
