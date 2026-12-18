@@ -6,6 +6,7 @@ mod buttons;
 mod chips;
 mod controls;
 mod fields;
+pub(crate) mod markdown;
 mod menus;
 mod status;
 pub(crate) mod tooltip;

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
 parley = "0.14.0"
+pulldown-cmark = { version = "0.13", default-features = false }
 rustix = { version = "1.1.6", features = ["event", "pipe", "time"] }
 swash = "0.2.11"
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout"] }
