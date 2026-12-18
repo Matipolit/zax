@@ -106,6 +106,15 @@ fn main() {
   - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;
     `.corners([…])`, a radius per corner; `.stripe(color)`, a bar down a view's side.
   - `cx.clipboard().copy(text)` from a handler; `LineTint`s behind a text's lines.
+- **App plumbing** (first used by qtforti, a tray app):
+  - `cx.channel(handler)`: a `Sender` for other threads; what they send reaches `handler` on the
+    UI thread at the loop's next update, waking it through an eventfd (nothing polls).
+  - `cx.window()`: `show(token)` (raised with an xdg-activation token), `hide()` (unmapped, its
+    state kept; nothing in it is in view, so spinners and clocks stop), `quit()`, `shown()`;
+    `cx.on_close(f)` decides what a close request does (hide to a tray instead).
+  - `switch(key, build)`: a view built again whenever its key changes (a page per state).
+  - `text_input().password()`; `.elide()` on `text` and `rich`; `strokes(lines)`, lines through
+    points with round caps and joins (graphs).
 - **Chat parts, general** (`GALLERY_PART=8`):
   - `.selection_group()` on any view: one selection runs across the selectable texts it holds (a
     drag, Shift and a press, by words or lines after a double or triple press); Ctrl+A takes them
