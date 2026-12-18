@@ -334,7 +334,7 @@ impl Ui {
         }
     }
 
-    fn track(&mut self, id: NodeId) {
+    pub(super) fn track(&mut self, id: NodeId) {
         if let Some(state) = self.state_mut(id) {
             state.update_pinned();
         }

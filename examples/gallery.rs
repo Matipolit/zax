@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use zax::style::{BLOCK_SYMBOL, CODE, EMPHASIS, HEADING_SHIFT, STRONG, SYMBOL, StyleRun};
 use zax::taffy::{FlexWrap, Style};
-use zax::{AnyView, Color, CursorShape, Cx, Icon, Options, Popup, Signal, Theme, View, ViewExt, button, column, editor, icon, radius, reactive, rich, row, scroll, space, span, text, text_field};
+use zax::{AnyView, Color, CursorShape, Cx, Icon, Options, Popup, Signal, Theme, View, ViewExt, button, column, editor, icon, radius, reactive, rich, row, scroll, space, span, text, text_input};
 
 fn section<V: View + 'static>(theme: &Theme, title: &str, body: V) -> impl View + use<V> {
     column((rich(vec![span(title).weight(600)]).size(theme.type_scale.title), body)).gap(space::M).align_start()
@@ -259,7 +259,7 @@ fn keyboard(cx: &mut Cx) -> impl View + use<> {
     let theme = cx.theme().clone();
     let name = cx.signal(String::new());
     let draft = cx.signal("# A heading\nType **bold**, *italic* and `code`: the symbols hide when the caret leaves their line.\n- a list item".to_owned());
-    let field = text_field().value(name).placeholder("A one-line field: type, select, copy, paste").autofocus(std::env::var_os("GALLERY_FOCUS").is_some());
+    let field = text_input().value(name).placeholder("A one-line field: type, select, copy, paste").autofocus(std::env::var_os("GALLERY_FOCUS").is_some());
     let area = column((editor(draft).multiline().styling(markdownish).placeholder("Write some Markdown"),))
         .padding(space::M)
         .width(560.0)

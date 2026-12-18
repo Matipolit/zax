@@ -343,6 +343,9 @@ pub struct Ui {
     /// The link under the pointer (a text and its span), and the one a press went down on.
     hovered_link: Option<(NodeId, u16)>,
     pressed_link: Option<(NodeId, u16)>,
+    /// An editing text whose caret moved or text changed: after the next layout, the scroll area
+    /// it is in shows its caret's line.
+    reveal: Option<NodeId>,
     /// The pointer's look where it last moved.
     cursor: CursorShape,
     focused: Option<NodeId>,
@@ -407,6 +410,7 @@ impl Ui {
             layer_ids: Vec::new(),
             hovered: None,
             hovered_link: None,
+            reveal: None,
             pressed_link: None,
             cursor: CursorShape::Default,
             pressed: None,
@@ -1435,6 +1439,7 @@ impl Ui {
             if self.raster_pending {
                 self.rasterize_visible();
             }
+            self.reveal_caret();
             return false;
         }
         self.layout_dirty = false;
@@ -1454,6 +1459,7 @@ impl Ui {
         if self.raster_pending {
             self.rasterize_visible();
         }
+        self.reveal_caret();
         #[cfg(test)]
         self.check_placement();
         true
@@ -1564,6 +1570,9 @@ impl Ui {
                 }
                 self.damage_viewport(id, &new);
             }
+            // Content that shrank under the offset starts a spring back to the edge: it is
+            // ticked like any other motion.
+            self.track(id);
         }
         // A clipping box that changed shows another part of what it holds, which keeps its place
         // and isn't entered: what it showed and shows is repainted, and text it brings into view
@@ -2132,6 +2141,12 @@ impl Ui {
     /// How far it is moved from where layout put it, logical.
     pub fn offset_of(&self, id: NodeId) -> (f32, f32) {
         self.node(id).offset
+    }
+
+    /// Its border's width and colour.
+    pub fn border_of(&self, id: NodeId) -> (f32, Color) {
+        let d = &self.node(id).decor;
+        (d.border, d.border_color)
     }
 
     /// Its scale about its centre.

@@ -16,7 +16,7 @@
 //! Views (`view`, `widgets`) build the nodes once.
 //!
 //! ```no_run
-//! use zax::{Cx, Options, View, ViewExt, button, column, row, spinner, text, text_field};
+//! use zax::{Cx, Options, View, ViewExt, button, column, row, spinner, text, text_input};
 //!
 //! fn demo(cx: &mut Cx) -> impl View + use<> {
 //!     let count = cx.signal(0);
@@ -35,7 +35,7 @@
 //!             spinner().visible(spinning),
 //!         ))
 //!         .gap(16.0),
-//!         text_field().placeholder("Click to focus; the caret blinks"),
+//!         text_input().placeholder("Click to focus; the caret blinks"),
 //!     ))
 //!     .padding(24.0)
 //!     .gap(12.0)
@@ -78,8 +78,8 @@ pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space
 pub use view::{AnyView, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq};
 pub use motion::{Ease, Transition};
 pub use text::{Span, SpanStyle, span};
-pub use components::{MenuItem, Status, Tone, badge, banner, button, chip, elapsed, icon_button, item, segmented, select, separator, state_mark, toggle};
-pub use widgets::{Editor, Popup, Rows, column, editor, for_each, for_rows, icon, rich, row, scroll, spinner, text, text_field};
+pub use components::{MenuItem, Status, Tone, badge, banner, button, chip, elapsed, icon_button, item, segmented, select, selectable, separator, state_mark, text_area, text_input, toggle};
+pub use widgets::{Editor, Popup, Rows, column, editor, for_each, for_rows, icon, rich, row, scroll, spinner, text};
 
 #[cfg(test)]
 mod tests;

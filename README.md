@@ -39,7 +39,7 @@ says so if the two disagree).
 ## Writing a UI
 
 ```rust
-use zax::{Cx, Options, View, ViewExt, button, column, row, spinner, text, text_field};
+use zax::{Cx, Options, View, ViewExt, button, column, row, spinner, text, text_input};
 
 fn demo(cx: &mut Cx) -> impl View + use<> {
     let count = cx.signal(0);
@@ -58,7 +58,7 @@ fn demo(cx: &mut Cx) -> impl View + use<> {
             spinner().visible(spinning),
         ))
         .gap(16.0),
-        text_field().placeholder("Click to focus; the caret blinks"),
+        text_input().placeholder("Click to focus; the caret blinks"),
     ))
     .padding(24.0)
     .gap(12.0)
@@ -76,7 +76,7 @@ fn main() {
   one property of that one node.
 - **Signals are `Copy`:** move them into as many closures as needed.
 - **Widgets:** `column`, `row`, `text` (`.size`, `.color`, `.dim`, `.selectable`), `button`,
-  `spinner`, `text_field` (`.value`, `.placeholder`, `.autofocus`), `editor(value)`,
+  `spinner`, `text_input` (`.value`, `.placeholder`, `.autofocus`), `editor(value)`,
   `for_each(items, key, view)` and `for_rows(rows, view)`.
   - A `for_each` keeps, moves, inserts and removes item views by key, and gives each item a
     `Signal` of its value, so an item whose value changes updates in place. Any change to the

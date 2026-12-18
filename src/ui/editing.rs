@@ -334,7 +334,42 @@ impl Ui {
     }
 
     /// An edit or a caret move: the caret shows, and its blink starts again.
+    /// After a layout: if a focused editing text's caret moved or its text changed, the nearest
+    /// scroll area it is in jumps the least that shows the caret's line.
+    pub(super) fn reveal_caret(&mut self) {
+        let Some(id) = self.reveal.take() else { return };
+        if self.focused != Some(id) || !self.is_alive(id) || !self.node(id).placed {
+            return;
+        }
+        let Some(caret) = self.edit_state(id).and_then(|e| self.place_of(id, e.selection.focus)) else { return };
+        let mut at = self.node(id).parent;
+        while let Some(a) = at {
+            if self.node(a).scroll.as_deref().is_some_and(|s| s.axes.has(super::scrolling::Axis::Y)) {
+                break;
+            }
+            at = self.node(a).parent;
+        }
+        let Some(area) = at else { return };
+        let b = self.bounds(area);
+        let d = if caret.y < b.y {
+            caret.y - b.y
+        } else if caret.y + caret.h > b.y + b.h {
+            caret.y + caret.h - (b.y + b.h)
+        } else {
+            return;
+        };
+        if self.scroll_by(area, d) {
+            if self.views_dirty {
+                self.update_views();
+            }
+            if self.raster_pending {
+                self.rasterize_visible();
+            }
+        }
+    }
+
     fn edit_activity(&mut self, id: NodeId) {
+        self.reveal = Some(id);
         if let Some(e) = self.edit_state_mut(id) {
             e.caret_on = true;
             if let Some(a) = e.activity {

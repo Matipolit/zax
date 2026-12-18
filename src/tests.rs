@@ -6,7 +6,7 @@ use crate::damage::Region;
 use crate::geom::Rect;
 use crate::reactive;
 use crate::ui::NodeId;
-use crate::{AnyView, Cx, Driver, Key, KeyEvent, editor, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_field};
+use crate::{AnyView, Cx, Driver, Key, KeyEvent, editor, Rows, Signal, Theme, View, ViewExt, button, column, for_each, for_rows, row, scroll, spinner, text, text_input};
 
 /// The demo's window, as the design's target code writes it.
 pub(crate) fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
@@ -27,7 +27,7 @@ pub(crate) fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
         ))
         .gap(16.0)
         .align_center(),
-        text_field().placeholder("Click to focus; the caret blinks").autofocus(focus),
+        text_input().placeholder("Click to focus; the caret blinks").autofocus(focus),
     ))
     .padding(24.0)
     .gap(12.0)
@@ -1157,7 +1157,7 @@ pub(crate) fn key_driver(inner_takes: bool) -> (Driver, Log) {
             true
         });
         column((
-            text_field().placeholder("field").on_key(move |_| {
+            text_input().placeholder("field").on_key(move |_| {
                 l1.borrow_mut().push("inner".into());
                 inner_takes
             }),
@@ -1969,12 +1969,12 @@ fn an_idle_open_popup_wants_no_frames() {
 // The text field.
 
 #[test]
-fn the_text_field_types_and_hides_its_placeholder() {
+fn the_text_input_types_and_hides_its_placeholder() {
     let mut value = None;
     let mut d = Driver::new(1.0, (600, 400), Theme::default(), |cx| {
         let v = cx.signal(String::new());
         value = Some(v);
-        column((text_field().value(v).placeholder("Say something"),)).padding(20.0).align_start()
+        column((text_input().value(v).placeholder("Say something"),)).padding(20.0).align_start()
     });
     d.update();
     let value = value.unwrap();
@@ -2141,7 +2141,7 @@ fn the_widgets_keep_the_design_rules() {
         let draft = cx.signal("# Heading\n## Title\n**bold** and `code`".to_owned());
         let theme = cx.theme().clone();
         column((
-            text_field().placeholder("Type"),
+            text_input().placeholder("Type"),
             button("Menu").popup(o, crate::Popup::below().grab(), move || {
                 column((row((text("Copy"),)).padding_xy(space::M, space::S).radius(radius::inside(radius::LARGE, space::XS)).background(theme.hover),)).padding(space::XS)
             }),

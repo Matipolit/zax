@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 use std::time::Duration;
 
-use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, Position, Style};
+use taffy::{Dimension, FlexDirection, LengthPercentage, Position, Style};
 
 use crate::icons::Icon;
 use crate::style::StyleRun;
@@ -14,7 +14,7 @@ use crate::text::{Span, SpanStyle, TextStyle};
 use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
 use crate::motion;
-use crate::ui::{Align, Axes, BoxStyle, Color, CursorShape, EditMode, LinkHandler, NodeId, PopupSpec, Side};
+use crate::ui::{Align, Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId, PopupSpec, Side};
 use crate::theme::radius;
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
@@ -337,87 +337,17 @@ impl View for Spinner {
     }
 }
 
-// Text field.
-
-pub struct TextField {
-    value: Option<Signal<String>>,
-    placeholder: Prop<String>,
-    autofocus: Prop<bool>,
-}
-
-/// A one-line field on `sunken`: its text is `value` (two-way), its border turns the accent while
-/// it has the focus, and a click anywhere in it puts the caret there.
-pub fn text_field() -> TextField {
-    TextField { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false) }
-}
-
-impl TextField {
-    /// Its text, two-way: typing sets it, setting it replaces the text.
-    pub fn value(mut self, value: Signal<String>) -> TextField {
-        self.value = Some(value);
-        self
-    }
-
-    pub fn placeholder(mut self, text: impl IntoProp<String>) -> TextField {
-        self.placeholder = text.into_prop();
-        self
-    }
-
-    /// Takes the focus when built, if true.
-    pub fn autofocus(mut self, on: impl IntoProp<bool>) -> TextField {
-        self.autofocus = on.into_prop();
-        self
-    }
-}
-
-impl View for TextField {
-    fn build(self, cx: &mut Cx) -> NodeId {
-        let theme = cx.theme.clone();
-        let style = Style {
-            min_size: taffy::Size { width: taffy::LengthPercentageAuto::length(300.0), height: taffy::LengthPercentageAuto::length(36.0) },
-            padding: taffy::Rect { left: LengthPercentage::length(12.0), right: LengthPercentage::length(12.0), top: LengthPercentage::length(0.0), bottom: LengthPercentage::length(0.0) },
-            align_items: AlignItems::CENTER,
-            ..Style::default()
-        };
-        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.sunken), border: 1.0, border_color: theme.border_strong, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
-        let value = self.value.unwrap_or_else(|| reactive::signal(String::new()));
-        let editor = Editor { value, multiline: false, placeholder: self.placeholder, size: None, styling: None };
-        let (holder, text, focus) = editor.build_parts(cx);
-        {
-            let mut ui = cx.ui.borrow_mut();
-            ui.update_style(holder, |s| s.flex_grow = 1.0);
-            ui.set_children(id, &[holder]);
-            // A press anywhere in it is a press in its text.
-            ui.set_focus_target(id, text);
-            ui.set_cursor(id, CursorShape::Text);
-        }
-        let ui = cx.ui.clone();
-        let (accent, dim) = (theme.accent, theme.border_strong);
-        reactive::effect(move || {
-            let color = if focus.get() { accent } else { dim };
-            ui.borrow_mut().set_border(id, 1.0, color);
-        });
-        let ui = cx.ui.clone();
-        self.autofocus.bind(move |on| {
-            if on {
-                ui.borrow_mut().set_focus(Some(text));
-            }
-        });
-        id
-    }
-}
-
 // Editor.
 
 /// An editor's styling hook: a text in, its runs out.
-type StyleHook = Rc<dyn Fn(&str) -> Vec<StyleRun>>;
+pub(crate) type StyleHook = Rc<dyn Fn(&str) -> Vec<StyleRun>>;
 
 pub struct Editor {
-    value: Signal<String>,
-    multiline: bool,
-    placeholder: Prop<String>,
-    size: Option<TypeSize>,
-    styling: Option<StyleHook>,
+    pub(crate) value: Signal<String>,
+    pub(crate) multiline: bool,
+    pub(crate) placeholder: Prop<String>,
+    pub(crate) size: Option<TypeSize>,
+    pub(crate) styling: Option<StyleHook>,
 }
 
 /// Text the user edits, two-way with `value`: typing sets it, setting it replaces the text. One
@@ -546,7 +476,7 @@ impl View for Editor {
 impl Editor {
     /// Builds it: the box holding it and its placeholder, its text node, and whether that has
     /// the focus.
-    fn build_parts(self, cx: &mut Cx) -> (NodeId, NodeId, Signal<bool>) {
+    pub(crate) fn build_parts(self, cx: &mut Cx) -> (NodeId, NodeId, Signal<bool>) {
         let theme = cx.theme.clone();
         let size = self.size.unwrap_or(theme.type_scale.body);
         let style = TextStyle { line: Some(size.line), ..text_style(&theme, Some(size.size), theme.text) };

@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::tests::*;
-use crate::{Driver, Signal, Theme, ViewExt, column, rich, span, spinner, text, text_field};
+use crate::{Driver, Signal, Theme, ViewExt, column, rich, span, spinner, text, text_input};
 
 /// A box around `label` that counts its clicks, reports press and hover, and is the box (the
 /// text's parent) to disable.
@@ -57,8 +57,8 @@ fn inside_a_disabled_view_nothing_takes_a_click() {
 }
 
 #[test]
-fn a_disabled_text_field_takes_no_focus() {
-    let mut d = Driver::new(1.0, (500, 200), Theme::default(), |_| column((text_field().placeholder("type here"),)).padding(20.0).align_start());
+fn a_disabled_text_input_in_a_box_takes_no_focus() {
+    let mut d = Driver::new(1.0, (500, 200), Theme::default(), |_| column((text_input().placeholder("type here"),)).padding(20.0).align_start());
     d.update();
     let field = d.ui.borrow().parent(d.ui.borrow().parent(node(&d, "type here")).unwrap()).unwrap();
     d.ui.borrow_mut().set_enabled(field, false);
@@ -866,4 +866,132 @@ fn a_banners_tone_picks_its_icon_and_colours() {
     let glyph = d.ui.borrow().children(card)[0];
     let r = d.ui.borrow().extent(glyph);
     assert!(instances(&d, r).iter().any(|i| i.color == t.positive), "the icon in the tone's colour");
+}
+
+// Text inputs, text areas, selectable text.
+
+use crate::components::{selectable, text_area};
+
+#[test]
+fn a_text_inputs_border_eases_to_the_accent_on_focus() {
+    let mut d = button_driver(|_| crate::AnyView::new(text_input().placeholder("Name")));
+    let t = Theme::default();
+    let field = d.ui.borrow().parent(d.ui.borrow().parent(node(&d, "Name")).unwrap()).unwrap();
+    assert_eq!(d.ui.borrow().border_of(field), (1.0, t.border_strong));
+    click(&mut d, "Name");
+    let start = Instant::now();
+    d.animate(start + Duration::from_millis(30));
+    d.update();
+    let mid = d.ui.borrow().border_of(field).1;
+    assert!(mid != t.border_strong && mid != t.accent, "on its way: {mid:?}");
+    settle(&mut d, start);
+    assert_eq!(d.ui.borrow().border_of(field), (1.0, t.accent));
+}
+
+#[test]
+fn a_disabled_text_input_takes_no_focus() {
+    let mut d = button_driver(|_| crate::AnyView::new(text_input().placeholder("Name").enabled(false)));
+    click(&mut d, "Name");
+    assert_eq!(d.ui.borrow().focused(), None);
+}
+
+/// A text area of at most 3 lines; its value, its field box and its scroll area.
+fn area_driver() -> (Driver, Signal<String>, NodeId, NodeId) {
+    let mut sig = None;
+    let mut d = button_driver(|cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        crate::AnyView::new(text_area().value(v).placeholder("Write").max_lines(3).width(300.0))
+    });
+    settle(&mut d, Instant::now());
+    let root = d.ui.borrow().root().unwrap();
+    let field = d.ui.borrow().children(root)[0];
+    let area = d.ui.borrow().children(field)[0];
+    (d, sig.unwrap(), field, area)
+}
+
+fn height(d: &Driver, id: NodeId) -> f32 {
+    d.ui.borrow().bounds(id).h
+}
+
+#[test]
+fn a_text_area_grows_with_its_lines_up_to_max_lines_then_scrolls() {
+    let (mut d, value, field, area) = area_driver();
+    let line = Theme::default().type_scale.body.line;
+    let pad = 2.0 * 8.0;
+    assert_eq!(height(&d, field), line + pad, "one line when empty");
+    value.set("a\nb".into());
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(height(&d, field), 2.0 * line + pad);
+    value.set("a\nb\nc\nd\ne".into());
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(height(&d, field), 3.0 * line + pad, "no more than max_lines");
+    assert!(d.ui.borrow_mut().scroll_by(area, 10.0), "past that it scrolls");
+}
+
+#[test]
+fn typing_past_the_bottom_of_a_text_area_keeps_the_caret_in_view() {
+    let (mut d, value, _, area) = area_driver();
+    click(&mut d, "Write");
+    for _ in 0..6 {
+        typed(&mut d, "x");
+        press_key(&mut d, KeyEvent::key(Key::Enter));
+    }
+    typed(&mut d, "end");
+    settle(&mut d, Instant::now());
+    assert!(value.get_untracked().ends_with("end"));
+    let text = d.ui.borrow().focused().unwrap();
+    let caret = d.ui.borrow().position_of(text, value.get_untracked().len()).unwrap();
+    let a = d.ui.borrow().bounds(area);
+    assert!(d.ui.borrow().scroll_offset(area) > 0.0, "it scrolled");
+    assert!(caret.y >= a.y && caret.y + caret.h <= a.y + a.h + 0.5, "the caret's line shows: {caret:?} in {a:?}");
+}
+
+#[test]
+fn clearing_a_text_area_from_outside_shrinks_it_and_scrolls_to_the_top() {
+    let (mut d, value, field, area) = area_driver();
+    value.set("1\n2\n3\n4\n5\n6".into());
+    d.update();
+    settle(&mut d, Instant::now());
+    d.ui.borrow_mut().scroll_by(area, 100.0);
+    value.set(String::new());
+    d.update();
+    settle(&mut d, Instant::now());
+    let line = Theme::default().type_scale.body.line;
+    assert_eq!(height(&d, field), line + 16.0);
+    assert_eq!(d.ui.borrow().scroll_offset(area), 0.0);
+}
+
+#[test]
+fn selectable_is_selectable_text() {
+    let mut d = button_driver(|_| crate::AnyView::new(selectable("select me")));
+    let id = node(&d, "select me");
+    let b = d.ui.borrow().bounds(id);
+    d.pointer_move(b.x + 1.0, b.y + b.h / 2.0);
+    d.press();
+    d.pointer_move(b.x + b.w - 1.0, b.y + b.h / 2.0);
+    d.release();
+    d.update();
+    assert!(selection(&d, "select me").is_some_and(|r| !r.is_empty()));
+}
+
+
+#[test]
+fn content_that_shrinks_under_the_offset_springs_back_to_the_edge() {
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let n = cx.signal(30usize);
+        sig = Some(n);
+        crate::scroll(column((text(move || vec!["line"; n.get()].join("\n")),))).height(100.0)
+    });
+    d.update();
+    let n = sig.unwrap();
+    let area = d.ui.borrow().root().unwrap();
+    assert!(d.ui.borrow_mut().scroll_by(area, 300.0));
+    n.set(2);
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(d.ui.borrow().scroll_offset(area), 0.0, "back within what it holds");
 }

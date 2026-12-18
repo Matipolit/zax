@@ -4,7 +4,7 @@
 //!   cargo run --release --example demo [-- --spin] [-- --focus] [-- --size WxH]
 //!   ZAX_STATS=1 ZAX_DEBUG_DAMAGE=1 cargo run --release --example demo
 
-use zax::{Cx, Options, View, ViewExt, button, column, row, spinner, text, text_field};
+use zax::{Cx, Options, View, ViewExt, button, column, row, spinner, text, text_input};
 
 fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
     let count = cx.signal(0);
@@ -27,7 +27,7 @@ fn demo(cx: &mut Cx, spin: bool, focus: bool) -> impl View + use<> {
         ))
         .gap(16.0)
         .align_center(),
-        text_field().placeholder("Click to focus; the caret blinks").autofocus(focus),
+        text_input().placeholder("Click to focus; the caret blinks").autofocus(focus),
     ))
     .padding(24.0)
     .gap(12.0)
