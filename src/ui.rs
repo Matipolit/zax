@@ -251,8 +251,11 @@ struct Node {
     /// and any watcher's.
     hover: Vec<Signal<bool>>,
     pressed: Vec<Signal<bool>>,
-    /// Counted up on each press on it: a press and its release in one batch still count.
+    /// Counted up on each press within it: a press and its release in one batch still count.
     presses: Vec<Signal<u32>>,
+    /// Told while the pointer is anywhere within it, what is above notwithstanding; watching
+    /// takes nothing from what is under the pointer (a tooltip's view).
+    watch_hover: Vec<Signal<bool>>,
     focus: Option<Signal<bool>>,
     /// A press on it focuses this instead (a field's text, pressed in the field's padding).
     focus_to: Option<NodeId>,
@@ -346,6 +349,8 @@ pub struct Ui {
     /// An editing text whose caret moved or text changed: after the next layout, the scroll area
     /// it is in shows its caret's line.
     reveal: Option<NodeId>,
+    /// The nodes with hover watchers the pointer is within.
+    watching: Vec<NodeId>,
     /// The pointer's look where it last moved.
     cursor: CursorShape,
     focused: Option<NodeId>,
@@ -411,6 +416,7 @@ impl Ui {
             hovered: None,
             hovered_link: None,
             reveal: None,
+            watching: Vec::new(),
             pressed_link: None,
             cursor: CursorShape::Default,
             pressed: None,
@@ -661,6 +667,7 @@ impl Ui {
             hover: Vec::new(),
             pressed: Vec::new(),
             presses: Vec::new(),
+            watch_hover: Vec::new(),
             focus: None,
             focus_to: None,
             disabled: false,
@@ -1562,7 +1569,7 @@ impl Ui {
             // Its own size, where its content is measured: a scale draws both larger or smaller.
             let own = self.node(id).size;
             let state = self.node_mut(id).scroll.as_mut().unwrap();
-            state.set_bounds(content_size, own, scale, Instant::now());
+            state.set_bounds(content_size, own, scale);
             bars_moved = content_before != content_size;
             if offset_before != state.offset() || moved || !was_placed {
                 if was_placed {
@@ -2114,8 +2121,27 @@ impl Ui {
         self.node_mut(id).pressed.push(s);
     }
 
-    /// `s` counts the presses on it. Unlike the pressed state, a press and its release that come
-    /// in one batch (a quick click) still count, so it suits what must react to every press.
+    /// `s` follows whether the pointer is within it, whatever is above it there; unlike a hover
+    /// signal, watching doesn't make it take the pointer: a click goes on to what it would.
+    pub fn add_hover_watcher(&mut self, id: NodeId, s: Signal<bool>) {
+        self.node_mut(id).watch_hover.push(s);
+    }
+
+    fn set_watched(&mut self, hits: &[(NodeId, LRect)]) {
+        let now: Vec<NodeId> = hits.iter().map(|&(id, _)| id).filter(|&id| !self.node(id).watch_hover.is_empty()).collect();
+        for (ids, on) in [(&self.watching, false), (&now, true)] {
+            let other = if on { &self.watching } else { &now };
+            for id in ids.iter().filter(|id| !other.contains(id)) {
+                for s in self.get(*id).map_or(&[][..], |n| &n.watch_hover) {
+                    s.set(on);
+                }
+            }
+        }
+        self.watching = now;
+    }
+
+    /// `s` counts the presses within it. Unlike the pressed state, a press and its release that
+    /// come in one batch (a quick click) still count, so it suits what must react to every press.
     pub fn add_press_counter(&mut self, id: NodeId, s: Signal<u32>) {
         self.node_mut(id).presses.push(s);
     }
@@ -2240,6 +2266,7 @@ impl Ui {
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         // A grabbed or hovered scrollbar takes the pointer from what's under it.
         if self.move_bar(x, y) {
+            self.set_watched(&[]);
             self.set_hovered(None);
             self.set_hovered_link(None);
             self.cursor = CursorShape::Default;
@@ -2247,6 +2274,7 @@ impl Ui {
         }
         self.edit_drag(x, y);
         let hits = self.hits(x, y);
+        self.set_watched(&hits);
         let over = self.takes_pointer(&hits);
         self.set_hovered(over);
         let link = self.link_in(&hits, x, y);
@@ -2264,6 +2292,7 @@ impl Ui {
 
     pub fn pointer_leave(&mut self) {
         self.leave_bar();
+        self.set_watched(&[]);
         self.set_hovered(None);
         self.set_hovered_link(None);
         self.cursor = CursorShape::Default;
@@ -2398,8 +2427,10 @@ impl Ui {
         for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);
         }
-        for s in node.map_or(&[][..], |n| &self.node(n).presses) {
-            s.update(|c| *c += 1);
+        for &(id, _) in &hits {
+            for s in &self.node(id).presses {
+                s.update(|c| *c += 1);
+            }
         }
         let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
         let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));

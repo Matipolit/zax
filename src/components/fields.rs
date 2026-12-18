@@ -200,7 +200,18 @@ impl View for TextArea {
         // Its height: its text's, between one line and `max_lines`, following it.
         let most = self.max_lines as f32 * line;
         let target = move || height(0.0) + measured.get().1.clamp(line, most);
-        let h = motion::animated(Prop::Dyn(Rc::new(target)), theme.motion.standard);
+        // Its first measured height at once (built with a draft, it opens at its height); every
+        // change after, eased.
+        let measured_once = Rc::new(std::cell::Cell::new(false));
+        let eased = measured_once.clone();
+        let standard = theme.motion.standard;
+        let h = motion::animated_by(Prop::Dyn(Rc::new(target)), move |_| if eased.get() { standard } else { motion::Transition::None });
+        // Made after the height's effect, so it runs after it: the first measurement jumps.
+        reactive::effect(move || {
+            if measured.get().1 > 0.0 {
+                measured_once.set(true);
+            }
+        });
         let ui = cx.ui.clone();
         reactive::effect(move || {
             let h = h.get();

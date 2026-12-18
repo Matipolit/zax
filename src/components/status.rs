@@ -178,7 +178,9 @@ impl View for Elapsed {
                 let fired = fired.clone();
                 let at = now + next_change(d, ago);
                 reactive::timeout_at(at, move || {
-                    fired.set(Some(at));
+                    // When it ran, which a hidden window or a suspend can make late: the text
+                    // says the time it is, and the next change is counted from there.
+                    fired.set(Some(reactive::now()));
                     tick.update(|t| *t = t.wrapping_add(1));
                 });
             }
@@ -269,7 +271,12 @@ impl View for Banner {
             let g = open.get();
             let h = measured.get().1 * g;
             let mut ui = ui.borrow_mut();
-            ui.update_style(outer, |s| s.size.height = Dimension::length(h));
+            // Closed, it takes no place at all (no gap of its column's either).
+            let display = if g > 0.0 { taffy::Display::Flex } else { taffy::Display::None };
+            ui.update_style(outer, |s| {
+                s.size.height = Dimension::length(h);
+                s.display = display;
+            });
             ui.set_opacity(outer, g);
             ui.set_visible(outer, g > 0.0);
             ui.set_offset(card, (0.0, -SLIDE * (1.0 - g)));

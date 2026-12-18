@@ -170,12 +170,14 @@ impl Scroller {
 
     /// The content's height minus the viewport's (`max`), the viewport's, and the scale (for the
     /// rest threshold). Idle content past a new end springs back to it.
-    pub fn set_bounds(&mut self, max: f32, viewport: f32, scale: f32, now: Instant) {
+    pub fn set_bounds(&mut self, max: f32, viewport: f32, scale: f32) {
         self.max = max.max(0.0);
         self.viewport = viewport;
         self.eps = 0.5 / scale.max(0.01);
+        // At rest, new bounds take it within them at once (content that shrank, a viewport that
+        // grew): a spring back is for overscroll the user made, not for content that changed.
         if self.motion == Motion::Idle && self.overscroll() != 0.0 {
-            self.spring_back(0.0, now);
+            self.pos = self.pos.clamp(0.0, self.max);
         }
     }
 
@@ -412,9 +414,9 @@ mod tests {
     }
 
     /// Content 2000 tall in a 500 viewport: max 1500.
-    fn scroller(now: Instant) -> Scroller {
+    fn scroller() -> Scroller {
         let mut s = Scroller::default();
-        s.set_bounds(1500.0, 500.0, 1.0, now);
+        s.set_bounds(1500.0, 500.0, 1.0);
         s
     }
 
@@ -461,8 +463,7 @@ mod tests {
 
     #[test]
     fn dragging_moves_one_to_one_between_the_edges() {
-        let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.drag(120.0, 0);
         s.drag(30.0, 10);
         assert_eq!(s.position(), 150.0);
@@ -470,8 +471,7 @@ mod tests {
 
     #[test]
     fn dragging_past_an_edge_meets_the_rubber_band() {
-        let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.drag(-200.0, 0);
         assert!((s.position() + rubber_band(200.0, 500.0)).abs() < 1e-3, "{}", s.position());
         assert!(s.position() > -200.0);
@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn a_swipe_flings_at_its_speed_and_slows_exponentially() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         // 10 px every 10 ms: 1000 px/s.
         let last = swipe(&mut s, 10.0, 10, 10, 0);
         s.release(last + 10, now);
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn a_fling_stops_on_its_own_at_its_projected_end() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         let last = swipe(&mut s, 10.0, 10, 10, 0);
         s.release(last + 10, now);
         let start = s.position();
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn a_pause_before_lifting_flings_nothing() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         let last = swipe(&mut s, 10.0, 10, 10, 0);
         s.release(last + 300, now);
         assert!(!s.animating());
@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn a_short_rest_before_lifting_also_flings_nothing() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         let last = swipe(&mut s, 10.0, 10, 10, 0);
         // Within the velocity window, but resting longer than the pause rule allows.
         s.release(last + 120, now);
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn scrolling_again_mid_bounce_takes_over_without_a_jump() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.drag(-300.0, 0);
         s.release(500, now);
         s.tick(now + ms(60));
@@ -541,8 +541,8 @@ mod tests {
     #[test]
     fn a_fling_is_the_same_at_any_frame_rate() {
         let now = Instant::now();
-        let mut a = scroller(now);
-        let mut b = scroller(now);
+        let mut a = scroller();
+        let mut b = scroller();
         for s in [&mut a, &mut b] {
             let last = swipe(s, 15.0, 10, 8, 0);
             s.release(last + 10, now);
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn a_fling_into_the_top_bounces_back_without_oscillating() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.jump(100.0);
         let last = swipe(&mut s, -30.0, 10, 3, 0);
         s.release(last + 10, now);
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn the_fling_hands_its_velocity_to_the_bounce_without_a_jolt() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.jump(1400.0);
         let last = swipe(&mut s, 20.0, 10, 5, 0);
         s.release(last + 10, now);
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn released_while_stretched_it_springs_back_to_the_edge() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.drag(-150.0, 0);
         s.release(500, now);
         assert!(s.animating());
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn a_hold_catches_a_fling_where_it_shows() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         let last = swipe(&mut s, 10.0, 10, 10, 0);
         s.release(last + 10, now);
         s.hold(now + ms(200));
@@ -620,7 +620,7 @@ mod tests {
     #[test]
     fn catching_a_bounce_keeps_the_stretch_without_a_jump() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.drag(-300.0, 0);
         s.release(500, now);
         s.tick(now + ms(50));
@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn the_wheel_glides_to_its_target_and_rests_there() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         assert!(s.wheel(48.0, now));
         let seen = run(&mut s, now, ms(8));
         assert!(seen.windows(2).all(|w| w[1] >= w[0]), "it only moves forward");
@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn quick_wheel_notches_extend_the_glide_without_a_jump() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.wheel(48.0, now);
         s.tick(now + ms(40));
         let p = s.position();
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn the_wheel_stops_at_the_edges() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         assert!(!s.wheel(-48.0, now), "at the top already");
         s.jump(1480.0);
         s.wheel(48.0, now);
@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn a_hard_fling_stretches_no_further_than_a_hard_drag_would() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.jump(600.0);
         // As fast as a fling goes, upward, released well inside the content.
         let last = swipe(&mut s, -80.0, 10, 4, 0);
@@ -687,7 +687,7 @@ mod tests {
     #[test]
     fn releasing_a_hard_pull_springs_back_without_flying_further_out() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.jump(50.0);
         let last = swipe(&mut s, -80.0, 10, 4, 0);
         let stretched = -s.position();
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn a_wheel_notch_moves_in_its_first_frame() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         s.wheel(48.0, now);
         s.tick(now + Duration::from_micros(16_667));
         assert!(s.position() > 48.0 * 0.2, "after one 60 Hz frame: {}", s.position());
@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn a_fling_stops_once_slower_than_the_eye_follows() {
         let now = Instant::now();
-        let mut s = scroller(now);
+        let mut s = scroller();
         let last = swipe(&mut s, 10.0, 10, 10, 0);
         s.release(last + 10, now);
         let frames = run(&mut s, now, ms(16)).len();
@@ -720,13 +720,11 @@ mod tests {
     }
 
     #[test]
-    fn content_shrinking_under_it_brings_it_back() {
-        let now = Instant::now();
-        let mut s = scroller(now);
+    fn content_shrinking_under_it_brings_it_back_at_once() {
+        let mut s = scroller();
         s.jump(1500.0);
-        s.set_bounds(800.0, 500.0, 1.0, now);
-        assert!(s.animating());
-        run(&mut s, now, ms(16));
+        s.set_bounds(800.0, 500.0, 1.0);
+        assert!(!s.animating(), "at rest, no spring: new bounds take it in at once");
         assert_eq!(s.position(), 800.0);
     }
 }

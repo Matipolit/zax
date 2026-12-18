@@ -333,7 +333,6 @@ impl Ui {
         }
     }
 
-    /// An edit or a caret move: the caret shows, and its blink starts again.
     /// After a layout: if a focused editing text's caret moved or its text changed, the nearest
     /// scroll area it is in jumps the least that shows the caret's line.
     pub(super) fn reveal_caret(&mut self) {
@@ -368,6 +367,8 @@ impl Ui {
         }
     }
 
+    /// An edit or a caret move: the caret shows, and its blink starts again; after the next
+    /// layout, its line is brought into view.
     fn edit_activity(&mut self, id: NodeId) {
         self.reveal = Some(id);
         if let Some(e) = self.edit_state_mut(id) {

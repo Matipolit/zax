@@ -79,6 +79,13 @@ pub(crate) fn attach(cx: &Cx, anchor: NodeId, open: Signal<bool>, items: Rc<dyn 
     let spec = Popup::below().align_start().grab();
     let content = Rc::new(move |cx: &mut Cx| build_menu(cx, anchor, open, items()));
     attach_popup(cx, anchor, open, spec, content);
+    // Its view gone, the menu is closed: built again with the same signal, it doesn't open by
+    // itself.
+    reactive::on_cleanup(move || {
+        if open.is_alive() {
+            open.set(false);
+        }
+    });
 }
 
 /// What choosing an item needs: its action, and whether it can be chosen now.

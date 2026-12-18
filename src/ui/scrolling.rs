@@ -96,12 +96,12 @@ impl ScrollState {
     }
 
     /// After layout: its content's size and its own.
-    pub(super) fn set_bounds(&mut self, content: (f32, f32), size: (f32, f32), scale: f32, now: Instant) {
+    pub(super) fn set_bounds(&mut self, content: (f32, f32), size: (f32, f32), scale: f32) {
         self.content = content;
         for axis in Axis::BOTH {
             let (c, s) = along(axis, content, size);
             let max = if self.axes.has(axis) { c - s } else { 0.0 };
-            self.scroller_mut(axis).set_bounds(max, s, scale, now);
+            self.scroller_mut(axis).set_bounds(max, s, scale);
         }
         // Following: at the end, whatever the content did, unless the user is moving it (a
         // spring back from content that shrank is no reason to stop following).

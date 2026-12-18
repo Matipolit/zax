@@ -1,6 +1,7 @@
 //! Tooltips: a few words about a view, shown in a small popup above it once the pointer has
 //! rested on it for 600 ms. Leaving or pressing closes it; after a press it waits for the pointer
-//! to leave and come back. It takes no input and, once shown, costs nothing.
+//! to leave and come back. It takes no input, nor any from its view, and, once shown, costs
+//! nothing.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -23,7 +24,9 @@ pub(crate) fn attach(cx: &mut Cx, id: NodeId, words: Prop<String>) {
     let (hover, presses, shown) = (reactive::signal(false), reactive::signal(0u32), reactive::signal(false));
     {
         let mut ui = cx.ui.borrow_mut();
-        ui.set_hover_signal(id, hover);
+        // Watched, not taken: a click on it goes on to what it is in (a row), and the pointer
+        // over a button inside it is still over it.
+        ui.add_hover_watcher(id, hover);
         // Counted, not watched: a quick click's press and release can come in one batch.
         ui.add_press_counter(id, presses);
     }

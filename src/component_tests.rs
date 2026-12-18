@@ -995,3 +995,118 @@ fn content_that_shrinks_under_the_offset_springs_back_to_the_edge() {
     settle(&mut d, Instant::now());
     assert_eq!(d.ui.borrow().scroll_offset(area), 0.0, "back within what it holds");
 }
+
+// Final review: findings, each first as a failing test.
+
+#[test]
+fn a_tooltip_inside_a_clickable_row_leaves_it_the_click() {
+    let clicks = Rc::new(Cell::new(0));
+    let c = clicks.clone();
+    let mut d = button_driver(move |_| crate::AnyView::new(column((text("Info").tooltip("tip"), text("Plain"))).on_click(move || c.set(c.get() + 1))));
+    click(&mut d, "Info");
+    assert_eq!(clicks.get(), 1, "a click on the tooltip's view reaches the row");
+    point_at(&mut d, "Info");
+    d.update();
+    assert!(d.next_deadline().is_some(), "and its tooltip still waits to show");
+}
+
+#[test]
+fn a_tooltip_on_a_container_shows_over_its_buttons() {
+    let mut d = button_driver(|_| crate::AnyView::new(crate::row((button("One"), button("Two"))).padding(4.0).tooltip("Both")));
+    point_at(&mut d, "One");
+    d.update();
+    assert!(d.next_deadline().is_some(), "over a button inside it, the delay starts");
+}
+
+#[test]
+fn an_elapsed_timer_run_late_shows_the_true_time_and_wakes_once() {
+    let mut d = elapsed_driver(42, true, true);
+    let due = d.next_deadline().unwrap();
+    let late = due + Duration::from_secs(10);
+    d.run_timers(late);
+    d.update();
+    let root = d.ui.borrow().root().unwrap();
+    assert!(d.ui.borrow().find_text_in(root, "53 s").is_some() || d.ui.borrow().find_text_in(root, "52 s").is_some(), "the time it is, not the time it was due");
+    assert!(d.next_deadline().unwrap() > late, "the next change is ahead, no catching up");
+}
+
+#[test]
+fn a_new_line_in_a_growing_text_area_never_shows_blank_space() {
+    let (mut d, _, _, area) = area_driver();
+    click(&mut d, "Write");
+    typed(&mut d, "x");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    typed(&mut d, "y");
+    let start = Instant::now();
+    for i in 0..40 {
+        let (offset, view, content) = {
+            let ui = d.ui.borrow();
+            let holder = ui.children(area)[0];
+            (ui.scroll_offset(area), ui.bounds(area).h, ui.bounds(holder).h)
+        };
+        assert!(offset + view <= content + 0.5, "frame {i}: offset {offset} + view {view} past content {content}");
+        d.animate(start + Duration::from_millis(16 * (i + 1)));
+        d.update();
+    }
+}
+
+#[test]
+fn clearing_a_scrolled_text_area_shows_its_placeholder_at_once() {
+    let (mut d, value, _, area) = area_driver();
+    value.set("1\n2\n3\n4\n5\n6".into());
+    d.update();
+    settle(&mut d, Instant::now());
+    d.ui.borrow_mut().scroll_by(area, 100.0);
+    value.set(String::new());
+    d.update();
+    assert_eq!(d.ui.borrow().scroll_offset(area), 0.0, "in the same update");
+}
+
+#[test]
+fn removing_a_menus_view_closes_it() {
+    let mut handles = None;
+    let mut d = button_driver(|cx| {
+        let (open, items) = (cx.signal(false), cx.signal(vec![1u32]));
+        handles = Some((open, items));
+        crate::AnyView::new(column((crate::for_each(items, |i| *i, move |_| button("Actions").on_click(move || open.update(|o| *o = !*o)).menu(open, || vec![item("Copy")])),)).width(300.0))
+    });
+    let (open, items) = handles.unwrap();
+    click(&mut d, "Actions");
+    assert!(open.get_untracked());
+    items.set(Vec::new());
+    d.update();
+    assert!(!open.get_untracked(), "its view gone, the menu is closed");
+    items.set(vec![2]);
+    d.update();
+    assert!(d.ui.borrow().popups().is_empty(), "and doesn't come back by itself");
+}
+
+#[test]
+fn a_hidden_banner_leaves_no_gap() {
+    let mut sig = None;
+    let mut d = button_driver(|cx| {
+        let shown = cx.signal(true);
+        sig = Some(shown);
+        crate::AnyView::new(column((text("above"), banner("Connection lost").shown(shown).width(300.0), text("below"))).gap(12.0).align_start())
+    });
+    settle(&mut d, Instant::now());
+    sig.unwrap().set(false);
+    d.update();
+    settle(&mut d, Instant::now());
+    let (a, b) = (d.ui.borrow().bounds(node(&d, "above")), d.ui.borrow().bounds(node(&d, "below")));
+    assert_eq!(b.y - (a.y + a.h), 12.0, "one gap between its neighbours");
+}
+
+#[test]
+fn a_text_area_built_with_a_draft_opens_at_its_height() {
+    let mut d = button_driver(|cx| {
+        let v = cx.signal("1\n2\n3".to_owned());
+        crate::AnyView::new(text_area().value(v).max_lines(5).width(300.0))
+    });
+    d.update();
+    let root = d.ui.borrow().root().unwrap();
+    let field = d.ui.borrow().children(root)[0];
+    let line = Theme::default().type_scale.body.line;
+    assert_eq!(height(&d, field), 3.0 * line + 16.0, "no growing on the way in");
+    assert!(!d.animating());
+}
