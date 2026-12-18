@@ -1723,3 +1723,202 @@ fn items_removed_or_ticked_leave_nothing_behind() {
     assert_eq!(d.ui.borrow().node_count(), fresh.ui.borrow().node_count(), "the old box and the removed item are gone");
     assert_eq!(d.design_lint(), Vec::<String>::new());
 }
+
+// Selecting across texts.
+
+const P1: &str = "the first paragraph";
+const P2: &str = "a second one between";
+const P3: &str = "and the third at last";
+
+/// Three selectable texts in a column, a selection group or not.
+fn group_driver(group: bool) -> Driver {
+    button_driver(move |_| {
+        let texts: Vec<crate::AnyView> = [P1, P2, P3].into_iter().map(|t| crate::AnyView::new(crate::selectable(t))).collect();
+        let c = column(texts).gap(16.0).width(400.0);
+        if group { crate::AnyView::new(c.selection_group()) } else { crate::AnyView::new(c) }
+    })
+}
+
+fn drag(d: &mut Driver, from: (f32, f32), to: (f32, f32)) {
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(to.0, to.1);
+    d.release();
+    d.update();
+}
+
+#[test]
+fn a_drag_runs_across_the_texts_of_a_group() {
+    let mut d = group_driver(true);
+    let (from, to) = (at_byte(&d, P1, 4), at_byte(&d, P3, 7));
+    drag(&mut d, from, to);
+    assert_eq!(selection(&d, P1), Some(4..P1.len()));
+    assert_eq!(selection(&d, P2), Some(0..P2.len()), "the one between, whole");
+    assert_eq!(selection(&d, P3), Some(0..7));
+    for t in [P1, P2, P3] {
+        assert!(!selection_quads(&d, t).is_empty(), "{t} shows its part");
+    }
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("first paragraph\n\na second one between\n\nand the"));
+}
+
+#[test]
+fn outside_a_group_a_drag_stays_in_its_text() {
+    let mut d = group_driver(false);
+    let (from, to) = (at_byte(&d, P1, 4), at_byte(&d, P3, 7));
+    drag(&mut d, from, to);
+    assert_eq!(selection(&d, P2), Some(0..0));
+    assert!(selection_quads(&d, P2).is_empty());
+}
+
+#[test]
+fn a_drag_upward_selects_from_the_anchor_back() {
+    let mut d = group_driver(true);
+    let (from, to) = (at_byte(&d, P3, 7), at_byte(&d, P1, 4));
+    drag(&mut d, from, to);
+    assert_eq!(selection(&d, P1), Some(4..P1.len()));
+    assert_eq!(selection(&d, P2), Some(0..P2.len()));
+    assert_eq!(selection(&d, P3), Some(0..7));
+}
+
+#[test]
+fn coming_back_into_the_anchor_lets_go_of_the_others() {
+    let mut d = group_driver(true);
+    let (from, far, back) = (at_byte(&d, P1, 4), at_byte(&d, P3, 7), at_byte(&d, P1, 9));
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(far.0, far.1);
+    d.update();
+    d.pointer_move(back.0, back.1);
+    d.release();
+    d.update();
+    assert_eq!(selection(&d, P1), Some(4..9));
+    assert!(selection(&d, P2).is_some_and(|r| r.is_empty()));
+    assert!(selection_quads(&d, P3).is_empty(), "nothing left showing below");
+}
+
+#[test]
+fn over_a_gap_the_selection_ends_at_the_text_above() {
+    let mut d = group_driver(true);
+    let b1 = d.ui.borrow().bounds(node(&d, P1));
+    let gap = (b1.x + 10.0, b1.y + b1.h + 8.0);
+    let (from, to) = (at_byte(&d, P3, 3), gap);
+    drag(&mut d, from, to);
+    assert_eq!(selection(&d, P1), Some(P1.len()..P1.len()), "the end of the one above: none of it");
+    assert_eq!(selection(&d, P2), Some(0..P2.len()));
+    assert_eq!(selection(&d, P3), Some(0..3));
+}
+
+#[test]
+fn shift_and_a_press_extend_across() {
+    let mut d = group_driver(true);
+    let at = at_byte(&d, P1, 4);
+    press_at(&mut d, at);
+    d.modifiers(crate::keys::Mods { shift: true, ..crate::keys::Mods::NONE });
+    let at = at_byte(&d, P3, 7);
+    press_at(&mut d, at);
+    d.modifiers(crate::keys::Mods::NONE);
+    assert_eq!(selection(&d, P1), Some(4..P1.len()));
+    assert_eq!(selection(&d, P3), Some(0..7));
+}
+
+#[test]
+fn a_double_press_drag_goes_by_whole_words_across() {
+    let mut d = group_driver(true);
+    let start = at_byte(&d, P1, 5);
+    let now = std::time::Instant::now();
+    d.pointer_move(start.0, start.1);
+    d.press_at(now);
+    d.release();
+    d.press_at(now);
+    let to = at_byte(&d, P3, 9);
+    d.pointer_move(to.0, to.1);
+    d.release();
+    d.update();
+    assert_eq!(selection(&d, P1), Some(4..P1.len()), "from the start of the word pressed");
+    assert_eq!(selection(&d, P3), Some(0..13), "to the end of the word reached (\"third\")");
+}
+
+#[test]
+fn ctrl_a_takes_the_whole_group_and_escape_clears_it() {
+    let mut d = group_driver(true);
+    let at = at_byte(&d, P2, 3);
+    press_at(&mut d, at);
+    press_key(&mut d, KeyEvent::typed("a").ctrl());
+    for t in [P1, P2, P3] {
+        assert_eq!(selection(&d, t), Some(0..t.len()), "{t}");
+    }
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy(), Some(format!("{P1}\n\n{P2}\n\n{P3}")));
+    press_key(&mut d, KeyEvent::key(Key::Escape));
+    for t in [P1, P2, P3] {
+        assert!(selection(&d, t).is_some_and(|r| r.is_empty()), "{t}");
+        assert!(selection_quads(&d, t).is_empty(), "{t}");
+    }
+}
+
+#[test]
+fn a_press_outside_the_group_clears_it() {
+    let mut d = group_driver(true);
+    let (from, to) = (at_byte(&d, P1, 4), at_byte(&d, P3, 7));
+    drag(&mut d, from, to);
+    let b3 = d.ui.borrow().bounds(node(&d, P3));
+    press_at(&mut d, (b3.x + 10.0, b3.y + b3.h + 40.0));
+    for t in [P1, P2, P3] {
+        assert!(selection_quads(&d, t).is_empty(), "{t}");
+    }
+    assert!(selection(&d, P2).is_some_and(|r| r.is_empty()));
+}
+
+/// A long list of selectable rows in a scroll area, a selection group.
+fn group_rows(n: usize) -> (Driver, crate::Rows<String>) {
+    let mut rows = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let r = crate::Rows::new((0..n).map(row_text));
+        rows = Some(r);
+        let _ = cx;
+        crate::scroll(crate::for_rows(r, |s: Signal<String>| crate::selectable(move || s.get()))).selection_group()
+    });
+    d.update();
+    (d, rows.unwrap())
+}
+
+#[test]
+fn ctrl_a_in_a_long_list_copies_the_rows_far_from_the_view_too() {
+    let (mut d, _) = group_rows(500);
+    let at = at_byte(&d, &row_text(0), 2);
+    press_at(&mut d, at);
+    press_key(&mut d, KeyEvent::typed("a").ctrl());
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    let copied = d.take_copy().unwrap();
+    assert!(copied.starts_with(&row_text(0)) && copied.ends_with(&row_text(499)), "{}", &copied[copied.len().saturating_sub(40)..]);
+    assert_eq!(copied.matches("\n\n").count(), 499);
+}
+
+#[test]
+fn rows_inserted_or_removed_inside_a_selection_take_part() {
+    let (mut d, rows) = group_rows(6);
+    let (from, to) = (at_byte(&d, &row_text(1), 2), at_byte(&d, &row_text(4), 3));
+    drag(&mut d, from, to);
+    rows.insert(3, "a row put in between".into());
+    d.update();
+    assert_eq!(selection(&d, "a row put in between"), Some(0..20), "selected with those around it");
+    rows.remove(2);
+    d.update();
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy(), Some(format!("{}\n\na row put in between\n\n{}\n\n{}", &row_text(1)[2..], row_text(3), &row_text(4)[..3])));
+    // Its anchor's row gone, the selection goes, and nothing breaks.
+    rows.remove(1);
+    d.update();
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_ne!(d.take_copy().as_deref().map(|c| c.contains("\n\n")), Some(true));
+}
+
+#[test]
+fn a_drag_runs_from_markdown_paragraphs_into_list_items() {
+    let mut d = button_driver(|_| crate::AnyView::new(markdown("intro text\n\n- item one\n- item two").width(400.0).selection_group()));
+    let (from, to) = (at_byte(&d, "intro text", 6), at_byte(&d, "item two", 4));
+    drag(&mut d, from, to);
+    press_key(&mut d, KeyEvent::typed("c").ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("text\n\nitem one\n\nitem"));
+}

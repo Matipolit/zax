@@ -45,6 +45,8 @@ pub(super) struct EditState {
     /// them for.
     styler: Option<Styler>,
     pub(super) styled_line: Option<Range<usize>>,
+    /// It shows a part of a group's selection (`groups.rs`): its marks show without the focus.
+    pub(super) grouped: bool,
 }
 
 /// An editor's styling: its text and the caret's hard line (bytes) in, styled spans out.
@@ -71,7 +73,7 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None }));
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -143,7 +145,7 @@ impl Ui {
     }
 
     /// A point in the window (logical) in its layout's coordinates.
-    fn layout_point(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+    pub(super) fn layout_point(&self, id: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
         let p = self.placed_of(id)?;
         let (ox, oy) = Self::text_origin(self.node(id), &p, self.scale);
         Some((((x - p.surface_origin.0) * self.scale - ox as f32) / p.zoom, ((y - p.surface_origin.1) * self.scale - oy as f32) / p.zoom))
@@ -162,11 +164,15 @@ impl Ui {
             _ if shift => current.moved(caret::from_point(b, lx, ly), true),
             _ => Sel::caret(caret::from_point(b, lx, ly)),
         };
+        let held = matches!(clicks, 2 | 3).then_some((selection, clicks == 2));
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = true;
-            e.held = matches!(clicks, 2 | 3).then_some((selection, clicks == 2));
+            e.held = held;
         }
         self.select(id, selection);
+        if let Some(group) = self.group_of(id) {
+            self.group_press(group, id, selection, held, shift);
+        }
         // A click shows the caret at once, whatever the blink's phase.
         self.edit_activity(id);
     }
@@ -174,6 +180,9 @@ impl Ui {
     /// The pointer moved with a press on an editable text held: the selection follows it.
     pub(super) fn edit_drag(&mut self, x: f32, y: f32) -> bool {
         let Some(id) = self.pressed.filter(|&p| self.edit_state(p).is_some_and(|e| e.dragging)) else { return false };
+        if self.group_of(id).is_some() && self.group_drag(x, y) {
+            return true;
+        }
         let Some((lx, ly)) = self.layout_point(id, x, y) else { return false };
         let Some(b) = self.block_of(id) else { return false };
         let e = self.edit_state(id).unwrap();
@@ -202,8 +211,21 @@ impl Ui {
             Kind::Text(t) => (t.edit.as_deref().unwrap().mode, t.text.len()),
             _ => return false,
         };
-        let Some(b) = self.block_of(id) else { return false };
         let sel = self.edit_state(id).unwrap().selection;
+        // In a selection group: all of it, its text, or none of it.
+        if ev.is(Key::Char('a'), Mods::CTRL) && self.group_select_all(id) {
+            return true;
+        }
+        if ev.is(Key::Escape, Mods::NONE) && self.group_of(id).is_some() && (self.group_spans(id) || !sel.is_collapsed()) {
+            self.clear_group(true);
+            self.select(id, Sel::caret(sel.focus));
+            return true;
+        }
+        if ev.is(Key::Char('c'), Mods::CTRL) && self.group_spans(id) {
+            self.copy_request = self.group_text();
+            return true;
+        }
+        let Some(b) = self.block_of(id) else { return false };
         let m = ev.mods;
         let shift = m.shift;
         if ev.is(Key::Char('a'), Mods::CTRL) {
@@ -520,7 +542,7 @@ impl Ui {
             let (Some(e), Some(block)) = (t.edit.as_deref(), t.block.as_ref()) else { return };
             let mut under = Vec::new();
             let mut over = Vec::new();
-            if focused {
+            if focused || e.grouped {
                 for r in caret::rects(block, &e.selection) {
                     under.push(Instance::quad(r, e.selection_color, 0.0, 0.0));
                 }

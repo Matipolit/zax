@@ -26,6 +26,7 @@ use crate::render::{Batch, Instance};
 
 mod caret;
 mod editing;
+mod groups;
 mod layers;
 mod lint;
 mod lists;
@@ -281,6 +282,8 @@ struct Node {
     /// Takes no press, click or focus, nor does anything under it; still takes hover.
     disabled: bool,
     scroll: Option<Box<ScrollState>>,
+    /// A selection group: a selection can run across the texts under it (`groups.rs`).
+    group: bool,
 }
 
 /// Where a parent places its children: its content's origin (logical, in the window), the
@@ -408,6 +411,10 @@ pub struct Ui {
     raster_pending: bool,
     /// A scroll moved: rows of a list may have come near the view.
     bands_dirty: bool,
+    /// A selection across a group's texts; and whether rows or texts changed under it since it
+    /// was drawn.
+    group: Option<Box<groups::GroupSel>>,
+    group_dirty: bool,
 }
 
 impl Ui {
@@ -460,6 +467,8 @@ impl Ui {
             views_dirty: false,
             raster_pending: false,
             bands_dirty: false,
+            group: None,
+            group_dirty: false,
         };
         ui.size_window();
         ui
@@ -691,6 +700,7 @@ impl Ui {
             focus_to: None,
             disabled: false,
             scroll: None,
+            group: false,
         };
         self.nodes[id.index as usize] = (id.generation, Some(node));
         self.layout_dirty = true;
@@ -826,6 +836,7 @@ impl Ui {
             }
         }
         self.node_mut(parent).children.splice(range, new.iter().copied());
+        self.group_dirty |= self.group.is_some();
         let shown = self.node(parent).shown;
         for &c in new {
             let node = self.node_mut(c);
@@ -861,6 +872,7 @@ impl Ui {
         self.remove_subtree(id);
         self.layout_dirty = true;
         self.layers_dirty = true;
+        self.group_dirty |= self.group.is_some();
     }
 
     fn remove_subtree(&mut self, id: NodeId) {
@@ -1445,6 +1457,7 @@ impl Ui {
                     t.want_ghosts = true;
                 }
             }
+            self.group_dirty |= self.group.is_some();
             self.layout_changed(id);
         }
     }
@@ -1510,6 +1523,7 @@ impl Ui {
                 self.rasterize_visible();
             }
             self.reveal_caret();
+            self.group_changed();
             return false;
         }
         self.layout_dirty = false;
@@ -1530,6 +1544,7 @@ impl Ui {
             self.rasterize_visible();
         }
         self.reveal_caret();
+        self.group_changed();
         #[cfg(test)]
         self.check_placement();
         true
@@ -2622,6 +2637,7 @@ impl Ui {
         if node == self.focused {
             return;
         }
+        self.group_focus_moved(node);
         for (id, on) in [(self.focused, false), (node, true)] {
             if let Some(s) = id.and_then(|id| self.get(id)).and_then(|n| n.focus) {
                 s.set(on);

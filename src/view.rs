@@ -287,6 +287,7 @@ pub(crate) enum Modifier {
     PanelPart(crate::components::PanelPart),
     Stripe(Prop<Color>),
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
+    SelectionGroup,
 }
 
 /// A view with one modifier applied after it's built.
@@ -336,6 +337,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         }
         Modifier::Stripe(p) => p.bind(move |c| ui.borrow_mut().set_stripe(id, Some(c))),
         Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
+        Modifier::SelectionGroup => ui.borrow_mut().set_selection_group(id, true),
     }
 }
 
@@ -535,6 +537,14 @@ pub trait ViewExt: View + Sized {
     /// `components::tooltip`). An empty text shows nothing.
     fn tooltip(self, words: impl IntoProp<String>) -> Styled<Self> {
         styled(self, Modifier::Tooltip(words.into_prop()))
+    }
+
+    /// Lets one selection run across the selectable texts it holds, as a chat's paragraphs, lists
+    /// and code read as one: a drag goes from one into the next, Shift and a press extends it,
+    /// Ctrl+A takes them all, Ctrl+C copies the parts a blank line apart, and Escape or a press
+    /// elsewhere clears it. Texts far from the view (in a long list) are selected and copied too.
+    fn selection_group(self) -> Styled<Self> {
+        styled(self, Modifier::SelectionGroup)
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's
