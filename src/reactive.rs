@@ -571,6 +571,12 @@ pub fn timeout(delay: Duration, f: impl FnMut() + 'static) -> Timer {
     add_timer(Rc::new(RefCell::new(f)), Instant::now() + delay, None)
 }
 
+/// Calls `f` once, at `deadline`: for a time worked out from the clock a timer ran at (see
+/// `now`), which `timeout`'s "from now" would drift from.
+pub fn timeout_at(deadline: Instant, f: impl FnMut() + 'static) -> Timer {
+    add_timer(Rc::new(RefCell::new(f)), deadline, None)
+}
+
 /// The soonest deadline of any timer.
 pub fn next_deadline() -> Option<Instant> {
     rt(|rt| rt.timers.slots.iter().filter_map(|(_, t)| t.as_ref().map(|t| t.deadline)).min())

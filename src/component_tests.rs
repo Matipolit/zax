@@ -686,3 +686,123 @@ fn enter_on_a_disabled_item_under_the_pointer_runs_nothing() {
     assert!(log.borrow().is_empty());
     assert!(open.get_untracked());
 }
+
+// State marks and elapsed times.
+
+use std::time::SystemTime;
+
+use crate::components::{Status, describe, elapsed, next_change, state_mark};
+
+#[test]
+fn describe_matches_kapelle() {
+    let s = Duration::from_secs;
+    let both = |d: Duration| {
+        let (a, b) = describe(d);
+        (a, b)
+    };
+    assert_eq!(both(s(0)), ("0 s".into(), "just now".into()));
+    assert_eq!(both(s(59)), ("59 s".into(), "just now".into()));
+    assert_eq!(both(s(60)), ("1 min".into(), "1 min ago".into()));
+    assert_eq!(both(s(14 * 60 + 5)), ("14 min".into(), "14 min ago".into()));
+    assert_eq!(both(s(3 * 3600 + 12 * 60 + 9)), ("3 h 12 min".into(), "3 h 12 min ago".into()));
+}
+
+#[test]
+fn next_change_matches_kapelle() {
+    let ms = Duration::from_millis;
+    assert_eq!(next_change(ms(41_300), false), ms(700));
+    assert_eq!(next_change(ms(125_000), false), ms(55_000));
+    assert_eq!(next_change(ms(30_000), true), ms(30_000), "ago says just now for the whole first minute");
+    assert_eq!(next_change(ms(125_000), true), ms(55_000));
+}
+
+fn elapsed_driver(ago_secs: u64, active: bool, shown: bool) -> Driver {
+    let since = SystemTime::now() - Duration::from_secs(ago_secs);
+    button_driver(move |_| crate::AnyView::new(column((elapsed(since, active),)).visible(shown)))
+}
+
+fn elapsed_text(d: &Driver) -> String {
+    let root = d.ui.borrow().root().unwrap();
+    let mut out = None;
+    for t in ["42 s", "43 s", "44 s"] {
+        if d.ui.borrow().find_text_in(root, t).is_some() {
+            out = Some(t.to_owned());
+        }
+    }
+    out.unwrap_or_default()
+}
+
+#[test]
+fn elapsed_wakes_only_when_its_text_changes() {
+    let mut d = elapsed_driver(42, true, true);
+    assert_eq!(elapsed_text(&d), "42 s");
+    let due = d.next_deadline().expect("one timer, for the next change");
+    let wait = due.saturating_duration_since(Instant::now());
+    assert!(wait <= Duration::from_secs(1), "at most a second off: {wait:?}");
+    d.run_timers(due);
+    d.update();
+    assert_eq!(elapsed_text(&d), "43 s");
+    let next = d.next_deadline().unwrap();
+    assert_eq!(next - due, Duration::from_secs(1), "the next change, a second on");
+}
+
+#[test]
+fn inactive_or_hidden_elapsed_sets_no_timer() {
+    let d = elapsed_driver(42, false, true);
+    assert_eq!(elapsed_text(&d), "42 s");
+    assert_eq!(d.next_deadline(), None, "inactive");
+    let d = elapsed_driver(42, true, false);
+    assert_eq!(d.next_deadline(), None, "hidden");
+}
+
+fn mark_driver(status: Status) -> (Driver, Signal<Status>, NodeId) {
+    let mut sig = None;
+    let d = button_driver(|cx| {
+        let s = cx.signal(status);
+        sig = Some(s);
+        crate::AnyView::new(crate::row((state_mark(s), text("beside"))))
+    });
+    let row = d.ui.borrow().parent(node(&d, "beside")).unwrap();
+    let mark = d.ui.borrow().children(row)[0];
+    (d, sig.unwrap(), mark)
+}
+
+fn mark_colours(d: &Driver, mark: NodeId) -> Vec<crate::Color> {
+    let inner = d.ui.borrow().children(mark)[0];
+    let r = d.ui.borrow().extent(inner);
+    instances(d, r).into_iter().map(|i| i.color).collect()
+}
+
+#[test]
+fn a_state_mark_shows_its_status() {
+    let t = Theme::default();
+    let (d, _, mark) = mark_driver(Status::Running);
+    let b = d.ui.borrow().bounds(mark);
+    assert_eq!((b.w, b.h), (16.0, 16.0));
+    assert!(d.next_deadline().is_some(), "running: the spinner turns");
+    // Drivers on a thread share the reactive runtime: this one's spinner goes with it.
+    drop(d);
+    for (status, colour) in [(Status::NeedsYou, t.accent), (Status::Done, t.positive), (Status::Failed, t.negative), (Status::Stopped, t.warning)] {
+        let (d, _, mark) = mark_driver(status);
+        assert!(mark_colours(&d, mark).contains(&colour), "{status:?} in its colour");
+        assert_eq!(d.next_deadline(), None, "{status:?} costs nothing");
+    }
+}
+
+#[test]
+fn a_state_mark_animates_only_on_change_and_settles() {
+    let (mut d, status, mark) = mark_driver(Status::Done);
+    assert!(!d.animating(), "built, it doesn't animate");
+    status.set(Status::Failed);
+    d.update();
+    assert!(d.animating(), "a change does");
+    let inner = d.ui.borrow().children(mark)[0];
+    assert!(d.ui.borrow().scale_of(inner) < 0.7);
+    settle(&mut d, Instant::now());
+    let inner = d.ui.borrow().children(mark)[0];
+    assert_eq!((d.ui.borrow().scale_of(inner), d.ui.borrow().opacity_of(inner)), (1.0, 1.0));
+    assert!(mark_colours(&d, mark).contains(&Theme::default().negative));
+    status.set(Status::Failed);
+    d.update();
+    assert!(!d.animating(), "the same status again changes nothing");
+}
