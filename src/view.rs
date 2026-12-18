@@ -56,6 +56,25 @@ impl Cx {
         self.ui.borrow_mut().add_window_key(Rc::new(RefCell::new(f)), Scope::current());
     }
 
+    /// A channel from other threads to `handler`: the `Sender` goes to a worker thread, and each
+    /// value it sends reaches `handler` on this thread, in order, at the loop's next update (the
+    /// send wakes it). The channel goes with the current scope; then sends are refused.
+    pub fn channel<T: Send + 'static>(&self, handler: impl FnMut(T) + 'static) -> crate::mail::Sender<T> {
+        crate::mail::channel(handler)
+    }
+
+    /// The window: show it (raising it, with an activation token if one came), hide it, quit.
+    pub fn window(&self) -> WindowControl {
+        let shown = self.ui.borrow().window_shown().unwrap_or_else(|| reactive::signal(true));
+        WindowControl { ui: self.ui.clone(), shown }
+    }
+
+    /// Asks `f` what a request to close the window does: true closes it and ends the run loop;
+    /// false keeps it (hide it there to go to a tray). Without one, closing quits.
+    pub fn on_close(&self, f: impl FnMut() -> bool + 'static) {
+        self.ui.borrow_mut().set_on_close(Rc::new(RefCell::new(f)), Scope::current());
+    }
+
     /// The clipboard, for handlers: `clipboard.copy(text)` puts text on it.
     pub fn clipboard(&self) -> Clipboard {
         Clipboard(self.ui.clone())
@@ -347,6 +366,38 @@ fn lp(v: f32) -> LengthPercentage {
 
 fn styled<V>(inner: V, modifier: Modifier) -> Styled<V> {
     Styled { inner, modifier }
+}
+
+/// The app's window (`Cx::window`).
+#[derive(Clone)]
+pub struct WindowControl {
+    ui: Rc<RefCell<Ui>>,
+    shown: Signal<bool>,
+}
+
+impl WindowControl {
+    /// Shows it if hidden, and asks for the focus: with `token` (from the tray's click, or
+    /// another instance's start), the compositor gives it.
+    pub fn show(&self, token: Option<String>) {
+        self.shown.set(true);
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Show(token));
+    }
+
+    /// Unmaps it: it keeps what it shows, and draws nothing until shown again.
+    pub fn hide(&self) {
+        self.shown.set(false);
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Hide);
+    }
+
+    /// Ends the run loop.
+    pub fn quit(&self) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Quit);
+    }
+
+    /// Whether it is shown.
+    pub fn shown(&self) -> Signal<bool> {
+        self.shown
+    }
 }
 
 /// Builder methods for every view.

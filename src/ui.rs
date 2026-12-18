@@ -425,7 +425,27 @@ pub struct Ui {
     /// Counts additions and removals of nodes (a group's members found are good until it moves).
     tree_gen: u64,
     members_cache: RefCell<groups::MembersCache>,
+    /// Whether the window is shown (made by the driver), what the app asked of the window since
+    /// the loop last looked, and what a close request asks first.
+    window_shown: Option<Signal<bool>>,
+    window_requests: Vec<WindowRequest>,
+    on_close: Option<(CloseHandler, Scope)>,
 }
+
+/// What the app asks of its window (`Cx::window`): the run loop does it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowRequest {
+    /// Map it again if hidden, and ask for the focus with an activation token if given (from a
+    /// tray icon's click, or another instance's start).
+    Show(Option<String>),
+    /// Unmap it: it keeps its state, and draws nothing until shown.
+    Hide,
+    /// End the run loop.
+    Quit,
+}
+
+/// Asked when the compositor asks to close the window: true closes it (the loop ends).
+pub type CloseHandler = Rc<RefCell<dyn FnMut() -> bool>>;
 
 impl Ui {
     pub fn new(scale: f32, size: (u32, u32)) -> Ui {
@@ -483,6 +503,9 @@ impl Ui {
             group_walks: Cell::new(0),
             tree_gen: 0,
             members_cache: RefCell::new(None),
+            window_shown: None,
+            window_requests: Vec::new(),
+            on_close: None,
         };
         ui.size_window();
         ui
@@ -2645,6 +2668,35 @@ impl Ui {
 
     pub(crate) fn set_window_active_signal(&mut self, s: Signal<bool>) {
         self.active = Some(s);
+    }
+
+    /// Whether the window is shown, as a signal (none outside a driver).
+    pub fn window_shown(&self) -> Option<Signal<bool>> {
+        self.window_shown
+    }
+
+    pub(crate) fn set_window_shown_signal(&mut self, s: Signal<bool>) {
+        self.window_shown = Some(s);
+    }
+
+    /// Asks the run loop to show, hide or quit.
+    pub fn request_window(&mut self, r: WindowRequest) {
+        self.window_requests.push(r);
+    }
+
+    /// What was asked of the window since the last call.
+    pub fn take_window_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.window_requests)
+    }
+
+    /// Asks `handler` what a close request does.
+    pub fn set_on_close(&mut self, handler: CloseHandler, scope: Scope) {
+        self.on_close = Some((handler, scope));
+    }
+
+    /// The close handler, if its scope lives.
+    pub(crate) fn close_handler(&self) -> Option<(CloseHandler, Scope)> {
+        self.on_close.clone().filter(|(_, s)| s.is_alive())
     }
 
     /// Tells `handler` the keys that reach it while it or a view under it has the focus.

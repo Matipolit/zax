@@ -2524,3 +2524,94 @@ fn edge_scrolling_stops_when_the_held_text_goes_without_a_release() {
     d.update();
     assert!(!d.ui.borrow().animating(), "no release came, but nothing is held to follow");
 }
+
+// Messages from other threads.
+
+#[test]
+fn a_message_from_another_thread_reaches_its_handler_at_the_next_update() {
+    let got: Rc<std::cell::RefCell<Vec<u32>>> = Default::default();
+    let g = got.clone();
+    let mut tx = None;
+    let mut d = button_driver(|cx| {
+        let shown = cx.signal(0u32);
+        tx = Some(cx.channel(move |n: u32| {
+            g.borrow_mut().push(n);
+            shown.set(n);
+        }));
+        crate::AnyView::new(text(move || format!("got {}", shown.get())))
+    });
+    let tx = tx.unwrap();
+    assert!(!crate::app::woken(), "nothing sent, nothing to wake for");
+    let t = std::thread::spawn({
+        let tx = tx.clone();
+        move || {
+            tx.send(1);
+            tx.send(2);
+        }
+    });
+    t.join().unwrap();
+    assert!(crate::app::woken(), "the loop is woken");
+    assert!(got.borrow().is_empty(), "nothing runs off the UI thread");
+    d.update();
+    assert_eq!(*got.borrow(), [1, 2], "in order, on this thread");
+    assert!(d.ui.borrow().find_text("got 2").is_some(), "and what it set shows");
+    assert!(!crate::app::woken());
+}
+
+#[test]
+fn a_channel_whose_scope_is_gone_takes_no_more() {
+    let ran = Rc::new(Cell::new(0));
+    let r = ran.clone();
+    let mut tx = None;
+    let mut d = button_driver(|cx| {
+        let scope = crate::reactive::Scope::current().child();
+        tx = Some(scope.run(|| cx.channel(move |_: ()| r.set(r.get() + 1))));
+        scope.dispose();
+        crate::AnyView::new(text("x"))
+    });
+    let tx = tx.unwrap();
+    assert!(!tx.send(()), "refused: no one to take it");
+    d.update();
+    assert_eq!(ran.get(), 0);
+    assert!(!crate::app::woken());
+}
+
+// The window: closing, hiding, showing, quitting.
+
+#[test]
+fn the_app_decides_what_a_close_request_does() {
+    let asked = Rc::new(Cell::new(0));
+    let a = asked.clone();
+    let mut d = button_driver(|cx| {
+        cx.on_close(move || {
+            a.set(a.get() + 1);
+            false
+        });
+        crate::AnyView::new(text("x"))
+    });
+    assert!(!d.close_requested(), "it said no: the window stays");
+    assert_eq!(asked.get(), 1);
+    let mut plain = button_driver(|_| crate::AnyView::new(text("x")));
+    assert!(plain.close_requested(), "unasked, closing quits");
+}
+
+#[test]
+fn hiding_showing_and_quitting_are_asked_of_the_loop_and_shown_says_so() {
+    use crate::WindowRequest;
+    let mut win = None;
+    let mut d = button_driver(|cx| {
+        win = Some(cx.window());
+        crate::AnyView::new(text("x"))
+    });
+    let w = win.unwrap();
+    let shown = w.shown();
+    assert!(shown.get_untracked());
+    w.hide();
+    assert!(!shown.get_untracked());
+    assert_eq!(d.take_window_requests(), [WindowRequest::Hide]);
+    w.show(Some("token".into()));
+    assert!(shown.get_untracked());
+    w.quit();
+    assert_eq!(d.take_window_requests(), [WindowRequest::Show(Some("token".into())), WindowRequest::Quit]);
+    assert_eq!(d.take_window_requests(), []);
+}

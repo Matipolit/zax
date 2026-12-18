@@ -95,6 +95,7 @@ impl Driver {
         scope.run(|| {
             // Until told otherwise, the window has the keyboard.
             ui.borrow_mut().set_window_active_signal(reactive::signal(true));
+            ui.borrow_mut().set_window_shown_signal(reactive::signal(true));
             let root = build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
@@ -330,6 +331,8 @@ impl Driver {
     /// effects read (a spinner scrolled into view starts in the same iteration, not at the
     /// next input).
     pub fn update(&mut self) {
+        // What other threads sent, first: its handlers' changes go through this update.
+        crate::mail::deliver();
         for _ in 0..4 {
             reactive::flush();
             self.ui.borrow_mut().layout();
@@ -337,6 +340,21 @@ impl Driver {
                 break;
             }
         }
+    }
+
+    /// The compositor asks to close the window: whether to (the app's close handler decides;
+    /// without one, yes).
+    pub fn close_requested(&mut self) -> bool {
+        let handler = self.ui.borrow().close_handler();
+        match handler {
+            Some((h, scope)) => scope.run(|| (h.borrow_mut())()),
+            None => true,
+        }
+    }
+
+    /// What the app asked of the window since the last call.
+    pub fn take_window_requests(&mut self) -> Vec<crate::ui::WindowRequest> {
+        self.ui.borrow_mut().take_window_requests()
     }
 
     pub fn resize(&mut self, scale: f32, size: (u32, u32)) {
@@ -465,6 +483,12 @@ fn present_mode_name(mode: ash::vk::PresentModeKHR) -> &'static str {
     }
 }
 
+/// Whether another thread sent something since the loop last looked.
+#[cfg(test)]
+pub(crate) fn woken() -> bool {
+    crate::mail::woken()
+}
+
 /// Opens a window showing what `build` makes, and runs until it's closed.
 pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Result<()> {
     run_erased(options, Box::new(|cx: &mut Cx| build(cx).build(cx)))
@@ -526,6 +550,13 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
     let paced_input = std::env::var_os("ZAX_PACED_INPUT").is_some() || main.target.present_mode != ash::vk::PresentModeKHR::MAILBOX;
     let mut in_flight: Vec<(Instant, Instant)> = Vec::new();
     let mut waited_on: Option<Instant> = None;
+    // Whether the window is mapped (`WindowControl::hide` unmaps it); and a token to ask for the
+    // focus with once a frame shows: from the launcher that started us, or a later `show`.
+    let mut mapped = true;
+    let mut activate_with: Option<String> = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty());
+    // SAFETY: the run loop's thread reads it once here, before the app starts any thread of its
+    // own in this process's UI (the token is for this window alone).
+    unsafe { std::env::remove_var("XDG_ACTIVATION_TOKEN") };
     loop {
         let mut urgent = false;
         for input in std::mem::take(&mut win.state.input) {
@@ -595,7 +626,36 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 }
             }
         }
-        if win.state.close {
+        // A close request: the app's handler decides (it may hide to a tray instead).
+        if std::mem::take(&mut win.state.close) && driver.close_requested() {
+            break;
+        }
+        let mut quit = false;
+        for request in driver.take_window_requests() {
+            match request {
+                crate::ui::WindowRequest::Quit => quit = true,
+                crate::ui::WindowRequest::Hide if mapped => {
+                    win.unmap();
+                    mapped = false;
+                    window_shown = false;
+                }
+                crate::ui::WindowRequest::Hide => {}
+                crate::ui::WindowRequest::Show(token) => {
+                    if !mapped {
+                        win.remap()?;
+                        mapped = true;
+                        // What the images hold was the compositor's while unmapped: all of it
+                        // is drawn again.
+                        main.history.reset(main.target.image_count());
+                        driver.ui.borrow_mut().damage_all();
+                    }
+                    if token.is_some() {
+                        activate_with = token;
+                    }
+                }
+            }
+        }
+        if quit {
             break;
         }
         // Entering, the pointer took the default shape.
@@ -706,7 +766,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         }
         let layer_work = ids.iter().any(|&id| layers.contains_key(&id) && ui.layer_pending(id));
         let work = ui.has_damage() || !erase.is_empty() || layer_work || popup_work;
-        let draw = (!win.state.frame_pending || (urgent && !paced_input)) && work;
+        let draw = mapped && (!win.state.frame_pending || (urgent && !paced_input)) && work;
         if urgent && !draw && !win.state.frame_pending {
             // The input changed nothing on screen: nothing to time.
             waited_on = None;
@@ -840,9 +900,16 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         }
 
         drop(ui);
+        // Shown, with a frame on screen: the focus asked for.
+        if mapped
+            && window_shown
+            && let Some(token) = activate_with.take()
+        {
+            win.activate(&token);
+        }
         let timeout = if win.state.frame_pending {
             None
-        } else if driver.animating() {
+        } else if mapped && driver.animating() {
             // Moving, but this step changed no pixel (a slow tail): look again in a frame.
             Some(clock.refresh())
         } else {

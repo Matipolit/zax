@@ -16,6 +16,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_ma
 use wayland_protocols::wp::pointer_gestures::zv1::client::{zwp_pointer_gesture_hold_v1, zwp_pointer_gestures_v1};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -148,6 +149,8 @@ pub struct Window {
     wm_base: xdg_wm_base::XdgWmBase,
     seat: Option<wl_seat::WlSeat>,
     _toplevel: xdg_toplevel::XdgToplevel,
+    /// For taking the focus with a token another client gave (a tray's click, a launcher).
+    activation: Option<xdg_activation_v1::XdgActivationV1>,
     _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     _decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
 }
@@ -197,6 +200,7 @@ impl Window {
         let gestures = globals.bind::<zwp_pointer_gestures_v1::ZwpPointerGesturesV1, _, _>(&qh, 3..=3, ()).ok();
         // When each frame actually reached the screen: animations are worked out for then.
         let presentation = globals.bind::<wp_presentation::WpPresentation, _, _>(&qh, 1..=2, ()).ok();
+        let activation = globals.bind::<xdg_activation_v1::XdgActivationV1, _, _>(&qh, 1..=1, ()).ok();
 
         let mut state = State {
             configured_size: None,
@@ -232,7 +236,34 @@ impl Window {
         while !state.configured {
             queue.blocking_dispatch(&mut state)?;
         }
-        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, paste: None, wm_base: wm, seat: seat_for_grab, _toplevel: toplevel, _fractional: fractional, _decoration: decoration })
+        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, paste: None, wm_base: wm, seat: seat_for_grab, _toplevel: toplevel, activation, _fractional: fractional, _decoration: decoration })
+    }
+
+    /// Unmaps the window: no buffer, so the compositor shows nothing of it (its layers go with
+    /// it). Nothing is to be drawn into it until `remap`.
+    pub fn unmap(&mut self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.state.frame_pending = false;
+        self.state.configured = false;
+        let _ = self.queue.flush();
+    }
+
+    /// Maps it again: the first commit with no buffer, and its configure waited for; the next
+    /// frame shows it.
+    pub fn remap(&mut self) -> Result<()> {
+        self.surface.commit();
+        while !self.state.configured {
+            self.queue.blocking_dispatch(&mut self.state)?;
+        }
+        Ok(())
+    }
+
+    /// Asks for the focus with `token` (an xdg-activation token).
+    pub fn activate(&self, token: &str) {
+        if let Some(a) = &self.activation {
+            a.activate(token.to_owned(), &self.surface);
+        }
     }
 
     pub fn display_ptr(&self) -> *mut std::ffi::c_void {
@@ -437,17 +468,21 @@ impl Window {
         if let Some(guard) = self.queue.prepare_read() {
             let ts = timeout.map(|t| rustix::time::Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos() as i64 });
             let fd = guard.connection_fd();
-            let mut fds = vec![rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
-            if let Some((p, _)) = &self.paste {
-                fds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
-            }
-            let ready = match rustix::event::poll(&mut fds, ts.as_ref()) {
-                Ok(n) => n,
-                Err(rustix::io::Errno::INTR) => 0,
-                Err(e) => return Err(e.into()),
-            };
-            let (wayland, paste) = (fds[0].revents(), fds.get(1).map(|f| f.revents()));
-            drop(fds);
+            // Woken by another thread's message too (`mail.rs`): its handlers run in the update.
+            let (ready, wayland, paste) = crate::mail::with_wake_fd(|wake| {
+                let mut fds = vec![rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN), rustix::event::PollFd::new(&wake, rustix::event::PollFlags::IN)];
+                if let Some((p, _)) = &self.paste {
+                    fds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
+                }
+                // Something already sent: no sleeping.
+                let ts = if crate::mail::woken() { Some(rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 }) } else { ts };
+                let ready = match rustix::event::poll(&mut fds, ts.as_ref()) {
+                    Ok(n) => n,
+                    Err(rustix::io::Errno::INTR) => 0,
+                    Err(e) => return Err(e),
+                };
+                Ok((ready, fds[0].revents(), fds.get(2).map(|f| f.revents())))
+            })?;
             if ready > 0 && !wayland.is_empty() {
                 guard.read()?;
             } else {
@@ -883,6 +918,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<str>> for State {
 }
 
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
