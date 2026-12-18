@@ -151,6 +151,19 @@ pub(crate) fn word_at(b: &TextBlock, x: f32, y: f32) -> Sel {
     Sel { anchor: global(b, i, s.anchor()), focus: global(b, i, s.focus()), h: None }
 }
 
+/// A drag after a double or triple press: from `held` (the word or line it chose) to `to` (the
+/// word or line under the pointer now), both whole. Before `held`, it is anchored at `held`'s
+/// end; else at its start.
+pub(crate) fn whole(held: Sel, to: Sel) -> Sel {
+    let ends = |s: Sel| if s.anchor.at <= s.focus.at { (s.anchor, s.focus) } else { (s.focus, s.anchor) };
+    let ((hs, he), (ts, te)) = (ends(held), ends(to));
+    if ts.at < hs.at {
+        Sel { anchor: he, focus: ts, h: None }
+    } else {
+        Sel { anchor: hs, focus: if te.at > he.at { te } else { he }, h: None }
+    }
+}
+
 /// The paragraph at a point, whole.
 pub(crate) fn para_at(b: &TextBlock, y: f32) -> Sel {
     let i = b.para_at_y(y);

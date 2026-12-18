@@ -34,6 +34,9 @@ pub(super) struct EditState {
     pub(super) over: Vec<Instance>,
     /// A press on it is held: moving the pointer extends the selection.
     dragging: bool,
+    /// What a double or triple press chose (and whether it was a word): a drag goes on from it
+    /// by whole words or lines.
+    held: Option<(Sel, bool)>,
     /// Told its text after each edit.
     value: Option<Signal<String>>,
     /// Bumped on each edit or caret move: the blink starts again from shown.
@@ -68,7 +71,7 @@ impl Ui {
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let n = self.node_mut(id);
         let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, value: None, activity: None, styler: None, styled_line: None }));
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -161,6 +164,7 @@ impl Ui {
         };
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = true;
+            e.held = matches!(clicks, 2 | 3).then_some((selection, clicks == 2));
         }
         self.select(id, selection);
         // A click shows the caret at once, whatever the blink's phase.
@@ -172,8 +176,13 @@ impl Ui {
         let Some(id) = self.pressed.filter(|&p| self.edit_state(p).is_some_and(|e| e.dragging)) else { return false };
         let Some((lx, ly)) = self.layout_point(id, x, y) else { return false };
         let Some(b) = self.block_of(id) else { return false };
-        let current = self.edit_state(id).unwrap().selection;
-        let selection = current.moved(caret::from_point(b, lx, ly), true);
+        let e = self.edit_state(id).unwrap();
+        let current = e.selection;
+        let selection = match e.held {
+            Some((held, true)) => caret::whole(held, caret::word_at(b, lx, ly)),
+            Some((held, false)) => caret::whole(held, caret::para_at(b, ly)),
+            None => current.moved(caret::from_point(b, lx, ly), true),
+        };
         if selection != current {
             self.select(id, selection);
         }

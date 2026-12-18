@@ -2281,3 +2281,57 @@ fn arrows_through_a_wrapped_paragraph_go_a_character_at_a_time() {
 
 /// A font family whose figures are proportional unless asked otherwise.
 pub(crate) const PROPORTIONAL_FIGURES: &str = "Space Grotesk";
+
+#[test]
+fn dragging_after_a_double_click_selects_whole_words() {
+    let mut d = select_driver(1.0);
+    // "the quick brown fox ...": a double press in "brown" (10..15), then a drag.
+    let p = at_byte(&d, FOX, 12);
+    press_at(&mut d, p);
+    d.pointer_move(p.0, p.1);
+    d.press();
+    d.update();
+    assert_eq!(selection(&d, FOX), Some(10..15));
+    let (x, y) = at_byte(&d, FOX, 17);
+    d.pointer_move(x, y);
+    d.update();
+    assert_eq!(selection(&d, FOX), Some(10..19), "forward into \"fox\": all of it");
+    let (x, y) = at_byte(&d, FOX, 5);
+    d.pointer_move(x, y);
+    d.update();
+    assert_eq!(selection(&d, FOX), Some(4..15), "back into \"quick\": all of it, and all of \"brown\" still");
+    d.release();
+    d.update();
+    assert_eq!(selection(&d, FOX), Some(4..15));
+}
+
+#[test]
+fn dragging_after_a_triple_click_selects_whole_lines() {
+    let text = "first line\nsecond line\nthird line";
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), move |_| column((crate::text(text).selectable(),)).padding(40.0).align_start());
+    d.update();
+    let p = at_byte(&d, text, 14);
+    press_at(&mut d, p);
+    press_at(&mut d, p);
+    d.pointer_move(p.0, p.1);
+    d.press();
+    d.update();
+    assert_eq!(selection(&d, text), Some(11..22));
+    let (x, y) = at_byte(&d, text, 25);
+    d.pointer_move(x, y);
+    d.update();
+    assert_eq!(selection(&d, text), Some(11..text.len()), "into the third line: all of it");
+}
+
+#[test]
+fn a_single_press_drag_still_goes_by_character() {
+    let mut d = select_driver(1.0);
+    let p = at_byte(&d, FOX, 11);
+    d.pointer_move(p.0, p.1);
+    d.press();
+    let (x, y) = at_byte(&d, FOX, 17);
+    d.pointer_move(x, y);
+    d.update();
+    assert_eq!(selection(&d, FOX).map(|r| r.start), Some(11), "from where it was pressed");
+    assert!(selection(&d, FOX).is_some_and(|r| r.end < 19), "to the character, not the word's end");
+}
