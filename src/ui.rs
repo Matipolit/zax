@@ -197,6 +197,17 @@ enum Kind {
     Text(Box<TextNode>),
     Icon(IconNode),
     Spinner { step: u32, color: Color },
+    Strokes(Vec<Stroke>),
+}
+
+/// A line through points (logical, from its node's top-left), `width` wide with round caps and
+/// joins. A translucent one darkens where its segments meet: give a graph's lines opaque
+/// colours.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    pub points: Vec<(f32, f32)>,
+    pub width: f32,
+    pub color: Color,
 }
 
 struct Node {
@@ -776,6 +787,22 @@ impl Ui {
         self.insert(Kind::Spinner { step: 0, color }, layout)
     }
 
+    /// Lines drawn in its box, sized by `layout` (see `set_strokes`).
+    pub fn new_strokes(&mut self, layout: Style) -> NodeId {
+        self.insert(Kind::Strokes(Vec::new()), layout)
+    }
+
+    /// Its lines: its box is repainted, nothing laid out.
+    pub fn set_strokes(&mut self, id: NodeId, strokes: Vec<Stroke>) {
+        if matches!(&self.node(id).kind, Kind::Strokes(s) if *s != strokes) {
+            self.repaint(id, move |ui| {
+                if let Kind::Strokes(s) = &mut ui.node_mut(id).kind {
+                    *s = strokes;
+                }
+            });
+        }
+    }
+
     /// Marks it and its ancestors: the next layout pass goes down to it.
     fn mark_dirty(&mut self, id: NodeId) {
         let mut cur = Some(id);
@@ -1078,6 +1105,13 @@ impl Ui {
         }
         if let Kind::Icon(i) = &n.kind {
             e = e.union(&icon_quad(p, i.size, scale));
+        }
+        if let Kind::Strokes(strokes) = &n.kind {
+            // Its lines' caps and edges reach past its box by half their width and a pixel.
+            let widest = strokes.iter().map(|s| s.width).fold(0.0f32, f32::max);
+            if !strokes.is_empty() {
+                e = e.union(&r.outset((widest * scale * p.zoom / 2.0).ceil() as i32 + 1));
+            }
         }
         let ink = ink.scaled(p.zoom).outset(AA);
         if !ink.is_empty() {
@@ -2186,6 +2220,15 @@ impl Ui {
                     && at == px
                 {
                     push(out, Instance::glyph(icon_quad(p, i.size, scale), uv, i.color).rotated(i.rotation));
+                }
+            }
+            Kind::Strokes(strokes) => {
+                let l = p.local;
+                let at = |(x, y): (f32, f32)| ((l.x + x * p.zoom) * scale, (l.y + y * p.zoom) * scale);
+                for s in strokes {
+                    for pair in s.points.windows(2) {
+                        push(out, Instance::segment(at(pair[0]), at(pair[1]), s.width * k, s.color));
+                    }
                 }
             }
             Kind::Spinner { step, color } => {

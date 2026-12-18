@@ -56,6 +56,14 @@ impl Instance {
         Instance { rect: rect_f(shape.outset(reach)), color, uv: rect_f(shape), params: [radius, sigma, 2.0, 0.0], clip: UNCLIPPED }
     }
 
+    /// A line from `a` to `b` (physical pixels), `width` wide with round caps: the quad covers
+    /// its ends and caps, and a pixel more for its edge.
+    pub fn segment(a: (f32, f32), b: (f32, f32), width: f32, color: [f32; 4]) -> Instance {
+        let reach = width / 2.0 + 1.0;
+        let rect = [(a.0.min(b.0) - reach).floor(), (a.1.min(b.1) - reach).floor(), (a.0.max(b.0) + reach).ceil(), (a.1.max(b.1) + reach).ceil()];
+        Instance { rect, color, uv: [a.0, a.1, b.0, b.1], params: [width / 2.0, 0.0, 3.0, 0.0], clip: UNCLIPPED }
+    }
+
     /// A glyph turned by `radians` (clockwise) about its centre, within its own quad.
     pub fn rotated(mut self, radians: f32) -> Instance {
         self.params[3] = radians;
@@ -67,12 +75,8 @@ impl Instance {
         self
     }
 
-    pub fn offset(mut self, dx: i32, dy: i32) -> Instance {
-        self.rect[0] += dx as f32;
-        self.rect[1] += dy as f32;
-        self.rect[2] += dx as f32;
-        self.rect[3] += dy as f32;
-        self
+    pub fn offset(self, dx: i32, dy: i32) -> Instance {
+        self.offset_f(dx as f32, dy as f32)
     }
 
     /// Moved by fractions of a pixel.
@@ -81,6 +85,13 @@ impl Instance {
         self.rect[1] += dy;
         self.rect[2] += dx;
         self.rect[3] += dy;
+        // A shadow's shape and a segment's ends are places too.
+        if self.params[2] > 1.5 {
+            self.uv[0] += dx;
+            self.uv[1] += dy;
+            self.uv[2] += dx;
+            self.uv[3] += dy;
+        }
         self
     }
 

@@ -17,7 +17,7 @@ struct Inst {
     @location(0) rect: vec4<f32>,   // x0, y0, x1, y1
     @location(1) color: vec4<f32>,
     @location(2) uv: vec4<f32>,     // atlas pixels: x0, y0, x1, y1; a shadow's shape
-    @location(3) params: vec4<f32>, // radius, border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow), a glyph's turn (radians) or, for a rect, 1: a radius per corner in uv (top-left, top-right, bottom-right, bottom-left)
+    @location(3) params: vec4<f32>, // radius (a segment's half width), border width (0: filled) or a shadow's sigma, kind (0 rect, 1 glyph, 2 shadow, 3 segment: its ends in uv), a glyph's turn (radians) or, for a rect, 1: a radius per corner in uv (top-left, top-right, bottom-right, bottom-left)
     @location(4) clip: vec4<f32>,   // x0, y0, x1, y1: only this part is drawn
 }
 
@@ -98,7 +98,14 @@ fn box_shadow(lo: vec2<f32>, hi: vec2<f32>, p: vec2<f32>, sigma: f32, radius: f3
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     var coverage: f32;
-    if in.params.z > 1.5 {
+    if in.params.z > 2.5 {
+        // A segment with round caps: by the distance to it.
+        let a = in.shape.xy;
+        let ab = in.shape.zw - a;
+        let t = clamp(dot(in.px - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+        let d = length(in.px - (a + ab * t));
+        coverage = clamp(in.params.x + 0.5 - d, 0.0, 1.0);
+    } else if in.params.z > 1.5 {
         coverage = clamp(box_shadow(in.shape.xy, in.shape.zw, in.px, max(in.params.y, 0.5), in.params.x), 0.0, 1.0);
     } else if in.params.z > 0.5 {
         var uv = in.uv;

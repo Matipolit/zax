@@ -14,7 +14,7 @@ use crate::text::{Span, SpanStyle, TextStyle};
 use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
 use crate::motion;
-use crate::ui::{Align, Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId, PopupSpec, Side};
+use crate::ui::{Align, Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId, PopupSpec, Side, Stroke};
 use crate::theme::radius;
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
@@ -308,6 +308,27 @@ impl View for IconView {
 // Spinner.
 
 pub struct Spinner;
+
+// Strokes.
+
+pub struct Strokes {
+    lines: Prop<Vec<Stroke>>,
+}
+
+/// Lines through points, in a box sized by its modifiers (`.size`, `.width`, `.grow`): a graph,
+/// a connector. Points are logical, from the box's top-left; new ones repaint the box alone.
+pub fn strokes(lines: impl IntoProp<Vec<Stroke>>) -> Strokes {
+    Strokes { lines: lines.into_prop() }
+}
+
+impl View for Strokes {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = cx.ui.borrow_mut().new_strokes(Style::default());
+        let ui = cx.ui.clone();
+        self.lines.bind(move |lines| ui.borrow_mut().set_strokes(id, lines));
+        id
+    }
+}
 
 /// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing. 22 px
 /// unless given a `.size(w, h)`.

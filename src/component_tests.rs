@@ -2674,3 +2674,57 @@ fn a_password_set_from_outside_shows_as_dots() {
     d.update();
     assert_eq!(value.get_untracked(), "xcdab");
 }
+
+// Strokes: lines through points.
+
+use crate::{Stroke, strokes};
+
+fn strokes_driver(scale: f32, lines: Signal<Vec<Stroke>>) -> Driver {
+    let mut d = Driver::new(scale, ((400.0 * scale) as u32, (200.0 * scale) as u32), Theme::default(), move |_| column((strokes(move || lines.get()).size(100.0, 50.0),)).padding(20.0).align_start());
+    d.update();
+    d
+}
+
+fn segments(d: &Driver) -> Vec<crate::render::Instance> {
+    instances(d, crate::Rect::new(0, 0, 1000, 1000)).into_iter().filter(|i| i.params[2] == 3.0).collect()
+}
+
+#[test]
+fn a_stroke_draws_a_segment_per_pair_of_points() {
+    let lines = crate::reactive::signal(vec![Stroke { points: vec![(0.0, 10.0), (50.0, 10.0), (100.0, 40.0)], width: 2.0, color: RED }]);
+    let d = strokes_driver(1.0, lines);
+    let s = segments(&d);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].uv, [20.0, 30.0, 70.0, 30.0], "endpoints, physical, in the window");
+    assert_eq!(s[1].uv, [70.0, 30.0, 120.0, 60.0]);
+    assert_eq!(s[0].params[0], 1.0, "half its width");
+    assert!(s.iter().all(|i| i.color == RED));
+    let [x0, y0, x1, y1] = s[1].rect;
+    assert!(x0 <= 69.0 && y0 <= 29.0 && x1 >= 121.0 && y1 >= 61.0, "its quad covers its ends and caps: {:?}", s[1].rect);
+}
+
+#[test]
+fn strokes_follow_the_scale() {
+    let lines = crate::reactive::signal(vec![Stroke { points: vec![(0.0, 0.0), (40.0, 20.0)], width: 2.0, color: RED }]);
+    let d = strokes_driver(1.25, lines);
+    let s = segments(&d);
+    assert_eq!(s[0].uv, [25.0, 25.0, 75.0, 50.0]);
+    assert_eq!(s[0].params[0], 1.25);
+}
+
+#[test]
+fn new_points_repaint_the_box_and_nothing_else() {
+    let lines = crate::reactive::signal(vec![Stroke { points: vec![(0.0, 0.0), (40.0, 20.0)], width: 2.0, color: RED }]);
+    let mut d = strokes_driver(1.0, lines);
+    damage(&mut d);
+    lines.set(vec![Stroke { points: vec![(0.0, 40.0), (100.0, 0.0)], width: 2.0, color: RED }]);
+    let region = damage(&mut d);
+    // The box, 100 × 50 at (20, 20), and a few pixels for the line's caps and edges.
+    let b = crate::Rect { x0: 16, y0: 16, x1: 124, y1: 74 };
+    assert!(!region.is_empty());
+    assert!(region.rects().iter().all(|r| r.x0 >= b.x0 && r.y0 >= b.y0 && r.x1 <= b.x1 && r.y1 <= b.y1), "{:?}", region.rects());
+    assert_eq!(segments(&d).len(), 1);
+    lines.set(Vec::new());
+    d.update();
+    assert!(segments(&d).is_empty());
+}

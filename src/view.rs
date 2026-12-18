@@ -270,6 +270,12 @@ impl IntoProp<Vec<crate::ui::LineTint>> for Vec<crate::ui::LineTint> {
     }
 }
 
+impl IntoProp<Vec<crate::ui::Stroke>> for Vec<crate::ui::Stroke> {
+    fn into_prop(self) -> Prop<Vec<crate::ui::Stroke>> {
+        Prop::Const(self)
+    }
+}
+
 impl IntoProp<Color> for Color {
     fn into_prop(self) -> Prop<Color> {
         Prop::Const(self)
