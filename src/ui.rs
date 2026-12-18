@@ -251,6 +251,8 @@ struct Node {
     /// and any watcher's.
     hover: Vec<Signal<bool>>,
     pressed: Vec<Signal<bool>>,
+    /// Counted up on each press on it: a press and its release in one batch still count.
+    presses: Vec<Signal<u32>>,
     focus: Option<Signal<bool>>,
     /// A press on it focuses this instead (a field's text, pressed in the field's padding).
     focus_to: Option<NodeId>,
@@ -654,6 +656,7 @@ impl Ui {
             cursor: None,
             hover: Vec::new(),
             pressed: Vec::new(),
+            presses: Vec::new(),
             focus: None,
             focus_to: None,
             disabled: false,
@@ -2099,6 +2102,12 @@ impl Ui {
         self.node_mut(id).pressed.push(s);
     }
 
+    /// `s` counts the presses on it. Unlike the pressed state, a press and its release that come
+    /// in one batch (a quick click) still count, so it suits what must react to every press.
+    pub fn add_press_counter(&mut self, id: NodeId, s: Signal<u32>) {
+        self.node_mut(id).presses.push(s);
+    }
+
     /// Cuts what it holds to its box, or stops.
     pub fn set_clip(&mut self, id: NodeId, on: bool) {
         if self.node(id).clips != on {
@@ -2360,6 +2369,9 @@ impl Ui {
         self.pressed = node;
         for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);
+        }
+        for s in node.map_or(&[][..], |n| &self.node(n).presses) {
+            s.update(|c| *c += 1);
         }
         let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
         let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));

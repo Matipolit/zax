@@ -2,6 +2,7 @@
 //! theme (see the components design in `docs/superpowers/specs`).
 
 mod buttons;
+pub(crate) mod tooltip;
 
 pub use buttons::{Button, IconButton, button, icon_button};
 

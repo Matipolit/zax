@@ -225,3 +225,86 @@ fn hovering_a_button_repaints_only_the_button() {
     assert!(all.rects().iter().all(|r| one.intersect(r) == *r), "only the hovered button: {:?} in {one:?}", all.rects());
     assert!(!touches(&all, two));
 }
+
+// Tooltips.
+
+fn tooltip_driver() -> Driver {
+    button_driver(|_| crate::AnyView::new(button("Save").tooltip("Saves the file")))
+}
+
+fn tip_shown(d: &Driver) -> bool {
+    d.ui.borrow().find_text("Saves the file").is_some()
+}
+
+#[test]
+fn a_tooltip_waits_for_the_pointer_to_rest() {
+    let mut d = tooltip_driver();
+    let before = Instant::now();
+    point_at(&mut d, "Save");
+    d.update();
+    let due = d.next_deadline().expect("a delay while the pointer rests");
+    let wait = due - before;
+    assert!(wait >= Duration::from_millis(600) && wait < Duration::from_millis(700), "about 600 ms: {wait:?}");
+    assert!(!tip_shown(&d), "nothing yet");
+    run_for(&mut d, due, 200);
+    assert!(tip_shown(&d), "then the tooltip");
+}
+
+#[test]
+fn leaving_before_the_delay_cancels_it() {
+    let mut d = tooltip_driver();
+    point_at(&mut d, "Save");
+    d.update();
+    d.pointer_leave();
+    d.update();
+    assert_eq!(d.next_deadline(), None, "no delay left");
+}
+
+#[test]
+fn a_press_closes_a_tooltip_and_it_stays_closed_while_the_pointer_stays() {
+    let mut d = tooltip_driver();
+    point_at(&mut d, "Save");
+    d.update();
+    let due = d.next_deadline().unwrap();
+    run_for(&mut d, due, 200);
+    assert!(tip_shown(&d));
+    d.press();
+    d.release();
+    d.update();
+    run_for(&mut d, due + Duration::from_millis(200), 400);
+    assert!(!tip_shown(&d), "pressed, it went");
+    assert_eq!(d.next_deadline(), None, "and doesn't come back while the pointer stays");
+}
+
+#[test]
+fn a_shown_tooltip_costs_nothing() {
+    let mut d = tooltip_driver();
+    point_at(&mut d, "Save");
+    d.update();
+    let due = d.next_deadline().unwrap();
+    run_for(&mut d, due, 600);
+    assert!(tip_shown(&d));
+    assert!(!d.animating(), "settled");
+    assert_eq!(d.next_deadline(), None, "no timer");
+}
+
+#[test]
+fn a_tooltips_view_removed_during_the_delay_opens_nothing() {
+    let mut items = None;
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| {
+        let list = cx.signal(vec![1u32]);
+        items = Some(list);
+        column((crate::for_each(list, |i| *i, |_| button("Save").tooltip("Saves the file")),)).padding(20.0).width(300.0)
+    });
+    d.update();
+    let items = items.unwrap();
+    point_at(&mut d, "Save");
+    d.update();
+    let due = d.next_deadline().unwrap();
+    items.set(Vec::new());
+    d.update();
+    run_for(&mut d, due, 300);
+    assert!(!tip_shown(&d));
+    assert_eq!(d.next_deadline(), None);
+}
+

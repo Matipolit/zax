@@ -254,6 +254,7 @@ pub(crate) enum Modifier {
     /// A size along one axis that may change: layout class.
     Width(Prop<f32>),
     Height(Prop<f32>),
+    Tooltip(Prop<String>),
 }
 
 /// A view with one modifier applied after it's built.
@@ -295,6 +296,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
         Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
         Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
+        Modifier::Tooltip(words) => crate::components::tooltip::attach(cx, id, words),
     }
 }
 
@@ -463,6 +465,12 @@ pub trait ViewExt: View + Sized {
     /// popup, Escape, this view gone), it sets `open` false.
     fn popup<V: View + 'static>(self, open: Signal<bool>, spec: crate::widgets::Popup, content: impl Fn() -> V + 'static) -> Styled<Self> {
         styled(self, Modifier::Popup(Rc::new(move |cx: &mut Cx| content().build(cx)), open, spec))
+    }
+
+    /// A few words about it, shown above it once the pointer has rested on it for 600 ms (see
+    /// `components::tooltip`). An empty text shows nothing.
+    fn tooltip(self, words: impl IntoProp<String>) -> Styled<Self> {
+        styled(self, Modifier::Tooltip(words.into_prop()))
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's
