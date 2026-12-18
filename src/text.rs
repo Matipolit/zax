@@ -357,6 +357,8 @@ pub struct Para {
     pub y: f32,
     /// Its size as broken now, physical pixels.
     pub size: (f32, f32),
+    /// An empty line's height: a line's of the span it is in.
+    empty_height: Option<f32>,
     broken_at: Option<f32>,
     /// Its size at each width it was measured at.
     measured: Vec<(Option<f32>, (f32, f32))>,
@@ -479,6 +481,10 @@ fn split_paras(text: &str, spans: &[(Range<usize>, SpanStyle)]) -> Vec<Wanted> {
             if a < b {
                 p.1.push((a - p.0.start..b - p.0.start, s.clone()));
                 p.2.push(g as u16);
+            } else if p.0.is_empty() && r.start <= p.0.start && p.0.start < r.end && p.1.is_empty() {
+                // An empty line inside a span takes its style (its height is its font's).
+                p.1.push((0..0, s.clone()));
+                p.2.push(g as u16);
             }
         }
     }
@@ -576,6 +582,9 @@ impl TextSystem {
         }
         let mut marks = Vec::new();
         for (i, (range, s)) in spans.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
             let r = range.clone();
             builder.push(StyleProperty::Brush(Brush { color: s.color.unwrap_or(style.color), span: i as u16, hidden: s.hidden }), r.clone());
             if s.hidden {
@@ -623,6 +632,16 @@ impl TextSystem {
             }
         }
         let layout = builder.build(para_text);
+        // An empty line is as tall as a line of the span it is in (Parley gives an empty text the
+        // default font's height): measured as a space in that span's style.
+        let empty_height = match spans.first() {
+            Some((_, s)) if para_text.is_empty() => {
+                let mut space = self.shape_para(" ", (0..1, vec![(0..1, SpanStyle { hidden: false, ..s.clone() })], vec![0]), style, scale);
+                space.layout.break_all_lines(None);
+                Some(space.layout.height())
+            }
+            _ => None,
+        };
         self.shaped += 1;
         self.next_para += 1;
         Para {
@@ -634,6 +653,7 @@ impl TextSystem {
             marks,
             y: 0.0,
             size: (0.0, 0.0),
+            empty_height,
             broken_at: Some(-1.0),
             measured: Vec::new(),
             glyphs: Vec::new(),
@@ -652,7 +672,7 @@ impl TextSystem {
             return;
         }
         p.layout.break_all_lines(max_width);
-        p.size = (p.layout.width(), p.layout.height());
+        p.size = (p.layout.width(), p.empty_height.unwrap_or_else(|| p.layout.height()));
         p.broken_at = max_width;
         p.rasterized = false;
         // Ids only grow: one past any, without the system at hand.

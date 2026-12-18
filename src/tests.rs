@@ -893,7 +893,7 @@ fn a_scroll_control_asked_as_its_area_is_built_scrolls_once_it_is_laid_out() {
         let c = crate::ScrollControl::new();
         control = Some(c.clone());
         let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
-        let area = scroll(text(long)).control(c.clone()).grow(1.0);
+        let area = scroll(row((text("1\n2"), text(long)))).both().control(c.clone()).grow(1.0);
         // Asked before it is laid out.
         c.to_y(1000.0);
         area
@@ -902,6 +902,24 @@ fn a_scroll_control_asked_as_its_area_is_built_scrolls_once_it_is_laid_out() {
     let ui = d.ui.borrow();
     let t = ui.find_text(&(0..200).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
     assert!((ui.bounds(t).y + 1000.0).abs() < 1.0, "scrolled 1000 down: {:?}", ui.bounds(t));
+}
+
+#[test]
+fn an_empty_line_is_as_tall_as_a_line_of_the_span_it_is_in() {
+    for scale in [1.0, 1.25] {
+        let d = Driver::new(scale, (300, 300), Theme::default(), |_| {
+            let size = crate::TypeSize { size: 15.0, line: 24.0 };
+            column((
+                crate::rich(vec![crate::span("a\nb\nc\nd").mono()]).size(size),
+                crate::rich(vec![crate::span("a\n\n\nd").mono()]).size(size),
+            ))
+            .align_start()
+        });
+        let ui = d.ui.borrow();
+        let full = ui.bounds(ui.find_text("a\nb\nc\nd").unwrap()).h;
+        let blank = ui.bounds(ui.find_text("a\n\n\nd").unwrap()).h;
+        assert_eq!(full, blank, "at {scale}: four lines, two of them empty, as tall as four full ones");
+    }
 }
 
 #[test]
