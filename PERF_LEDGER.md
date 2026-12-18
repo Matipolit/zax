@@ -254,3 +254,19 @@ runtime (`heavy --bench`, interleaved, 6 rounds against the commit before): scro
 left: the clean build's critical path is the font crates (read-fonts, skrifa, harfrust, swash),
   then the library (about 5–8 s, its IR flat now); `wayland-protocols-plasma`, a dev-dependency
   only `poke` uses, is 5 s of CPU off that path
+
+## 21. The basic components (2026-12-18, step 3)
+
+idle (headless KWin, `tools/sample.py` 10 s, the gallery left still): the first half of the
+  components (buttons, icon buttons, chips, badges, separators, toggles, segmented, select, menu)
+  0 wake-ups, 0% CPU; the second half 48.6 wake-ups/s, 0.5% CPU, all of it the running state mark's
+  spinner (12 frames/s, its 16 × 16 px) and the active `42 s` elapsed time (1 frame/s, its changed
+  figures, 15 × 11 px): 123 frames in 9 s by `ZAX_STATS=1`, nothing else drawn
+found: a text's colour change dropped its shaping: an eased label colour (a segmented choice's)
+  shaped and laid out its text every frame (25 layout passes in one slide); now the glyph quads
+  are made again in the new colour and the shaping kept (`a_new_text_colour_recolours_its_glyphs_
+  without_shaping_again`)
+found: a scroll area whose content shrank under its offset started a spring back to the edge but
+  never ticked it: it stayed past its content (`content_that_shrinks_under_the_offset_springs_back_
+  to_the_edge`)
+timings: not taken this round (the machine was shared); costs were checked by counts

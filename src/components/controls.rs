@@ -79,7 +79,9 @@ impl View for Toggle {
         let (track, knob) = {
             let mut ui = cx.ui.borrow_mut();
             let track = ui.new_box(BoxStyle { background: Some(theme.border_strong), radius: radius::FULL, ..BoxStyle::default() }, track_style);
-            let knob = ui.new_box(BoxStyle { background: Some(theme.on_accent), radius: radius::FULL, shadow: Some(theme.shadow_rest), ..BoxStyle::default() }, knob_style);
+            // Light on either track: the text colour in dark mode, the raised surface in light.
+            let knob_color = if theme.dark { theme.text } else { theme.raised };
+            let knob = ui.new_box(BoxStyle { background: Some(knob_color), radius: radius::FULL, shadow: Some(theme.shadow_rest), ..BoxStyle::default() }, knob_style);
             ui.set_children(track, &[knob]);
             ui.set_cursor(track, CursorShape::Pointer);
             ui.set_on_click(track, Rc::new(RefCell::new(move || on.update(|o| *o = !*o))), reactive::Scope::current());
@@ -193,7 +195,7 @@ impl View for Segmented {
         let ui = cx.ui.clone();
         reactive::effect(move || {
             let widest = widths.iter().map(|w| w.get().0).fold(0.0f32, f32::max);
-            let w = (widest + 2.0 * space::M).ceil();
+            let w = ((widest + 2.0 * space::M) / 4.0).ceil() * 4.0;
             let mut ui = ui.borrow_mut();
             for &c in &choices {
                 ui.update_style(c, |s| s.min_size.width = LengthPercentageAuto::length(w));

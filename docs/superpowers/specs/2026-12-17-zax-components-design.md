@@ -1,7 +1,8 @@
 # zax components: a design language and the pieces Kapelle's window is made of
 
-Status: approved (2026-12-17). Steps 0 (the heavy scene), 1 (values and foundations 1–6) and 2
-(foundations 7–10: keyboard, editing, clipboard, popups) are done; step 3 is next.
+Status: approved (2026-12-17). Steps 0 (the heavy scene), 1 (values and foundations 1–6), 2
+(foundations 7–10: keyboard, editing, clipboard, popups) and 3 (the basic components) are done;
+step 4 (chat blocks) is next.
 
 ## Intent
 

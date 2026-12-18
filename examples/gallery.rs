@@ -6,16 +6,16 @@
 //!   cargo run --release --example gallery
 //!   GALLERY_LIGHT=1 cargo run --release --example gallery
 //!   GALLERY_PART=3 cargo run --release --example gallery    # the keyboard section alone
-//!   GALLERY_POPUP=1 ...                                      # the menu open at start
+//!   GALLERY_PART=4 cargo run --release --example gallery    # the components' first half (5: second)
+//!   GALLERY_POPUP=1 ...                                      # with part 3 or 4: its menu open at start
 //!   GALLERY_FOCUS=1 ...                                      # the field focused at start
 //!
 //! The accent, light or dark, and the fonts come from Plasma's settings.
 
-use std::time::Duration;
 
 use zax::style::{BLOCK_SYMBOL, CODE, EMPHASIS, HEADING_SHIFT, STRONG, SYMBOL, StyleRun};
 use zax::taffy::{FlexWrap, Style};
-use zax::{AnyView, Color, CursorShape, Cx, Icon, Options, Popup, Signal, Theme, View, ViewExt, button, column, editor, icon, radius, reactive, rich, row, scroll, space, span, text, text_input};
+use zax::{AnyView, Color, CursorShape, Cx, Icon, MenuItem, Options, Status, Theme, Tone, View, ViewExt, badge, banner, button, chip, column, editor, elapsed, icon, icon_button, item, radius, rich, row, scroll, segmented, select, selectable, separator, space, span, state_mark, text, text_area, text_input, toggle};
 
 fn section<V: View + 'static>(theme: &Theme, title: &str, body: V) -> impl View + use<V> {
     column((rich(vec![span(title).weight(600)]).size(theme.type_scale.title), body)).gap(space::M).align_start()
@@ -233,28 +233,6 @@ fn markdownish(text: &str) -> Vec<StyleRun> {
     runs
 }
 
-/// A row of a menu: an icon and a label, tinted while hovered.
-fn menu_row(theme: &Theme, glyph: Icon, label: &str, open: Signal<bool>) -> impl View + use<> {
-    let hovered = reactive::signal(false);
-    let (hover, clear) = (theme.hover, [0.0; 4]);
-    let label = label.to_owned();
-    let said = label.clone();
-    row((icon(glyph).size(16.0).color(theme.text_dim), text(label)))
-        .gap(space::S)
-        .padding_xy(space::M, space::S)
-        .min_width(200.0)
-        // Concentric with the menu's card: its radius less the card's padding.
-        .radius(radius::inside(radius::LARGE, space::XS))
-        .align_center()
-        .hovered(hovered)
-        .background(move || if hovered.get() { hover } else { clear })
-        .cursor(CursorShape::Pointer)
-        .on_click(move || {
-            eprintln!("gallery: {said}");
-            open.set(false);
-        })
-}
-
 fn keyboard(cx: &mut Cx) -> impl View + use<> {
     let theme = cx.theme().clone();
     let name = cx.signal(String::new());
@@ -268,29 +246,158 @@ fn keyboard(cx: &mut Cx) -> impl View + use<> {
         .border(1.0, theme.border);
     let selectable = text("Selectable text: drag across it, double-click a word, triple-click the line, then Ctrl+C.").selectable().max_width(560.0);
     // A menu: it takes the keyboard; a click outside it, Escape or a choice closes it.
-    let open = cx.signal(std::env::var_os("GALLERY_POPUP").is_some());
-    let t = theme.clone();
-    let menu = button("Open a menu").on_click(move || open.update(|o| *o = !*o)).popup(open, Popup::below().grab(), move || {
-        column((menu_row(&t, Icon::Copy, "Copy", open), menu_row(&t, Icon::FilePen, "Rename", open), menu_row(&t, Icon::Settings, "Settings", open))).padding(space::XS)
+    let open = cx.signal(std::env::var_os("GALLERY_POPUP").is_some() && std::env::var("GALLERY_PART").as_deref() == Ok("3"));
+    let said = |what: &'static str| move || eprintln!("gallery: {what}");
+    let menu = button("Open a menu").on_click(move || open.update(|o| *o = !*o)).menu(open, move || {
+        vec![item("Copy").icon(Icon::Copy).on_select(said("Copy")), item("Rename").icon(Icon::FilePen).on_select(said("Rename")), MenuItem::separator(), item("Settings").icon(Icon::Settings).on_select(said("Settings"))]
     });
     // A tooltip: after the pointer rests 600 ms; it takes no input.
-    let over = cx.signal(false);
-    let tip = cx.signal(false);
-    cx.effect(move || {
-        if over.get() {
-            reactive::timeout(Duration::from_millis(600), move || tip.set(true));
-        } else {
-            tip.set(false);
-        }
-    });
-    let caption = theme.type_scale.small;
-    let tooltip = column((text("Rest the pointer here"),))
-        .padding_xy(space::M, space::S)
-        .background(theme.surface)
-        .radius(radius::MEDIUM)
-        .hovered(over)
-        .popup(tip, Popup::above().align_center().no_input().radius(radius::SMALL), move || column((rich(vec![span("A tooltip: no input, no grab")]).size(caption),)).padding_xy(space::S, space::XS));
+    let tooltip = column((text("Rest the pointer here"),)).padding_xy(space::M, space::S).background(theme.surface).radius(radius::MEDIUM).tooltip("A tooltip: no input, no grab");
     column((field, area, selectable, row((menu, tooltip)).gap(space::L).align_center())).gap(space::L).align_start()
+}
+
+
+/// A label in the section's small dim text, above what it names.
+fn labelled<V: View + 'static>(theme: &Theme, label: &str, body: V) -> impl View + use<V> {
+    column((rich(vec![span(label)]).size(theme.type_scale.small).color(theme.text_dim), body)).gap(space::S).align_start()
+}
+
+/// The components: `half` 1 the first half, 2 the second, 0 all.
+fn components(cx: &mut Cx, half: u8) -> impl View + use<> {
+    let theme = cx.theme().clone();
+    let t = &theme;
+    let buttons = wrap(row((
+        button("Neutral"),
+        button("Primary").primary(),
+        button("Ghost").ghost(),
+        button("Delete").danger(),
+        button("Small").small(),
+        button("Attach").icon(Icon::Paperclip),
+        button("Disabled").enabled(false),
+    )).gap(space::S).align_center());
+    let icon_buttons = row((
+        icon_button(Icon::Copy).tooltip("Copy"),
+        icon_button(Icon::Settings).tooltip("Settings"),
+        icon_button(Icon::Search).tooltip("Search"),
+        icon_button(Icon::X).small().tooltip("Close"),
+    ))
+    .gap(space::XS)
+    .align_center();
+    let kept = cx.signal(true);
+    let chips = row((
+        chip("notes.md").icon(Icon::File),
+        chip("screenshot.png").icon(Icon::Paperclip),
+        chip("draft.txt").on_remove(move || kept.set(false)).visible(kept),
+        button("Bring it back").small().ghost().visible(move || !kept.get()).on_click(move || kept.set(true)),
+    ))
+    .gap(space::S)
+    .align_center();
+    let badges = row((
+        badge("3 new"),
+        badge("beta").tone(Tone::Accent),
+        badge("passed").tone(Tone::Positive),
+        badge("failed").tone(Tone::Negative),
+        badge("slow").tone(Tone::Warning),
+        badge("").tone(Tone::Positive).dot(),
+        badge("").tone(Tone::Warning).dot(),
+        badge("").tone(Tone::Negative).dot(),
+    ))
+    .gap(space::S)
+    .align_center();
+    let separators = column((
+        text("Above a separator"),
+        separator(),
+        row((text("Left"), separator().vertical(), text("Middle"), separator().vertical(), text("Right"))).gap(space::M).height(24.0),
+    ))
+    .gap(space::S)
+    .width(320.0)
+    .align_start();
+    let (follow, wifi) = (cx.signal(true), cx.signal(false));
+    let toggles = row((
+        row((toggle(follow), text("Follow the end"))).gap(space::S).align_center(),
+        row((toggle(wifi).enabled(false), text("Disabled").dim())).gap(space::S).align_center(),
+    ))
+    .gap(space::XL)
+    .align_center();
+    let mode = cx.signal(0usize);
+    let model = cx.signal(0usize);
+    let open = cx.signal(std::env::var_os("GALLERY_POPUP").is_some() && std::env::var("GALLERY_PART").as_deref() == Ok("4"));
+    let said = |what: &'static str| move || eprintln!("gallery: {what}");
+    let choices = row((
+        segmented(["Ask", "Edit", "Auto"], mode),
+        select(["Opus 5.5", "Sonnet 5.5", "Haiku 5.5"], model),
+        button("More").icon(Icon::Ellipsis).on_click(move || open.update(|o| *o = !*o)).menu(open, move || {
+            vec![
+                item("Copy link").icon(Icon::Copy).on_select(said("Copy link")),
+                item("Rename").icon(Icon::FilePen).on_select(said("Rename")),
+                item("Archived").checked(true).on_select(said("Archived")),
+                MenuItem::separator(),
+                item("Delete").icon(Icon::CircleX).enabled(false),
+            ]
+        }),
+    ))
+    .gap(space::M)
+    .align_center();
+    let statuses = [(Status::Running, "Running"), (Status::NeedsYou, "Needs you"), (Status::Done, "Done"), (Status::Failed, "Failed"), (Status::Stopped, "Stopped")];
+    let marks: Vec<AnyView> = statuses.iter().map(|&(s, l)| AnyView::new(row((state_mark(s), text(l).size(t.type_scale.small.size))).gap(space::S).align_center())).collect();
+    let cycling = cx.signal(Status::Done);
+    let next = move || {
+        cycling.update(|s| {
+            *s = match *s {
+                Status::Running => Status::NeedsYou,
+                Status::NeedsYou => Status::Done,
+                Status::Done => Status::Failed,
+                Status::Failed => Status::Stopped,
+                Status::Stopped => Status::Running,
+            }
+        })
+    };
+    let marks = column((wrap(row(marks).gap(space::L).align_center()), row((state_mark(cycling), button("Next state").small().on_click(next))).gap(space::S).align_center())).gap(space::M).align_start();
+    let now = std::time::SystemTime::now();
+    let ago = |s: u64| now - std::time::Duration::from_secs(s);
+    let times = row((
+        labelled(t, "running for", elapsed(ago(42), true)),
+        labelled(t, "running for", elapsed(ago(3 * 3600 + 12 * 60), true)),
+        labelled(t, "changed", elapsed(ago(14 * 60), true).ago()),
+        labelled(t, "changed", elapsed(ago(5), true).ago()),
+    ))
+    .gap(space::XL);
+    let shown = cx.signal(true);
+    let banners = column((
+        banner("Connection lost. Retrying in 5 s.").tone(Tone::Negative).action("Retry", said("Retry")).shown(shown).width(520.0),
+        banner("The model is slower than usual today.").width(520.0),
+        button(move || if shown.get() { "Hide the banner" } else { "Show the banner" }).small().on_click(move || shown.update(|s| *s = !*s)),
+    ))
+    .gap(space::S)
+    .align_start();
+    let fields = column((
+        text_input().placeholder("A text input"),
+        text_area().placeholder("A text area: it grows with its lines, up to five, then scrolls").max_lines(5).width(520.0),
+        selectable("Selectable text: drag across it, then Ctrl+C.").max_width(520.0),
+    ))
+    .gap(space::M)
+    .align_start();
+    let first: Vec<AnyView> = vec![
+        AnyView::new(labelled(t, "Buttons", buttons)),
+        AnyView::new(labelled(t, "Icon buttons, with tooltips", icon_buttons)),
+        AnyView::new(labelled(t, "Chips", chips)),
+        AnyView::new(labelled(t, "Badges", badges)),
+        AnyView::new(labelled(t, "Separators", separators)),
+        AnyView::new(labelled(t, "Toggles", toggles)),
+        AnyView::new(labelled(t, "Segmented, select, menu", choices)),
+    ];
+    let second: Vec<AnyView> = vec![
+        AnyView::new(labelled(t, "State marks", marks)),
+        AnyView::new(labelled(t, "Elapsed", times)),
+        AnyView::new(labelled(t, "Banners", banners)),
+        AnyView::new(labelled(t, "Fields", fields)),
+    ];
+    let shown = match half {
+        1 => first,
+        2 => second,
+        _ => first.into_iter().chain(second).collect(),
+    };
+    column(shown).gap(space::XL).align_start()
 }
 
 fn gallery(cx: &mut Cx) -> impl View + use<> {
@@ -309,6 +416,9 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
         vec![AnyView::new(header), AnyView::new(section(&theme, "Motion", motion(cx))), AnyView::new(section(&theme, "Text", styled_text())), AnyView::new(section(&theme, "Cursors", cursors(&theme)))]
     } else if part == "3" {
         vec![AnyView::new(header), AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx)))]
+    } else if part == "4" || part == "5" {
+        let half = if part == "4" { 1 } else { 2 };
+        vec![AnyView::new(header), AnyView::new(section(&theme, "Components", components(cx, half)))]
     } else {
         vec![
             AnyView::new(header),
@@ -320,6 +430,7 @@ fn gallery(cx: &mut Cx) -> impl View + use<> {
             AnyView::new(section(&theme, "Text", styled_text())),
             AnyView::new(section(&theme, "Cursors", cursors(&theme))),
             AnyView::new(section(&theme, "Keyboard and popups", keyboard(cx))),
+            AnyView::new(section(&theme, "Components", components(cx, 0))),
         ]
     };
     scroll(

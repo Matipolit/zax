@@ -245,7 +245,9 @@ impl View for Banner {
         let measured = reactive::signal((0.0f32, 0.0f32));
         let card = crate::widgets::row(parts)
             .gap(crate::theme::space::S)
-            .padding(crate::theme::space::M)
+            // One height with or without an action: a small button and its padding.
+            .padding_xy(crate::theme::space::M, crate::theme::space::S)
+            .layout(|s: &mut Style| s.min_size.height = taffy::LengthPercentageAuto::length(44.0))
             .align_center()
             .background(crate::theme::over(theme.surface, tone.soft(&theme)))
             .border(1.0, [r, g, b, 0.3])

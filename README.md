@@ -75,9 +75,24 @@ fn main() {
   becomes an effect: when a signal it read changes, only that closure runs again, and it sets that
   one property of that one node.
 - **Signals are `Copy`:** move them into as many closures as needed.
-- **Widgets:** `column`, `row`, `text` (`.size`, `.color`, `.dim`, `.selectable`), `button`,
-  `spinner`, `text_input` (`.value`, `.placeholder`, `.autofocus`), `editor(value)`,
-  `for_each(items, key, view)` and `for_rows(rows, view)`.
+- **Widgets:** `column`, `row`, `text` (`.size`, `.color`, `.dim`, `.selectable`), `rich`,
+  `icon`, `spinner`, `editor(value)`, `for_each(items, key, view)` and `for_rows(rows, view)`.
+- **Components** (`src/components/`, all in `GALLERY_PART=4` and `5` of the gallery), every value
+  from the theme:
+  - `button(label)` (`.primary()`, `.ghost()`, `.danger()`, `.small()`, `.icon()`, `.icon_end()`,
+    `.enabled()`) and `icon_button(icon)`: hover and release ease, a press shows at once.
+  - `.tooltip(words)` on any view: after the pointer rests 600 ms; a press closes it.
+  - `chip(label)` (`.icon()`, `.on_remove()`), `badge(text)` (`.tone()`, `.dot()`),
+    `separator()` (`.vertical()`).
+  - `toggle(signal)`, `segmented(options, index)`: knob and pill slide by offset.
+  - `.menu(open, items)` on any view (`item(label)` with `.icon()`, `.checked()`, `.enabled()`,
+    `.on_select()`; `MenuItem::separator()`), taking the keyboard; `select(options, index)`.
+  - `state_mark(status)` (running, needs you, done, failed, stopped), `elapsed(since, active)`
+    (`.ago()`): it wakes only when its text changes, and never while inactive or hidden.
+  - `banner(text)` (`.tone()`, `.action()`, `.shown()`): grows open and closed.
+  - `text_input()` (`.value`, `.placeholder`, `.autofocus`, `.enabled`), `text_area()`
+    (`.max_lines`, `.styling`): grows with its lines, then scrolls, keeping the caret in view;
+    `selectable(text)`.
   - A `for_each` keeps, moves, inserts and removes item views by key, and gives each item a
     `Signal` of its value, so an item whose value changes updates in place. Any change to the
     `Vec` still compares every item to find what changed.
