@@ -68,6 +68,9 @@ pub struct SpanStyle {
     pub hidden: bool,
     /// Figures all of one width (`tnum`), for numbers that change in place.
     pub tabular: bool,
+    /// May break between any two characters where a line has nowhere else to (a long hash, a
+    /// wrapped diff).
+    pub break_anywhere: bool,
 }
 
 /// A piece of styled text.
@@ -83,6 +86,12 @@ pub fn span(text: impl Into<String>) -> Span {
 }
 
 impl Span {
+    /// May break anywhere where its line has nowhere else to.
+    pub fn break_anywhere(mut self) -> Span {
+        self.style.break_anywhere = true;
+        self
+    }
+
     /// Figures all of one width: a clock, a count that changes in place.
     pub fn tabular(mut self) -> Span {
         self.style.tabular = true;
@@ -601,6 +610,9 @@ impl TextSystem {
             }
             if s.strike {
                 builder.push(StyleProperty::Strikethrough(true), r.clone());
+            }
+            if s.break_anywhere {
+                builder.push(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere), r.clone());
             }
             if s.tabular {
                 builder.push(StyleProperty::FontFeatures("\"tnum\" on".into()), r.clone());

@@ -9,10 +9,12 @@ use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, Style};
 use crate::icons::Icon;
 use crate::motion;
 use crate::reactive::{self, Scope, Signal};
+use super::chips::separator;
+use crate::text::{Span, span};
 use crate::theme::{Theme, radius, space};
-use crate::ui::{BoxStyle, CursorShape, NodeId};
-use crate::view::{Cx, Prop, View, ViewSeq};
-use crate::widgets::icon;
+use crate::ui::{BoxStyle, CursorShape, LineTint, NodeId};
+use crate::view::{AnyView, Cx, IntoProp, Prop, View, ViewExt, ViewSeq};
+use crate::widgets::{column, icon, rich, row, scroll, text};
 
 fn lp(v: f32) -> LengthPercentage {
     LengthPercentage::length(v)
@@ -157,4 +159,173 @@ fn build_disclosure(cx: &mut Cx, header: NodeId, body: Rc<dyn Fn(&mut Cx) -> Nod
         });
     });
     outer
+}
+
+// Code blocks.
+
+pub struct CodeBlock {
+    code: Prop<String>,
+    lang: Prop<String>,
+    spans: Option<Prop<Vec<Span>>>,
+    tints: Prop<Vec<LineTint>>,
+    wrap: bool,
+}
+
+/// Code on `sunken`: a header with its language and a copy button (a check shows for 1.5 s after
+/// copying), then the code in monospace, selectable, scrolling sideways when wider than the
+/// block. Its last line break isn't a line.
+pub fn code_block(code: impl IntoProp<String>) -> CodeBlock {
+    CodeBlock { code: code.into_prop(), lang: Prop::Const(String::new()), spans: None, tints: Prop::Const(Vec::new()), wrap: false }
+}
+
+impl CodeBlock {
+    /// Its language, as a fence names it (`text` is shown when there is none).
+    pub fn lang(mut self, lang: impl IntoProp<String>) -> CodeBlock {
+        self.lang = lang.into_prop();
+        self
+    }
+
+    /// The code as coloured spans (highlighted), instead of plain; they are set in monospace.
+    /// Their text is the code's.
+    pub fn spans(mut self, spans: impl IntoProp<Vec<Span>>) -> CodeBlock {
+        self.spans = Some(spans.into_prop());
+        self
+    }
+
+    /// Runs of lines tinted behind the code (a diff's added and removed).
+    pub fn tints(mut self, tints: impl IntoProp<Vec<LineTint>>) -> CodeBlock {
+        self.tints = tints.into_prop();
+        self
+    }
+
+    /// Long lines wrap instead of scrolling sideways (a diff).
+    pub fn wrap(mut self) -> CodeBlock {
+        self.wrap = true;
+        self
+    }
+}
+
+/// How long a copy's check shows.
+const COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn reader<T: Clone + 'static>(p: Prop<T>) -> Rc<dyn Fn() -> T> {
+    match p {
+        Prop::Const(v) => Rc::new(move || v.clone()),
+        Prop::Dyn(f) => f,
+    }
+}
+
+/// The text shown for `code`: without its last line break.
+fn shown(mut code: String) -> String {
+    if code.ends_with('\n') {
+        code.pop();
+    }
+    code
+}
+
+impl View for CodeBlock {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let code = reader(self.code);
+        let lang = reader(self.lang);
+        let label = move || {
+            let l = lang();
+            if l.is_empty() { "text".to_owned() } else { l }
+        };
+        let header = row((text(label).size(theme.type_scale.small.size).color(theme.text_dim).grow(1.0), CopyButton { code: code.clone() }))
+            .padding_xy(space::M, space::XS)
+            .align_center();
+        // The code: one text, in monospace, its last line break not shown; wrapped, a line
+        // breaks anywhere it must.
+        let wrap = self.wrap;
+        let set = move |s: Span| if wrap { s.mono().break_anywhere() } else { s.mono() };
+        let spans: Rc<dyn Fn() -> Vec<Span>> = match self.spans {
+            Some(p) => {
+                let given = reader(p);
+                Rc::new(move || {
+                    let mut spans: Vec<Span> = given().into_iter().map(set).collect();
+                    if let Some(last) = spans.last_mut() {
+                        last.text = shown(std::mem::take(&mut last.text));
+                    }
+                    spans
+                })
+            }
+            None => Rc::new(move || vec![set(span(shown(code())))]),
+        };
+        let tinted = Tinted { spans, tints: self.tints, size: theme.type_scale.small };
+        let body: AnyView = if self.wrap {
+            AnyView::new(column((tinted,)).padding(space::M))
+        } else {
+            AnyView::new(scroll(column((tinted,)).padding(space::M)).horizontal())
+        };
+        column((header, separator(), body)).background(theme.sunken).border(1.0, theme.border).radius(radius::MEDIUM).build(cx)
+    }
+}
+
+/// The code's text, its line tints bound to it.
+struct Tinted {
+    spans: Rc<dyn Fn() -> Vec<Span>>,
+    tints: Prop<Vec<LineTint>>,
+    size: crate::theme::TypeSize,
+}
+
+impl View for Tinted {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let spans = self.spans;
+        let id = rich(move || spans()).size(self.size).selectable().build(cx);
+        let ui = cx.ui.clone();
+        self.tints.bind(move |t| ui.borrow_mut().set_line_tints(id, t));
+        id
+    }
+}
+
+/// A small ghost "Copy" button whose icon cross-fades to a check for a while after copying.
+struct CopyButton {
+    code: Rc<dyn Fn() -> String>,
+}
+
+impl View for CopyButton {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let (stamp, copied) = (reactive::signal(0u32), reactive::signal(false));
+        let clipboard = cx.clipboard();
+        let code = self.code;
+        let id = super::button("Copy")
+            .small()
+            .ghost()
+            .on_click(move || {
+                clipboard.copy(code());
+                stamp.update(|s| *s = s.wrapping_add(1));
+            })
+            .build(cx);
+        // The check for a while after each copy; a copy before it ends starts it again.
+        reactive::effect(move || {
+            if stamp.get() == 0 {
+                return;
+            }
+            copied.set(true);
+            reactive::timeout(COPIED, move || copied.set(false));
+        });
+        let over = |glyph: Icon, color| icon(glyph).size(16.0).color(color).layout(|s: &mut Style| s.position = taffy::Position::Absolute);
+        let (copy, check) = (over(Icon::Copy, theme.text).build(cx), over(Icon::Check, theme.positive).build(cx));
+        let side = Dimension::length(16.0);
+        let stack = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { size: taffy::Size { width: side, height: side }, flex_shrink: 0.0, ..Style::default() });
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_children(stack, &[copy, check]);
+            let mut children = ui.children(id);
+            children.insert(0, stack);
+            ui.set_children(id, &children);
+            ui.set_opacity(check, 0.0);
+        }
+        let g = motion::animated(Prop::Dyn(Rc::new(move || if copied.get() { 1.0f32 } else { 0.0 })), theme.motion.quick);
+        let ui = cx.ui.clone();
+        reactive::effect(move || {
+            let g = g.get();
+            let mut ui = ui.borrow_mut();
+            ui.set_opacity(copy, 1.0 - g);
+            ui.set_opacity(check, g);
+        });
+        id
+    }
 }

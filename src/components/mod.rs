@@ -10,7 +10,7 @@ mod menus;
 mod status;
 pub(crate) mod tooltip;
 
-pub use blocks::{Disclosure, Panel, PanelPart, disclosure, panel};
+pub use blocks::{CodeBlock, Disclosure, Panel, PanelPart, code_block, disclosure, panel};
 pub(crate) use blocks::apply_panel_part;
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};

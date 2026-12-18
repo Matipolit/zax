@@ -245,6 +245,12 @@ impl IntoProp<Vec<crate::text::Span>> for Vec<crate::text::Span> {
     }
 }
 
+impl IntoProp<Vec<crate::ui::LineTint>> for Vec<crate::ui::LineTint> {
+    fn into_prop(self) -> Prop<Vec<crate::ui::LineTint>> {
+        Prop::Const(self)
+    }
+}
+
 impl IntoProp<Color> for Color {
     fn into_prop(self) -> Prop<Color> {
         Prop::Const(self)

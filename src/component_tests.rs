@@ -1315,3 +1315,101 @@ fn a_disclosure_toggled_mid_way_retargets_and_settles() {
     assert_eq!(builds.get(), 1);
     assert!(!d.animating());
 }
+
+// Step 4: code blocks.
+
+use crate::components::code_block;
+
+const CODE: &str = "fn main() {\n    println!(\"hi\");\n}\n";
+const SHOWN: &str = "fn main() {\n    println!(\"hi\");\n}";
+
+fn code_driver(make: impl FnOnce() -> crate::components::CodeBlock) -> Driver {
+    button_driver(move |_| crate::AnyView::new(make().width(400.0)))
+}
+
+/// The copy button's two icons, stacked: the copy, and the check.
+fn copy_icons(d: &Driver) -> (NodeId, NodeId) {
+    let button = parent_of(d, "Copy");
+    let stack = d.ui.borrow().children(button)[0];
+    let icons = d.ui.borrow().children(stack);
+    (icons[0], icons[1])
+}
+
+#[test]
+fn a_code_block_shows_its_language_or_text() {
+    let d = code_driver(|| code_block(CODE).lang("rust"));
+    assert!(d.ui.borrow().find_text("rust").is_some());
+    let d = code_driver(|| code_block(CODE));
+    assert!(d.ui.borrow().find_text("text").is_some(), "no language: text");
+}
+
+#[test]
+fn a_code_blocks_last_newline_isnt_a_line() {
+    let d = code_driver(|| code_block(CODE));
+    assert!(d.ui.borrow().find_text(SHOWN).is_some());
+}
+
+#[test]
+fn copying_puts_the_code_on_the_clipboard_and_shows_a_check_for_a_while() {
+    let mut d = code_driver(|| code_block(CODE).lang("rust"));
+    let start = Instant::now();
+    click(&mut d, "Copy");
+    assert_eq!(d.take_copy().as_deref(), Some(CODE));
+    run_for(&mut d, start, 400);
+    let (copy, check) = copy_icons(&d);
+    assert_eq!((d.ui.borrow().opacity_of(copy), d.ui.borrow().opacity_of(check)), (0.0, 1.0), "the check, cross-faded in");
+    let due = d.next_deadline().expect("the check's time");
+    let wait = due.saturating_duration_since(start);
+    assert!(wait >= Duration::from_millis(1400) && wait <= Duration::from_millis(1600), "{wait:?}");
+    run_for(&mut d, due, 400);
+    assert_eq!((d.ui.borrow().opacity_of(copy), d.ui.borrow().opacity_of(check)), (1.0, 0.0), "then the copy again");
+    assert_eq!(d.next_deadline(), None);
+    assert!(!d.animating());
+}
+
+#[test]
+fn copying_twice_restarts_the_check() {
+    let mut d = code_driver(|| code_block(CODE));
+    click(&mut d, "Copy");
+    let first = d.next_deadline().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    click(&mut d, "Copy");
+    let second = d.next_deadline().unwrap();
+    assert!(second > first, "the check's time starts again");
+}
+
+#[test]
+fn a_long_line_scrolls_sideways_unless_wrapped() {
+    let long = "x".repeat(400);
+    let l = long.clone();
+    let d = code_driver(move || code_block(l));
+    let t = d.ui.borrow().bounds(node(&d, &long));
+    assert!(t.w > 400.0, "one line, wider than the block: {t:?}");
+    let l = long.clone();
+    let d = code_driver(move || code_block(l).wrap());
+    let t = d.ui.borrow().bounds(node(&d, &long));
+    assert!(t.w <= 400.0 && t.h > 30.0, "wrapped: {t:?}");
+}
+
+#[test]
+fn a_code_blocks_tints_and_spans_are_drawn() {
+    let mut d = code_driver(|| {
+        code_block("a\n-b\n+c").spans(vec![crate::span("a\n"), crate::span("-b\n").color(RED), crate::span("+c").color(BLUE)]).tints(vec![LineTint { first: 1, count: 1, color: [1.0, 0.0, 0.0, 0.2] }])
+    });
+    d.update();
+    let id = node(&d, "a\n-b\n+c");
+    let colours = glyph_colors(&d, id);
+    assert!(colours.contains(&RED) && colours.contains(&BLUE), "the spans' colours");
+    assert!(instances(&d, d.ui.borrow().extent(id)).iter().any(|i| i.color == [1.0, 0.0, 0.0, 0.2]), "the tint");
+}
+
+#[test]
+fn a_code_block_is_one_text_layout() {
+    let d = code_driver(|| code_block(CODE).lang("rust"));
+    let card = d.ui.borrow().children(d.ui.borrow().root().unwrap())[0];
+    fn texts(d: &Driver, id: NodeId) -> usize {
+        let own = usize::from(d.ui.borrow().is_text(id));
+        own + d.ui.borrow().children(id).iter().map(|&c| texts(d, c)).sum::<usize>()
+    }
+    assert_eq!(texts(&d, card), 3, "the language, the button's label, and the code");
+}

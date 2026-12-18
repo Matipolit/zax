@@ -1198,6 +1198,11 @@ impl Ui {
     }
 
     /// Turns an icon clockwise by `degrees` about its centre, within its box: a paint change.
+    /// Whether it is a text.
+    pub fn is_text(&self, id: NodeId) -> bool {
+        matches!(self.node(id).kind, Kind::Text(_))
+    }
+
     /// An icon's turn, degrees.
     pub fn rotation_of(&self, id: NodeId) -> f32 {
         match &self.node(id).kind {
