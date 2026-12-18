@@ -1,0 +1,216 @@
+//! Buttons: a label (with an icon before it, if given) in four kinds and two sizes, and square
+//! icon buttons. Hover and press tint the button's colour with the theme's overlays: a press
+//! shows at once, everything else eases (`quick`). Disabled, a button fades and takes no click.
+
+use std::rc::Rc;
+
+use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, LengthPercentageAuto, Style};
+
+use crate::icons::Icon;
+use crate::motion::{self, Transition};
+use crate::reactive;
+use crate::theme::{Theme, contrast, over, radius, space};
+use crate::ui::{BoxStyle, Color, CursorShape, NodeId};
+use crate::view::{Cx, IntoProp, Prop, View};
+use crate::widgets::{icon, text};
+
+/// Opacity of a disabled control.
+pub(crate) const DISABLED: f32 = 0.45;
+
+/// What a button looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// On `surface`, with a hairline.
+    Neutral,
+    /// On the accent: the one thing to do.
+    Primary,
+    /// No background until hovered: beside other content.
+    Ghost,
+    /// On `negative`: something that can't be taken back.
+    Danger,
+}
+
+pub struct Button {
+    label: Prop<String>,
+    icon: Option<Icon>,
+    kind: Kind,
+    small: bool,
+    enabled: Prop<bool>,
+}
+
+/// A button with a label: neutral unless told `.primary()`, `.ghost()` or `.danger()`. Give it
+/// `.on_click(…)`.
+pub fn button(label: impl IntoProp<String>) -> Button {
+    Button { label: label.into_prop(), icon: None, kind: Kind::Neutral, small: false, enabled: Prop::Const(true) }
+}
+
+impl Button {
+    /// On the accent: the one thing to do here.
+    pub fn primary(mut self) -> Button {
+        self.kind = Kind::Primary;
+        self
+    }
+
+    /// No background until hovered.
+    pub fn ghost(mut self) -> Button {
+        self.kind = Kind::Ghost;
+        self
+    }
+
+    /// On the negative colour: something that can't be taken back.
+    pub fn danger(mut self) -> Button {
+        self.kind = Kind::Danger;
+        self
+    }
+
+    /// 28 px tall instead of 36, with smaller text.
+    pub fn small(mut self) -> Button {
+        self.small = true;
+        self
+    }
+
+    /// An icon before the label.
+    pub fn icon(mut self, icon: Icon) -> Button {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Whether it can be clicked: a value, signal or closure. Disabled, it fades.
+    pub fn enabled(mut self, on: impl IntoProp<bool>) -> Button {
+        self.enabled = on.into_prop();
+        self
+    }
+}
+
+impl View for Button {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        build_button(cx, Look { kind: self.kind, small: self.small, square: false }, self.icon, Some(self.label), self.enabled)
+    }
+}
+
+pub struct IconButton {
+    icon: Icon,
+    small: bool,
+    enabled: Prop<bool>,
+}
+
+/// A square button showing an icon, with no background until hovered. Give it `.on_click(…)`
+/// and, since it has no words, a `.tooltip(…)`.
+pub fn icon_button(icon: Icon) -> IconButton {
+    IconButton { icon, small: false, enabled: Prop::Const(true) }
+}
+
+impl IconButton {
+    /// 28 px instead of 36.
+    pub fn small(mut self) -> IconButton {
+        self.small = true;
+        self
+    }
+
+    /// Whether it can be clicked. Disabled, it fades.
+    pub fn enabled(mut self, on: impl IntoProp<bool>) -> IconButton {
+        self.enabled = on.into_prop();
+        self
+    }
+}
+
+impl View for IconButton {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        build_button(cx, Look { kind: Kind::Ghost, small: self.small, square: true }, Some(self.icon), None, self.enabled)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    kind: Kind,
+    small: bool,
+    square: bool,
+}
+
+/// Its background, its label's colour, and whether it has a hairline. A ghost's background is
+/// its label's colour, transparent: a tint eases in alpha alone.
+fn colours(theme: &Theme, kind: Kind) -> (Color, Color, bool) {
+    match kind {
+        Kind::Neutral => (theme.surface, theme.text, true),
+        Kind::Primary => (theme.accent, theme.on_accent, false),
+        Kind::Ghost => {
+            let [r, g, b, _] = theme.text;
+            ([r, g, b, 0.0], theme.text, false)
+        }
+        Kind::Danger => {
+            let on = if contrast(theme.negative, theme.canvas) >= contrast(theme.negative, theme.text) { theme.canvas } else { theme.text };
+            (theme.negative, on, false)
+        }
+    }
+}
+
+fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop<String>>, enabled: Prop<bool>) -> NodeId {
+    let theme = cx.theme.clone();
+    let (base, fg, hairline) = colours(&theme, look.kind);
+    let h = if look.small { 28.0 } else { 36.0 };
+    let pad = if look.square { 0.0 } else if look.small { space::M } else { space::L };
+    let side = LengthPercentageAuto::length(h);
+    let style = Style {
+        flex_direction: FlexDirection::Row,
+        min_size: taffy::Size { width: side, height: side },
+        size: if look.square { taffy::Size { width: Dimension::length(h), height: Dimension::length(h) } } else { taffy::Size::auto() },
+        padding: taffy::Rect { left: LengthPercentage::length(pad), right: LengthPercentage::length(pad), top: LengthPercentage::length(0.0), bottom: LengthPercentage::length(0.0) },
+        gap: taffy::Size { width: LengthPercentage::length(space::S), height: LengthPercentage::length(0.0) },
+        align_items: AlignItems::CENTER,
+        justify_content: JustifyContent::CENTER,
+        flex_shrink: 0.0,
+        ..Style::default()
+    };
+    let border = if hairline { 1.0 } else { 0.0 };
+    let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(base), border, border_color: theme.border, radius: radius::MEDIUM, ..BoxStyle::default() }, style);
+    let mut children = Vec::new();
+    if let Some(glyph) = glyph {
+        let size = if look.square && !look.small { 20.0 } else { 16.0 };
+        children.push(icon(glyph).size(size).color(fg).build(cx));
+    }
+    if let Some(label) = label {
+        let size = if look.small { theme.type_scale.small.size } else { theme.type_scale.body.size };
+        children.push(text_of(label).size(size).color(fg).build(cx));
+    }
+    let (hover, pressed, on) = (reactive::signal(false), reactive::signal(false), reactive::signal(true));
+    {
+        let mut ui = cx.ui.borrow_mut();
+        ui.set_children(id, &children);
+        ui.set_hover_signal(id, hover);
+        ui.set_pressed_signal(id, pressed);
+        ui.set_cursor(id, CursorShape::Pointer);
+    }
+    let ui = cx.ui.clone();
+    enabled.bind(move |e| {
+        ui.borrow_mut().set_enabled(id, e);
+        on.set(e);
+    });
+    let (hover_tint, press_tint, quick) = (theme.hover, theme.pressed, theme.motion.quick);
+    let target = move || {
+        if !on.get() {
+            base
+        } else if pressed.get() {
+            over(base, press_tint)
+        } else if hover.get() {
+            over(base, hover_tint)
+        } else {
+            base
+        }
+    };
+    // A press shows at once; the release, hover and enabling ease.
+    let fill = motion::animated_by(Prop::Dyn(Rc::new(target)), move |_| if pressed.get_untracked() && on.get_untracked() { Transition::None } else { quick });
+    let ui = cx.ui.clone();
+    reactive::effect(move || ui.borrow_mut().set_background(id, Some(fill.get())));
+    let fade = motion::animated(Prop::Dyn(Rc::new(move || if on.get() { 1.0 } else { DISABLED })), quick);
+    let ui = cx.ui.clone();
+    reactive::effect(move || ui.borrow_mut().set_opacity(id, fade.get()));
+    id
+}
+
+/// A text view of a property.
+fn text_of(label: Prop<String>) -> crate::widgets::Text {
+    match label {
+        Prop::Const(s) => text(s),
+        Prop::Dyn(f) => text(move || f()),
+    }
+}

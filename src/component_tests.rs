@@ -103,3 +103,125 @@ fn a_spinner_takes_its_size() {
     assert_eq!((b.w, b.h), (16.0, 16.0));
 }
 
+
+// Buttons.
+
+use std::time::{Duration, Instant};
+
+use crate::components::{button, icon_button};
+use crate::theme::over;
+use crate::{Icon, NodeId};
+
+fn button_driver(make: impl FnOnce(&mut crate::Cx) -> crate::AnyView) -> Driver {
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), |cx| column((make(cx),)).padding(20.0).align_start());
+    d.update();
+    d.ui.borrow_mut().take_damage();
+    d
+}
+
+fn background(d: &Driver, id: NodeId) -> Option<crate::Color> {
+    d.ui.borrow().background_of(id)
+}
+
+#[test]
+fn a_button_eases_to_its_hover_colour_and_settles() {
+    let mut d = button_driver(|_| crate::AnyView::new(button("Go")));
+    let t = Theme::default();
+    let b = parent_of(&d, "Go");
+    assert_eq!(background(&d, b), Some(t.surface));
+    point_at(&mut d, "Go");
+    d.update();
+    let start = Instant::now();
+    d.animate(start + Duration::from_millis(30));
+    d.update();
+    let mid = background(&d, b).unwrap();
+    assert!(mid != t.surface && mid != over(t.surface, t.hover), "between rest and hover: {mid:?}");
+    settle(&mut d, start);
+    assert_eq!(background(&d, b), Some(over(t.surface, t.hover)));
+    assert!(!d.animating(), "and then still");
+}
+
+#[test]
+fn a_press_shows_at_once() {
+    let mut d = button_driver(|_| crate::AnyView::new(button("Go")));
+    let t = Theme::default();
+    let b = parent_of(&d, "Go");
+    point_at(&mut d, "Go");
+    settle(&mut d, Instant::now());
+    d.press();
+    d.update();
+    assert_eq!(background(&d, b), Some(over(t.surface, t.pressed)), "pressed in the same update, no frame later");
+}
+
+#[test]
+fn a_primary_button_is_the_accent() {
+    let d = button_driver(|_| crate::AnyView::new(button("Send").primary()));
+    let t = Theme::default();
+    assert_eq!(background(&d, parent_of(&d, "Send")), Some(t.accent));
+    assert!(glyph_colors(&d, node(&d, "Send")).iter().all(|c| *c == t.on_accent));
+}
+
+#[test]
+fn a_ghost_button_has_no_background_until_hovered() {
+    let mut d = button_driver(|_| crate::AnyView::new(button("More").ghost()));
+    let b = parent_of(&d, "More");
+    assert!(background(&d, b).is_none_or(|c| c[3] == 0.0), "clear at rest");
+    point_at(&mut d, "More");
+    d.update();
+    settle(&mut d, Instant::now());
+    assert!(background(&d, b).is_some_and(|c| c[3] > 0.0), "tinted while hovered");
+}
+
+#[test]
+fn a_disabled_button_runs_nothing_and_fades() {
+    let clicks = Rc::new(Cell::new(0));
+    let mut enabled = None;
+    let c = clicks.clone();
+    let mut d = button_driver(|cx| {
+        let e = cx.signal(false);
+        enabled = Some(e);
+        crate::AnyView::new(button("Save").enabled(e).on_click(move || c.set(c.get() + 1)))
+    });
+    let (e, b) = (enabled.unwrap(), parent_of(&d, "Save"));
+    settle(&mut d, Instant::now());
+    assert_eq!(d.ui.borrow().opacity_of(b), 0.45);
+    click(&mut d, "Save");
+    assert_eq!(clicks.get(), 0, "disabled, a click runs nothing");
+    e.set(true);
+    d.update();
+    settle(&mut d, Instant::now());
+    assert_eq!(d.ui.borrow().opacity_of(b), 1.0);
+    click(&mut d, "Save");
+    assert_eq!(clicks.get(), 1, "enabled again, it runs");
+}
+
+#[test]
+fn an_icon_button_is_square() {
+    let d = button_driver(|_| crate::AnyView::new(crate::row((icon_button(Icon::Copy), icon_button(Icon::X).small()))));
+    let root = d.ui.borrow().root().unwrap();
+    let row = d.ui.borrow().children(root)[0];
+    let sizes: Vec<(f32, f32)> = d.ui.borrow().children(row).iter().map(|&c| {
+        let b = d.ui.borrow().bounds(c);
+        (b.w, b.h)
+    }).collect();
+    assert_eq!(sizes, vec![(36.0, 36.0), (28.0, 28.0)]);
+}
+
+#[test]
+fn hovering_a_button_repaints_only_the_button() {
+    let mut d = button_driver(|_| crate::AnyView::new(crate::row((button("One"), button("Two"))).gap(8.0)));
+    let two = extent(&d, "Two");
+    let one = d.ui.borrow().extent(parent_of(&d, "One"));
+    point_at(&mut d, "One");
+    let start = Instant::now();
+    let mut all = damage(&mut d);
+    for i in 1..40 {
+        d.animate(start + Duration::from_millis(16 * i));
+        for r in damage(&mut d).rects() {
+            all.add(*r);
+        }
+    }
+    assert!(!all.is_empty());
+    assert!(all.rects().iter().all(|r| one.intersect(r) == *r), "only the hovered button: {:?} in {one:?}", all.rects());
+    assert!(!touches(&all, two));
+}

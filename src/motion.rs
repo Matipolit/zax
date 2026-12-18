@@ -238,6 +238,17 @@ const REST: f32 = 0.01;
 /// the next frames (from where it is, keeping its velocity), and is the target exactly once
 /// done. It asks for frames only while moving. It starts at the target's value.
 pub fn animated<T: Animatable>(target: Prop<T>, transition: Transition) -> Signal<T> {
+    animated_with(target, Rc::new(move |_: &T| transition))
+}
+
+/// As `animated`, with the transition for each change chosen as it comes, from the new target:
+/// `Transition::None` puts it there at once, in the same update (a press shown with no frame's
+/// wait, the release eased).
+pub fn animated_by<T: Animatable>(target: Prop<T>, transition: impl Fn(&T) -> Transition + 'static) -> Signal<T> {
+    animated_with(target, Rc::new(transition))
+}
+
+fn animated_with<T: Animatable>(target: Prop<T>, transition: Rc<dyn Fn(&T) -> Transition>) -> Signal<T> {
     let initial = target.get_untracked();
     let out = reactive::signal(initial.clone());
     let now = reactive::now();
@@ -265,6 +276,16 @@ pub fn animated<T: Animatable>(target: Prop<T>, transition: Transition) -> Signa
             let now = reactive::now();
             let mut state = state.borrow_mut();
             if value == state.1 {
+                return;
+            }
+            let transition = transition(&value);
+            if transition == Transition::None {
+                for (c, g) in state.0.iter_mut().zip(value.channels()) {
+                    *c = Channel::still(g, now);
+                }
+                state.1 = value.clone();
+                drop(state);
+                out.set(value);
                 return;
             }
             for (c, g) in state.0.iter_mut().zip(value.channels()) {

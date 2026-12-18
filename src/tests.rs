@@ -104,7 +104,15 @@ fn hovering_a_button_damages_only_that_button() {
     let mut d = driver(false, false);
     let label = extent(&d, "Clicked 0 times");
     point_at(&mut d, "Click me");
-    let region = damage(&mut d);
+    // The tint eases in over the next frames: all they repaint.
+    let mut region = damage(&mut d);
+    let start = Instant::now();
+    for i in 1..30 {
+        d.animate(start + Duration::from_millis(16 * i));
+        for r in damage(&mut d).rects() {
+            region.add(*r);
+        }
+    }
     assert!(touches(&region, extent(&d, "Click me")));
     assert!(!touches(&region, label));
     assert!(!touches(&region, extent(&d, "Spin")));
@@ -1125,6 +1133,7 @@ fn watching_a_buttons_press_keeps_its_own_tint() {
     let rest = d.ui.borrow().background_of(b);
     point_at(&mut d, "Send");
     d.update();
+    settle(&mut d, Instant::now());
     let hovered = d.ui.borrow().background_of(b);
     assert_ne!(hovered, rest, "it still tints on hover");
     d.press();

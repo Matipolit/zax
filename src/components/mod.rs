@@ -1,6 +1,10 @@
 //! The components: finished parts built from the views in `widgets`, every value taken from the
 //! theme (see the components design in `docs/superpowers/specs`).
 
+mod buttons;
+
+pub use buttons::{Button, IconButton, button, icon_button};
+
 use crate::theme::Theme;
 use crate::ui::Color;
 

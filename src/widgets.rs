@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 use std::time::Duration;
 
-use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Position, Style};
+use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, Position, Style};
 
 use crate::icons::Icon;
 use crate::style::StyleRun;
@@ -15,7 +15,7 @@ use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
 use crate::motion;
 use crate::ui::{Align, Axes, BoxStyle, Color, CursorShape, EditMode, LinkHandler, NodeId, PopupSpec, Side};
-use crate::theme::{over, radius};
+use crate::theme::radius;
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
 const SPIN_STEP: Duration = Duration::from_nanos(1_000_000_000 / 12);
@@ -301,52 +301,6 @@ impl View for IconView {
             let ui = cx.ui.clone();
             r.bind(move |r| ui.borrow_mut().set_rotation(id, r));
         }
-        id
-    }
-}
-
-// Button.
-
-pub struct Button {
-    label: Prop<String>,
-}
-
-/// A button with a label; give it `.on_click(…)`.
-pub fn button(label: impl IntoProp<String>) -> Button {
-    Button { label: label.into_prop() }
-}
-
-impl View for Button {
-    fn build(self, cx: &mut Cx) -> NodeId {
-        let theme = cx.theme.clone();
-        let style = Style {
-            min_size: taffy::Size { width: taffy::LengthPercentageAuto::length(120.0), height: taffy::LengthPercentageAuto::length(36.0) },
-            // Its height is the field's (36): the label centred in it, no padding off the grid.
-            padding: taffy::Rect { left: LengthPercentage::length(16.0), right: LengthPercentage::length(16.0), top: LengthPercentage::length(0.0), bottom: LengthPercentage::length(0.0) },
-            align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::CENTER,
-            ..Style::default()
-        };
-        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.surface), radius: radius::MEDIUM, ..BoxStyle::default() }, style);
-        let label = Text { content: self.label, size: None, color: None, dim: false, selectable: false }.build(cx);
-        cx.ui.borrow_mut().set_children(id, &[label]);
-        let (hover, pressed) = (reactive::signal(false), reactive::signal(false));
-        {
-            let mut ui = cx.ui.borrow_mut();
-            ui.set_hover_signal(id, hover);
-            ui.set_pressed_signal(id, pressed);
-        }
-        let ui = cx.ui.clone();
-        reactive::effect(move || {
-            let color = if pressed.get() {
-                over(theme.surface, theme.pressed)
-            } else if hover.get() {
-                over(theme.surface, theme.hover)
-            } else {
-                theme.surface
-            };
-            ui.borrow_mut().set_background(id, Some(color));
-        });
         id
     }
 }

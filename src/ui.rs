@@ -2117,6 +2117,11 @@ impl Ui {
         }
     }
 
+    /// Its opacity, 0 to 1.
+    pub fn opacity_of(&self, id: NodeId) -> f32 {
+        self.node(id).opacity
+    }
+
     /// Its background colour, if it has one.
     pub fn background_of(&self, id: NodeId) -> Option<Color> {
         self.node(id).decor.background
