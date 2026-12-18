@@ -33,6 +33,7 @@ enum Kind {
 pub struct Button {
     label: Prop<String>,
     icon: Option<Icon>,
+    icon_end: Option<Icon>,
     kind: Kind,
     small: bool,
     enabled: Prop<bool>,
@@ -41,7 +42,7 @@ pub struct Button {
 /// A button with a label: neutral unless told `.primary()`, `.ghost()` or `.danger()`. Give it
 /// `.on_click(…)`.
 pub fn button(label: impl IntoProp<String>) -> Button {
-    Button { label: label.into_prop(), icon: None, kind: Kind::Neutral, small: false, enabled: Prop::Const(true) }
+    Button { label: label.into_prop(), icon: None, icon_end: None, kind: Kind::Neutral, small: false, enabled: Prop::Const(true) }
 }
 
 impl Button {
@@ -75,6 +76,12 @@ impl Button {
         self
     }
 
+    /// An icon after the label (a select's chevron).
+    pub fn icon_end(mut self, icon: Icon) -> Button {
+        self.icon_end = Some(icon);
+        self
+    }
+
     /// Whether it can be clicked: a value, signal or closure. Disabled, it fades.
     pub fn enabled(mut self, on: impl IntoProp<bool>) -> Button {
         self.enabled = on.into_prop();
@@ -84,7 +91,7 @@ impl Button {
 
 impl View for Button {
     fn build(self, cx: &mut Cx) -> NodeId {
-        build_button(cx, Look::labelled(self.kind, self.small), self.icon, Some(self.label), self.enabled)
+        build_button(cx, Look::labelled(self.kind, self.small), self.icon, Some(self.label), self.icon_end, self.enabled)
     }
 }
 
@@ -116,7 +123,7 @@ impl IconButton {
 
 impl View for IconButton {
     fn build(self, cx: &mut Cx) -> NodeId {
-        build_button(cx, Look::square(self.small), Some(self.icon), None, self.enabled)
+        build_button(cx, Look::square(self.small), Some(self.icon), None, None, self.enabled)
     }
 }
 
@@ -143,7 +150,7 @@ impl Look {
 /// A 20 px round ghost button with an `X`: a chip's remove.
 pub(crate) fn remove_button(cx: &mut Cx, on_remove: crate::ui::Handler) -> NodeId {
     let look = Look { kind: Kind::Ghost, height: 20.0, square: true, small_text: false, icon: 12.0, radius: radius::FULL };
-    let id = build_button(cx, look, Some(Icon::X), None, Prop::Const(true));
+    let id = build_button(cx, look, Some(Icon::X), None, None, Prop::Const(true));
     cx.ui.borrow_mut().set_on_click(id, on_remove, reactive::Scope::current());
     id
 }
@@ -165,7 +172,7 @@ fn colours(theme: &Theme, kind: Kind) -> (Color, Color, bool) {
     }
 }
 
-fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop<String>>, enabled: Prop<bool>) -> NodeId {
+fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop<String>>, end: Option<Icon>, enabled: Prop<bool>) -> NodeId {
     let theme = cx.theme.clone();
     let (base, fg, hairline) = colours(&theme, look.kind);
     let h = look.height;
@@ -191,6 +198,9 @@ fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop
     if let Some(label) = label {
         let size = if look.small_text { theme.type_scale.small.size } else { theme.type_scale.body.size };
         children.push(text_of(label).size(size).color(fg).build(cx));
+    }
+    if let Some(glyph) = end {
+        children.push(icon(glyph).size(look.icon).color(fg).build(cx));
     }
     let (hover, pressed, on) = (reactive::signal(false), reactive::signal(false), reactive::signal(true));
     {

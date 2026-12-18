@@ -518,3 +518,171 @@ fn a_new_text_colour_recolours_its_glyphs_without_shaping_again() {
     assert_eq!(d.ui.borrow().text.shaped, shaped, "no shaping for a colour");
     assert!(glyph_colors(&d, node(&d, "coloured")).iter().all(|g| *g == [0.0, 0.0, 1.0, 1.0]), "every glyph in the new colour");
 }
+
+// Menus and selects.
+
+use crate::components::{MenuItem, item, select};
+use crate::{Key, KeyEvent};
+
+/// A button that opens a menu of Copy, a separator, Rename (disabled) and Delete; what was chosen.
+fn menu_driver() -> (Driver, Signal<bool>, Log) {
+    let log: Log = Default::default();
+    let mut sig = None;
+    let l = log.clone();
+    let d = button_driver(|cx| {
+        let open = cx.signal(false);
+        sig = Some(open);
+        crate::AnyView::new(button("Actions").on_click(move || open.update(|o| *o = !*o)).menu(open, move || {
+            let said = |what: &'static str| {
+                let l = l.clone();
+                move || l.borrow_mut().push(what.to_owned())
+            };
+            vec![
+                item("Copy").icon(Icon::Copy).on_select(said("Copy")),
+                MenuItem::separator(),
+                item("Rename").enabled(false).on_select(said("Rename")),
+                item("Delete").on_select(said("Delete")),
+            ]
+        }))
+    });
+    (d, sig.unwrap(), log)
+}
+
+fn open_menu(d: &mut Driver) -> NodeId {
+    click(d, "Actions");
+    let popups = d.ui.borrow().popups();
+    assert_eq!(popups.len(), 1, "the menu opened");
+    let p = popups[0];
+    d.pointer_surface(Some(p));
+    p
+}
+
+fn row_of(d: &Driver, label: &str) -> NodeId {
+    parent_of(d, label)
+}
+
+#[test]
+fn a_menu_lists_its_items_and_choosing_one_runs_it_and_closes() {
+    let (mut d, open, log) = menu_driver();
+    open_menu(&mut d);
+    for l in ["Copy", "Rename", "Delete"] {
+        assert!(d.ui.borrow().find_text(l).is_some(), "{l} listed");
+    }
+    click(&mut d, "Delete");
+    assert_eq!(*log.borrow(), ["Delete"]);
+    assert!(!open.get_untracked(), "choosing closes it");
+    run_for(&mut d, Instant::now(), 400);
+    d.pointer_surface(None);
+    open_menu(&mut d);
+    click(&mut d, "Rename");
+    assert_eq!(*log.borrow(), ["Delete"], "a disabled item runs nothing");
+    assert!(open.get_untracked(), "and leaves the menu open");
+}
+
+#[test]
+fn arrow_keys_move_the_highlight_and_enter_chooses() {
+    let (mut d, open, log) = menu_driver();
+    open_menu(&mut d);
+    let t = Theme::default();
+    let lit = |d: &Driver, label: &str| background(d, row_of(d, label)).is_some_and(|c| c[3] > 0.0);
+    press_key(&mut d, KeyEvent::key(Key::Down));
+    settle(&mut d, Instant::now());
+    assert!(lit(&d, "Copy"), "Down lights the first item");
+    press_key(&mut d, KeyEvent::key(Key::Down));
+    settle(&mut d, Instant::now());
+    assert!(lit(&d, "Delete") && !lit(&d, "Copy"), "then skips the separator and the disabled item");
+    assert_eq!(background(&d, row_of(&d, "Delete")), Some(over([t.text[0], t.text[1], t.text[2], 0.0], t.hover)));
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(*log.borrow(), ["Delete"]);
+    assert!(!open.get_untracked());
+}
+
+#[test]
+fn the_highlight_follows_the_pointer() {
+    let (mut d, _, _) = menu_driver();
+    open_menu(&mut d);
+    point_at(&mut d, "Delete");
+    d.update();
+    settle(&mut d, Instant::now());
+    assert!(background(&d, row_of(&d, "Delete")).is_some_and(|c| c[3] > 0.0));
+    press_key(&mut d, KeyEvent::key(Key::Up));
+    settle(&mut d, Instant::now());
+    assert!(background(&d, row_of(&d, "Copy")).is_some_and(|c| c[3] > 0.0), "the keys go on from where the pointer was");
+}
+
+#[test]
+fn an_open_menu_settles() {
+    let (mut d, _, _) = menu_driver();
+    open_menu(&mut d);
+    run_for(&mut d, Instant::now(), 800);
+    assert!(!d.animating());
+    assert_eq!(d.next_deadline(), None);
+}
+
+fn select_driver_(chosen: usize, enabled: bool) -> (Driver, Signal<usize>) {
+    let mut sig = None;
+    let d = button_driver(|cx| {
+        let s = cx.signal(chosen);
+        sig = Some(s);
+        crate::AnyView::new(select(["Opus", "Sonnet", "Haiku"], s).enabled(enabled))
+    });
+    (d, sig.unwrap())
+}
+
+#[test]
+fn a_select_shows_its_choice_and_sets_it_from_the_menu() {
+    let (mut d, chosen) = select_driver_(1, true);
+    assert!(d.ui.borrow().find_text("Sonnet").is_some(), "shows its choice");
+    click(&mut d, "Sonnet");
+    let popups = d.ui.borrow().popups();
+    assert_eq!(popups.len(), 1);
+    d.pointer_surface(Some(popups[0]));
+    // The chosen one is checked: its row ends with a shown check.
+    let check_shown = |d: &Driver, label: &str| {
+        let row = parent_of(d, label);
+        let last = *d.ui.borrow().children(row).last().unwrap();
+        d.ui.borrow().is_shown(last)
+    };
+    let in_menu = |d: &Driver, label: &str| {
+        // The menu's own "Sonnet", not the select's label.
+        let p = d.ui.borrow().popups()[0];
+        d.ui.borrow().find_text_in(p, label).unwrap()
+    };
+    let sonnet_row = d.ui.borrow().parent(in_menu(&d, "Sonnet")).unwrap();
+    let last = *d.ui.borrow().children(sonnet_row).last().unwrap();
+    assert!(d.ui.borrow().is_shown(last), "the chosen option is checked");
+    assert!(!check_shown(&d, "Haiku"));
+    click(&mut d, "Haiku");
+    assert_eq!(chosen.get_untracked(), 2);
+    run_for(&mut d, Instant::now(), 400);
+    assert!(d.ui.borrow().find_text("Haiku").is_some() && d.ui.borrow().popups().is_empty(), "shows the new choice, menu closed");
+}
+
+#[test]
+fn a_disabled_select_does_not_open() {
+    let (mut d, _) = select_driver_(0, false);
+    click(&mut d, "Opus");
+    assert!(d.ui.borrow().popups().is_empty());
+}
+
+#[test]
+fn a_select_with_its_choice_out_of_range_shows_nothing_chosen() {
+    let (mut d, _) = select_driver_(7, true);
+    let b = d.ui.borrow().bounds(d.ui.borrow().children(d.ui.borrow().root().unwrap())[0]);
+    d.pointer_move(b.x + b.w / 2.0, b.y + b.h / 2.0);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(d.ui.borrow().popups().len(), 1, "it still opens");
+}
+
+#[test]
+fn enter_on_a_disabled_item_under_the_pointer_runs_nothing() {
+    let (mut d, open, log) = menu_driver();
+    open_menu(&mut d);
+    point_at(&mut d, "Rename");
+    d.update();
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert!(log.borrow().is_empty());
+    assert!(open.get_untracked());
+}

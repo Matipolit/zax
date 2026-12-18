@@ -169,6 +169,12 @@ where
     }
 }
 
+impl<T> IntoProp<T> for Prop<T> {
+    fn into_prop(self) -> Prop<T> {
+        self
+    }
+}
+
 impl<T: Clone + 'static> IntoProp<T> for Signal<T> {
     fn into_prop(self) -> Prop<T> {
         Prop::Dyn(Rc::new(move || self.get()))
@@ -255,6 +261,7 @@ pub(crate) enum Modifier {
     Width(Prop<f32>),
     Height(Prop<f32>),
     Tooltip(Prop<String>),
+    Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
 }
 
 /// A view with one modifier applied after it's built.
@@ -297,6 +304,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
         Modifier::Height(p) => p.bind(move |h| ui.borrow_mut().update_style(id, |s| s.size.height = Dimension::length(h))),
         Modifier::Tooltip(words) => crate::components::tooltip::attach(cx, id, words),
+        Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
     }
 }
 
@@ -465,6 +473,13 @@ pub trait ViewExt: View + Sized {
     /// popup, Escape, this view gone), it sets `open` false.
     fn popup<V: View + 'static>(self, open: Signal<bool>, spec: crate::widgets::Popup, content: impl Fn() -> V + 'static) -> Styled<Self> {
         styled(self, Modifier::Popup(Rc::new(move |cx: &mut Cx| content().build(cx)), open, spec))
+    }
+
+    /// While `open` holds, a menu of what `items` makes, below it: it takes the keyboard (Up,
+    /// Down, Enter), and choosing an item, Escape or a click elsewhere closes it (see
+    /// `components::menus`). Open it from the view's `.on_click`.
+    fn menu(self, open: Signal<bool>, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled<Self> {
+        styled(self, Modifier::Menu(open, Rc::new(items)))
     }
 
     /// A few words about it, shown above it once the pointer has rested on it for 600 ms (see

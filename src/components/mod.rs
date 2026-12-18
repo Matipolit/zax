@@ -4,11 +4,14 @@
 mod buttons;
 mod chips;
 mod controls;
+mod menus;
 pub(crate) mod tooltip;
 
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};
 pub use controls::{Segmented, Toggle, segmented, toggle};
+pub use menus::{MenuItem, Select, item, select};
+pub(crate) use menus::attach as attach_menu;
 
 use crate::theme::Theme;
 use crate::ui::Color;

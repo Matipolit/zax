@@ -1,0 +1,267 @@
+//! Menus and selects. A menu is a raised popup of items below its view, taking the keyboard:
+//! Up and Down move the highlight (over items that can be chosen), Enter or Space choose, Escape
+//! or a click elsewhere closes it. The highlight follows the pointer too, and eases (`quick`). A
+//! select is a button showing the chosen option; it opens the menu of options, the chosen one
+//! checked.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use taffy::{AlignItems, FlexDirection, LengthPercentage, LengthPercentageAuto, Style};
+
+use super::buttons::{DISABLED, button};
+use super::chips::separator;
+use crate::icons::Icon;
+use crate::keys::{Key, KeyEvent};
+use crate::motion;
+use crate::reactive::{self, Scope, Signal};
+use crate::theme::{over, radius, space};
+use crate::ui::{BoxStyle, CursorShape, Handler, NodeId};
+use crate::view::{Cx, IntoProp, Prop, View, ViewExt};
+use crate::widgets::{Popup, attach_popup, column, icon, text};
+
+fn lp(v: f32) -> LengthPercentage {
+    LengthPercentage::length(v)
+}
+
+/// One line of a menu: an item to choose, or a separator.
+pub struct MenuItem(Entry);
+
+enum Entry {
+    Item { label: Prop<String>, icon: Option<Icon>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler> },
+    Separator,
+}
+
+/// An item labelled `label`; give it `.on_select(…)`.
+pub fn item(label: impl IntoProp<String>) -> MenuItem {
+    MenuItem(Entry::Item { label: label.into_prop(), icon: None, checked: Prop::Const(false), enabled: Prop::Const(true), on_select: None })
+}
+
+impl MenuItem {
+    /// A hairline between groups of items.
+    pub fn separator() -> MenuItem {
+        MenuItem(Entry::Separator)
+    }
+
+    fn set(mut self, f: impl FnOnce(&mut Option<Icon>, &mut Prop<bool>, &mut Prop<bool>, &mut Option<Handler>)) -> MenuItem {
+        if let Entry::Item { icon, checked, enabled, on_select, .. } = &mut self.0 {
+            f(icon, checked, enabled, on_select);
+        }
+        self
+    }
+
+    /// An icon before its label.
+    pub fn icon(self, glyph: Icon) -> MenuItem {
+        self.set(|i, _, _, _| *i = Some(glyph))
+    }
+
+    /// A check at its end while true: the current choice.
+    pub fn checked(self, on: impl IntoProp<bool>) -> MenuItem {
+        let on = on.into_prop();
+        self.set(|_, c, _, _| *c = on)
+    }
+
+    /// Whether it can be chosen; disabled, it fades, and the keys pass over it.
+    pub fn enabled(self, on: impl IntoProp<bool>) -> MenuItem {
+        let on = on.into_prop();
+        self.set(|_, _, e, _| *e = on)
+    }
+
+    /// What choosing it does; the menu closes after.
+    pub fn on_select(self, f: impl FnMut() + 'static) -> MenuItem {
+        let f: Handler = Rc::new(RefCell::new(f));
+        self.set(|_, _, _, s| *s = Some(f))
+    }
+}
+
+/// Opens the menu of `items` below `anchor` while `open` holds; see `ViewExt::menu`.
+pub(crate) fn attach(cx: &Cx, anchor: NodeId, open: Signal<bool>, items: Rc<dyn Fn() -> Vec<MenuItem>>) {
+    let spec = Popup::below().align_start().grab();
+    let content = Rc::new(move |cx: &mut Cx| build_menu(cx, anchor, open, items()));
+    attach_popup(cx, anchor, open, spec, content);
+}
+
+/// What choosing an item needs: its action, and whether it can be chosen now.
+type Choice = (Option<Handler>, Signal<bool>);
+
+fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuItem>) -> NodeId {
+    let theme = cx.theme.clone();
+    // At least 200 px, and as wide as what opened it, on the grid.
+    let width = (cx.ui.borrow().bounds(anchor).w.max(200.0) / 4.0).ceil() * 4.0;
+    let list = cx.ui.borrow_mut().new_box(
+        BoxStyle::default(),
+        Style {
+            flex_direction: FlexDirection::Column,
+            padding: taffy::Rect { left: lp(space::XS), right: lp(space::XS), top: lp(space::XS), bottom: lp(space::XS) },
+            min_size: taffy::Size { width: LengthPercentageAuto::length(width), height: LengthPercentageAuto::auto() },
+            ..Style::default()
+        },
+    );
+    let highlight: Signal<Option<usize>> = reactive::signal(None);
+    let choices: Rc<RefCell<Vec<Option<Choice>>>> = Default::default();
+    // Chooses item `i`, if it can be: runs it, then closes the menu.
+    let choose = {
+        let choices = choices.clone();
+        move |i: usize| {
+            let Some(Some((handler, on))) = choices.borrow().get(i).cloned() else { return };
+            if !on.get_untracked() || !open.get_untracked() {
+                return;
+            }
+            if let Some(h) = handler {
+                (h.borrow_mut())();
+            }
+            open.set(false);
+        }
+    };
+    let row_radius = radius::inside(radius::LARGE, space::XS);
+    let [r, g, b, _] = theme.text;
+    let clear = [r, g, b, 0.0];
+    let lit = over(clear, theme.hover);
+    let mut nodes = Vec::with_capacity(items.len());
+    for (i, MenuItem(entry)) in items.into_iter().enumerate() {
+        let Entry::Item { label, icon: glyph, checked, enabled, on_select } = entry else {
+            nodes.push(column((separator(),)).padding_xy(0.0, space::XS).build(cx));
+            choices.borrow_mut().push(None);
+            continue;
+        };
+        let row = cx.ui.borrow_mut().new_box(
+            BoxStyle { radius: row_radius, ..BoxStyle::default() },
+            Style {
+                flex_direction: FlexDirection::Row,
+                min_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(36.0) },
+                padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(0.0), bottom: lp(0.0) },
+                gap: taffy::Size { width: lp(space::S), height: lp(0.0) },
+                align_items: AlignItems::CENTER,
+                ..Style::default()
+            },
+        );
+        let mut parts = Vec::new();
+        if let Some(glyph) = glyph {
+            parts.push(icon(glyph).size(16.0).color(theme.text_dim).build(cx));
+        }
+        let words = match label {
+            Prop::Const(s) => text(s),
+            Prop::Dyn(f) => text(move || f()),
+        };
+        parts.push(words.grow(1.0).build(cx));
+        parts.push(icon(Icon::Check).size(16.0).color(theme.accent).visible(checked_prop(checked)).build(cx));
+        let (hover, on) = (reactive::signal(false), reactive::signal(true));
+        {
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_children(row, &parts);
+            ui.set_hover_signal(row, hover);
+            ui.set_cursor(row, CursorShape::Pointer);
+            let choose = choose.clone();
+            ui.set_on_click(row, Rc::new(RefCell::new(move || choose(i))), Scope::current());
+        }
+        let ui = cx.ui.clone();
+        enabled.bind(move |e| {
+            let mut ui = ui.borrow_mut();
+            ui.set_enabled(row, e);
+            ui.set_opacity(row, if e { 1.0 } else { DISABLED });
+            on.set(e);
+        });
+        // The pointer lights what it is over; leaving, it puts out only its own light.
+        reactive::effect(move || {
+            if hover.get() {
+                highlight.set(Some(i));
+            } else if highlight.get_untracked() == Some(i) {
+                highlight.set(None);
+            }
+        });
+        let fill = motion::animated(Prop::Dyn(Rc::new(move || if highlight.get() == Some(i) && on.get() { lit } else { clear })), theme.motion.quick);
+        let ui = cx.ui.clone();
+        reactive::effect(move || ui.borrow_mut().set_background(row, Some(fill.get())));
+        choices.borrow_mut().push(Some((on_select, on)));
+        nodes.push(row);
+    }
+    // The keys: the list has the focus while the menu is open.
+    let focus = reactive::signal(false);
+    let keys = move |ev: &KeyEvent| {
+        let n = choices.borrow().len();
+        let can = |i: usize| choices.borrow().get(i).is_some_and(|c| c.as_ref().is_some_and(|(_, on)| on.get_untracked()));
+        let step = |from: Option<usize>, down: bool| -> Option<usize> {
+            let mut order: Vec<usize> = (0..n).collect();
+            if !down {
+                order.reverse();
+            }
+            let start = from.and_then(|f| order.iter().position(|&i| i == f)).map_or(0, |p| p + 1);
+            order[start..].iter().copied().find(|&i| can(i)).or(from)
+        };
+        let now = highlight.get_untracked();
+        match ev.key {
+            Key::Down => highlight.set(step(now, true)),
+            Key::Up => highlight.set(step(now, false)),
+            Key::Home => highlight.set(step(None, true)),
+            Key::End => highlight.set(step(None, false)),
+            Key::Enter | Key::Char(' ') => {
+                if let Some(i) = now {
+                    choose(i);
+                }
+            }
+            _ => return false,
+        }
+        true
+    };
+    let mut ui = cx.ui.borrow_mut();
+    ui.set_children(list, &nodes);
+    ui.set_focus_signal(list, focus);
+    ui.set_on_key(list, Rc::new(RefCell::new(keys)), Scope::current());
+    ui.set_focus(Some(list));
+    list
+}
+
+fn checked_prop(p: Prop<bool>) -> impl Fn() -> bool + 'static {
+    move || match &p {
+        Prop::Const(v) => *v,
+        Prop::Dyn(f) => f(),
+    }
+}
+
+// Selects.
+
+pub struct Select {
+    options: Vec<String>,
+    selected: Signal<usize>,
+    small: bool,
+    enabled: Prop<bool>,
+}
+
+/// One of `options` (`selected`, two-way, is its index), shown on a button with a chevron; a
+/// click opens the menu of options, the chosen one checked.
+pub fn select(options: impl IntoIterator<Item = impl Into<String>>, selected: Signal<usize>) -> Select {
+    Select { options: options.into_iter().map(Into::into).collect(), selected, small: false, enabled: Prop::Const(true) }
+}
+
+impl Select {
+    /// 28 px tall, with smaller text.
+    pub fn small(mut self) -> Select {
+        self.small = true;
+        self
+    }
+
+    pub fn enabled(mut self, on: impl IntoProp<bool>) -> Select {
+        self.enabled = on.into_prop();
+        self
+    }
+}
+
+impl View for Select {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let options = Rc::new(self.options);
+        let selected = self.selected;
+        let shown = options.clone();
+        let mut b = button(move || shown.get(selected.get()).cloned().unwrap_or_default()).icon_end(Icon::ChevronDown).enabled(self.enabled);
+        if self.small {
+            b = b.small();
+        }
+        let id = b.build(cx);
+        let open = reactive::signal(false);
+        cx.ui.borrow_mut().set_on_click(id, Rc::new(RefCell::new(move || open.update(|o| *o = !*o))), Scope::current());
+        let items = move || {
+            options.iter().enumerate().map(|(i, o)| item(o.clone()).checked(move || selected.get() == i).on_select(move || selected.set(i))).collect()
+        };
+        attach(cx, id, open, Rc::new(items));
+        id
+    }
+}

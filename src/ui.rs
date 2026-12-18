@@ -2583,6 +2583,14 @@ impl Ui {
         self.node(id).shown
     }
 
+    /// The first text node under `root` (itself included), in paint order, whose text is `text`.
+    pub fn find_text_in(&self, root: NodeId, text: &str) -> Option<NodeId> {
+        if matches!(&self.node(root).kind, Kind::Text(t) if t.text == text) {
+            return Some(root);
+        }
+        self.node(root).children.iter().find_map(|&c| self.find_text_in(c, text))
+    }
+
     /// The first text node, in paint order, whose text is `text`.
     pub fn find_text(&self, text: &str) -> Option<NodeId> {
         fn walk(ui: &Ui, id: NodeId, text: &str) -> Option<NodeId> {
