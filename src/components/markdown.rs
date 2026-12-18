@@ -65,7 +65,8 @@ struct Inline {
 impl Inline {
     fn styled(&self, s: Span) -> Span {
         let mut s = s;
-        if self.bold > 0 {
+        // A heading is bold through: built or updated in place, its spans are the same.
+        if self.bold > 0 || matches!(self.open, Some((Some(_), _))) {
             s = s.bold();
         }
         if self.italic > 0 {
@@ -100,7 +101,23 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
     // Inside a table (shown as its source), an image (dropped with its alt text) or raw HTML.
     let mut table: Option<Range<usize>> = None;
     let mut image = 0u32;
+    // Containers opened past `MAX_FRAMES` (quotes, lists, items nested that deep) aren't opened:
+    // what they hold goes in the deepest one, so drawing never recurses without end.
+    let mut skipped = 0u32;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match &event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) if skipped > 0 || frames.len() >= MAX_FRAMES => {
+                close_inline(&mut frames, &mut inline);
+                skipped += 1;
+                continue;
+            }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) if skipped > 0 => {
+                close_inline(&mut frames, &mut inline);
+                skipped -= 1;
+                continue;
+            }
+            _ => {}
+        }
         if let Some(t) = &mut table {
             if let Event::End(TagEnd::Table) = event {
                 let text = source[t.start..range.end].trim_end().to_owned();
@@ -236,6 +253,9 @@ pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
         _ => Vec::new(),
     }
 }
+
+/// How deep blocks nest at most (the root, then quotes, lists and items).
+const MAX_FRAMES: usize = 16;
 
 fn heading(level: HeadingLevel) -> u8 {
     match level {
@@ -462,15 +482,16 @@ fn build_block(cx: &mut Cx, block: &Md, look: &Look, leaves: &mut Vec<Leaf>) -> 
         Md::Para(spans) => text_block(cx, spans.clone(), look.size, look, leaves),
         Md::Heading(level, spans) => {
             let size = theme.type_scale.heading_step(look.size.size, *level as u16).unwrap_or(look.size);
-            let bold = spans.iter().cloned().map(Span::bold).collect();
-            text_block(cx, bold, size, look, leaves)
+            text_block(cx, spans.clone(), size, look, leaves)
         }
         Md::List { start, items } => {
+            let mut markers = Vec::new();
             let rows: Vec<NodeId> = items
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
-                    let marker = marker(cx, *start, i, item.task, look);
+                    let (marker, measured) = marker(cx, *start, i, item.task, look);
+                    markers.push((marker, measured));
                     let inner: Vec<NodeId> = item.blocks.iter().map(|b| build_block(cx, b, look, leaves)).collect();
                     let mut ui = cx.ui.borrow_mut();
                     let body = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, flex_grow: 1.0, gap: taffy::Size { width: lp(0.0), height: lp(space::S) }, ..Style::default() });
@@ -480,6 +501,17 @@ fn build_block(cx: &mut Cx, block: &Md, look: &Look, leaves: &mut Vec<Leaf>) -> 
                     row
                 })
                 .collect();
+            // Every marker column as wide as the widest marker and a gap, 24 at least: "2024." doesn't
+            // run into its item, and the items stay aligned.
+            let ui = cx.ui.clone();
+            reactive::effect(move || {
+                let widest = markers.iter().filter_map(|(_, m)| m.map(|m| m.get().0)).fold(0.0f32, f32::max);
+                let w = (((widest + space::S) / 4.0).ceil() * 4.0).max(MARKER);
+                let mut ui = ui.borrow_mut();
+                for &(column, _) in &markers {
+                    ui.update_style(column, |s| s.size.width = Dimension::length(w));
+                }
+            });
             let mut ui = cx.ui.borrow_mut();
             let list = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::XS) }, ..Style::default() });
             ui.set_children(list, &rows);
@@ -509,14 +541,16 @@ fn build_block(cx: &mut Cx, block: &Md, look: &Look, leaves: &mut Vec<Leaf>) -> 
     }
 }
 
-/// The marker column of a list item: a bullet, its number, or a task's box.
-fn marker(cx: &mut Cx, start: Option<u64>, i: usize, task: Option<bool>, look: &Look) -> NodeId {
+/// The marker column of a list item (a bullet, its number, or a task's box), and its text's
+/// measured size, if it has text.
+fn marker(cx: &mut Cx, start: Option<u64>, i: usize, task: Option<bool>, look: &Look) -> (NodeId, Option<Signal<(f32, f32)>>) {
     let theme = &look.theme;
     let line = look.size.line;
     let column = cx.ui.borrow_mut().new_box(
         BoxStyle::default(),
         Style { size: taffy::Size { width: Dimension::length(MARKER), height: Dimension::length(line) }, flex_shrink: 0.0, align_items: AlignItems::CENTER, ..Style::default() },
     );
+    let mut measured = None;
     let inner = match task {
         Some(done) => {
             let side = Dimension::length(16.0);
@@ -536,11 +570,15 @@ fn marker(cx: &mut Cx, start: Option<u64>, i: usize, task: Option<bool>, look: &
                 Some(n) => format!("{}.", n + i as u64),
                 None => "•".to_owned(),
             };
-            rich(vec![span(mark)]).size(look.size).color(theme.text_dim).build(cx)
+            let m = reactive::signal((0.0f32, 0.0f32));
+            measured = Some(m);
+            let id = rich(vec![span(mark)]).size(look.size).color(theme.text_dim).build(cx);
+            cx.ui.borrow_mut().set_measure(id, m);
+            id
         }
     };
     cx.ui.borrow_mut().set_children(column, &[inner]);
-    column
+    (column, measured)
 }
 
 /// How wide a list's marker column is.
@@ -586,7 +624,7 @@ mod tests {
     #[test]
     fn headings_lists_and_quotes_nest() {
         let blocks = md("# Title\n\n> quoted\n>\n> - in a list\n");
-        assert_eq!(blocks[0], Md::Heading(1, vec![span("Title")]));
+        assert_eq!(blocks[0], Md::Heading(1, vec![span("Title").bold()]), "bold through");
         let Md::Quote(inner) = &blocks[1] else { panic!("{blocks:?}") };
         assert_eq!(inner[0], para(vec![span("quoted")]));
         assert_eq!(inner[1], Md::List { start: None, items: vec![MdItem { task: None, blocks: vec![para(vec![span("in a list")])] }] });
@@ -642,11 +680,13 @@ mod tests {
         }
         let deep = "> ".repeat(50) + "deep";
         let mut blocks = md(&deep);
-        for _ in 0..50 {
-            let Some(Md::Quote(inner)) = blocks.pop() else { panic!("50 quotes deep") };
-            blocks = inner;
+        let mut depth = 0;
+        while let [Md::Quote(inner)] = blocks.as_slice() {
+            blocks = inner.clone();
+            depth += 1;
         }
-        assert_eq!(blocks, vec![para(vec![span("deep")])]);
+        assert_eq!(depth, MAX_FRAMES - 1, "nested no deeper than that");
+        assert_eq!(blocks, vec![para(vec![span("deep")])], "what was deeper goes in the deepest");
         assert_eq!(md("```rust\nfn unfinished("), vec![Md::Code { lang: "rust".into(), text: "fn unfinished(".into() }]);
     }
 }

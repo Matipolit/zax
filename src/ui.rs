@@ -1197,7 +1197,6 @@ impl Ui {
         }
     }
 
-    /// Turns an icon clockwise by `degrees` about its centre, within its box: a paint change.
     /// Whether it is a text.
     pub fn is_text(&self, id: NodeId) -> bool {
         matches!(self.node(id).kind, Kind::Text(_))
@@ -1211,6 +1210,7 @@ impl Ui {
         }
     }
 
+    /// Turns an icon clockwise by `degrees` about its centre, within its box: a paint change.
     pub fn set_rotation(&mut self, id: NodeId, degrees: f32) {
         let r = degrees.to_radians();
         if let Kind::Icon(i) = &self.node(id).kind
@@ -1656,7 +1656,9 @@ impl Ui {
         match painted {
             // New text where the old was: only from its first changed glyph on (text appended to
             // a paragraph damages its last lines, not all of them).
-            Some(painted) if same_place && !bars_moved => self.damage_text_change(id, &old, &new, &painted),
+            // Not with line tints: a reflow moves them while their glyphs may stay, so the whole
+            // text is repainted.
+            Some(painted) if same_place && !bars_moved && !matches!(&self.node(id).kind, Kind::Text(t) if !t.tints.is_empty()) => self.damage_text_change(id, &old, &new, &painted),
             _ if content || moved || bars_moved || !was_placed => {
                 self.damage_in(old.surface, old_own);
                 if self.node(id).shown {
@@ -2145,10 +2147,12 @@ impl Ui {
                     // One paragraph (most texts): the scissor test per quad is enough.
                     let single = block.paras.len() == 1;
                     for tint in &t.tints {
-                        let (Some(first), Some(last)) = (block.paras.get(tint.first), block.paras.get((tint.first + tint.count).saturating_sub(1))) else { continue };
-                        if tint.count == 0 {
+                        // Lines past the end are left out: the run goes to the last line.
+                        let n = block.paras.len();
+                        if tint.count == 0 || tint.first >= n {
                             continue;
                         }
+                        let (first, last) = (&block.paras[tint.first], &block.paras[tint.first.saturating_add(tint.count).min(n) - 1]);
                         let y0 = oy + (first.y * zoom).round() as i32;
                         let y1 = oy + ((last.y + last.size.1) * zoom).round() as i32;
                         push(out, Instance::quad(Rect { y0, y1, ..r }, tint.color, 0.0, 0.0));

@@ -1556,3 +1556,97 @@ fn the_copy_buttons_icons_sit_in_it() {
         assert!(b.x >= button.x && b.x + b.w <= button.x + button.w && b.y >= button.y && b.y + b.h <= button.y + button.h, "{b:?} in {button:?}");
     }
 }
+
+// Step 4 final review: findings, each first as a failing test.
+
+#[test]
+fn streaming_into_a_heading_keeps_it_bold_and_shapes_it_alone() {
+    let (mut d, source, _) = md_driver("# Titl\n\nbody");
+    let id = node(&d, "Titl");
+    let shaped = d.ui.borrow().text.shaped;
+    source.set("# Title\n\nbody".into());
+    d.update();
+    assert_eq!(node(&d, "Title"), id, "the same node");
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 1, "the heading alone shaped");
+    let (fresh, _, _) = md_driver("# Title\n\nbody");
+    let end = |d: &Driver, id: NodeId| d.ui.borrow().position_of(id, 5).unwrap().x - d.ui.borrow().bounds(id).x;
+    assert_eq!(end(&d, id), end(&fresh, node(&fresh, "Title")), "as wide as a heading built bold");
+    let heading = Theme::default().type_scale.heading;
+    let regular = button_driver(move |_| crate::AnyView::new(rich(vec![span("Title")]).size(heading)));
+    assert!(end(&d, id) > end(&regular, node(&regular, "Title")) + 1.0, "bold: wider than the same in regular weight");
+    let shaped = d.ui.borrow().text.shaped;
+    source.set("# Title\n\nbody more".into());
+    d.update();
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 1, "the body alone shaped: the heading's spans are the same");
+}
+
+#[test]
+fn streaming_into_a_list_item_or_a_fence_shapes_it_alone() {
+    for (before, after, text) in [("- a\n- b", "- a\n- bc", "bc"), ("```\nfn x(\n", "```\nfn x() {\n", "fn x() {")] {
+        let (mut d, source, _) = md_driver(before);
+        let count = d.ui.borrow().node_count();
+        let shaped = d.ui.borrow().text.shaped;
+        source.set(after.into());
+        d.update();
+        assert!(d.ui.borrow().find_text(text).is_some());
+        assert_eq!(d.ui.borrow().node_count(), count, "{after:?}: nothing built");
+        assert_eq!(d.ui.borrow().text.shaped - shaped, 1, "{after:?}: one text shaped");
+    }
+}
+
+#[test]
+fn deeply_nested_markdown_is_drawn_without_overflowing_the_stack() {
+    for source in ["- ".repeat(1000) + "deep", "> ".repeat(5000) + "deep"] {
+        let (d, _, _) = md_driver(&source);
+        assert!(d.ui.borrow().find_text("deep").is_some());
+    }
+}
+
+#[test]
+fn a_wide_list_number_doesnt_overlap_its_item() {
+    let (d, _, _) = md_driver("2024. was a year\n2025. is another");
+    let item = d.ui.borrow().bounds(node(&d, "was a year"));
+    let number = d.ui.borrow().bounds(node(&d, "2024."));
+    assert!(number.x + number.w + 4.0 <= item.x, "{number:?} then {item:?}");
+    let other = d.ui.borrow().bounds(node(&d, "is another"));
+    assert_eq!(other.x, item.x, "items aligned");
+}
+
+#[test]
+fn a_tint_moved_by_a_reflow_is_repainted() {
+    let mut sig = None;
+    let mut d = button_driver(|cx| {
+        let s = cx.signal("a\nb\nc".to_owned());
+        sig = Some(s);
+        crate::AnyView::new(text(move || s.get()).width(300.0))
+    });
+    let id = node(&d, "a\nb\nc");
+    d.ui.borrow_mut().set_line_tints(id, vec![LineTint { first: 1, count: 1, color: RED }]);
+    damage(&mut d);
+    let tint = |d: &Driver| instances(d, d.ui.borrow().extent(id)).into_iter().find(|i| i.color == RED).map(|i| i.rect).unwrap();
+    let [x0, y0, x1, y1] = tint(&d);
+    let old = crate::Rect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 };
+    sig.unwrap().set(format!("{} \nb\nc", "wrapping words ".repeat(6)));
+    let region = damage(&mut d);
+    let [x0, y0, x1, y1] = tint(&d);
+    let new = crate::Rect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 };
+    assert_ne!(old, new, "the tint moved");
+    for r in [old, new] {
+        let covered: i64 = region.rects().iter().map(|d| d.intersect(&r)).map(|i| i64::from(i.width().max(0)) * i64::from(i.height().max(0))).sum();
+        assert_eq!(covered, i64::from(r.width()) * i64::from(r.height()), "{r:?} repainted: {:?}", region.rects());
+    }
+}
+
+#[test]
+fn a_tint_past_the_end_covers_to_the_end() {
+    let (mut d, id) = tinted_driver();
+    d.ui.borrow_mut().set_line_tints(id, vec![LineTint { first: 2, count: 5, color: RED }, LineTint { first: 1, count: usize::MAX, color: BLUE }]);
+    d.update();
+    let quads = instances(&d, d.ui.borrow().extent(id));
+    let b = d.ui.borrow().bounds(id);
+    let red = quads.iter().find(|i| i.color == RED).expect("lines 2 to the end");
+    assert_eq!(red.rect[3], b.y + b.h);
+    let blue = quads.iter().find(|i| i.color == BLUE).expect("to the end, no overflow");
+    let second = d.ui.borrow().position_of(id, 6).unwrap();
+    assert_eq!((blue.rect[1], blue.rect[3]), (second.y, b.y + b.h));
+}
