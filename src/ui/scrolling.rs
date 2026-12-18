@@ -237,7 +237,9 @@ impl Ui {
         layout.overflow = taffy::Point { x: overflow(axes.x), y: overflow(axes.y) };
         layout.flex_direction = taffy::FlexDirection::Column;
         if axes.x {
-            // Its content keeps its own width instead of stretching to the area's.
+            // Its content keeps its own width, as wide as it needs to be: along a row it takes its
+            // max-content width (a column would fit it to the area's, wrapping its text).
+            layout.flex_direction = taffy::FlexDirection::Row;
             layout.align_items = taffy::AlignItems::START;
         }
         let id = self.insert(super::Kind::Box, layout);

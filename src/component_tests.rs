@@ -2314,3 +2314,16 @@ fn the_highlight_stays_on_its_row_when_rows_above_it_come_near_with_other_height
     assert_ne!(before, after, "it scrolled");
     assert_eq!(quad, Some(after), "the highlight is still on its row");
 }
+
+#[test]
+fn a_long_line_with_spaces_scrolls_sideways_too() {
+    let long = "word ".repeat(100).trim_end().to_owned();
+    let l = long.clone();
+    let d = code_driver(move || code_block(l));
+    let t = d.ui.borrow().bounds(node(&d, &long));
+    assert!(t.w > 400.0 && t.h < 30.0, "one line, not wrapped at its spaces: {t:?}");
+    let source = format!("```\n{long}\n```");
+    let (d, _, _) = md_driver(&source);
+    let t = d.ui.borrow().bounds(node(&d, &long));
+    assert!(t.h < 30.0, "in Markdown too: {t:?}");
+}
