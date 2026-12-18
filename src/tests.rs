@@ -887,6 +887,24 @@ fn a_view_placed_absolutely_is_placed_in_its_parent() {
 }
 
 #[test]
+fn a_scroll_control_asked_as_its_area_is_built_scrolls_once_it_is_laid_out() {
+    let mut control = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let c = crate::ScrollControl::new();
+        control = Some(c.clone());
+        let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let area = scroll(text(long)).control(c.clone()).grow(1.0);
+        // Asked before it is laid out.
+        c.to_y(1000.0);
+        area
+    });
+    damage(&mut d);
+    let ui = d.ui.borrow();
+    let t = ui.find_text(&(0..200).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+    assert!((ui.bounds(t).y + 1000.0).abs() < 1.0, "scrolled 1000 down: {:?}", ui.bounds(t));
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);

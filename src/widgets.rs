@@ -66,12 +66,14 @@ pub struct Scroll<V> {
 pub struct ScrollControl {
     area: Rc<RefCell<Option<(NodeId, std::rc::Weak<RefCell<crate::ui::Ui>>)>>>,
     near_end: Signal<bool>,
+    /// Where to show from, asked before the area was built.
+    pending_y: Rc<std::cell::Cell<Option<f32>>>,
 }
 
 impl ScrollControl {
     /// One for a scroll area not built yet; its signal is owned by the current scope.
     pub fn new() -> ScrollControl {
-        ScrollControl { area: Rc::default(), near_end: reactive::signal(true) }
+        ScrollControl { area: Rc::default(), near_end: reactive::signal(true), pending_y: Rc::default() }
     }
 
     fn with(&self, f: impl FnOnce(&mut crate::ui::Ui, NodeId) -> bool) -> bool {
@@ -95,8 +97,12 @@ impl ScrollControl {
     }
 
     /// Jumps so that its content's `y` (logical, from the content's top) is at the top of what
-    /// shows.
+    /// shows. Asked before the area is built or laid out, it goes there once it is.
     pub fn to_y(&self, y: f32) -> bool {
+        if self.area.borrow().is_none() {
+            self.pending_y.set(Some(y));
+            return false;
+        }
         self.with(|ui, id| ui.scroll_to_y(id, y))
     }
 }
@@ -154,6 +160,9 @@ impl<V: View> View for Scroll<V> {
         if let Some(control) = self.control {
             *control.area.borrow_mut() = Some((id, Rc::downgrade(&cx.ui)));
             cx.ui.borrow_mut().set_near_end_signal(id, control.near_end);
+            if let Some(y) = control.pending_y.take() {
+                cx.ui.borrow_mut().scroll_to_y(id, y);
+            }
         }
         id
     }

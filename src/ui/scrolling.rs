@@ -73,8 +73,10 @@ pub(super) struct ScrollState {
     pub(super) shown: (f32, f32),
     /// Told whether it is within half its height of its end (`ScrollControl::near_end`).
     pub(super) near_end: Option<crate::reactive::Signal<bool>>,
-    /// Its own height, from the last layout pass.
+    /// Its own height, from the last layout pass; 0 until it was laid out.
     viewport: f32,
+    /// Where its content was asked to show from before it was laid out (`scroll_to_y`).
+    pending_y: Option<f32>,
 }
 
 impl ScrollState {
@@ -116,6 +118,12 @@ impl ScrollState {
             s.jump(to_end);
         }
         self.viewport = size.1;
+        if let Some(y) = self.pending_y.take() {
+            let s = self.scroller_mut(Axis::Y);
+            let d = y.clamp(0.0, s.max().max(0.0)) - s.position();
+            s.jump(d);
+            self.update_pinned();
+        }
         self.tell_near_end();
     }
 
@@ -289,9 +297,14 @@ impl Ui {
     }
 
     /// Jumps so that its content's `y` (logical, from the content's top) is at the top of what
-    /// shows, as far as the content goes.
+    /// shows, as far as the content goes. Asked before it was laid out, it goes there once it is.
     pub fn scroll_to_y(&mut self, id: NodeId, y: f32) -> bool {
-        let Some(state) = self.state(id) else { return false };
+        let Some(state) = self.state_mut(id) else { return false };
+        if state.viewport <= 0.0 {
+            state.pending_y = Some(y);
+            self.mark_dirty(id);
+            return false;
+        }
         let s = state.scroller(Axis::Y);
         let d = y.clamp(0.0, s.max().max(0.0)) - s.position();
         self.scroll_axis_by(id, Axis::Y, d)
