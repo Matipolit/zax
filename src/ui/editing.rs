@@ -180,6 +180,7 @@ impl Ui {
     /// The pointer moved with a press on an editable text held: the selection follows it.
     pub(super) fn edit_drag(&mut self, x: f32, y: f32) -> bool {
         let Some(id) = self.pressed.filter(|&p| self.edit_state(p).is_some_and(|e| e.dragging)) else { return false };
+        self.edge_scroll_at(id, x, y);
         if self.group_of(id).is_some() && self.group_drag(x, y) {
             return true;
         }
@@ -202,6 +203,7 @@ impl Ui {
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = false;
         }
+        self.edge = None;
     }
 
     /// A key, for the focused text if it is selectable or editable. Returns whether it used it.

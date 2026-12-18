@@ -431,7 +431,7 @@ impl Ui {
 
     /// Whether any scroll area moves on its own: frames are wanted until none does.
     pub fn animating(&self) -> bool {
-        !self.animating.is_empty()
+        !self.animating.is_empty() || self.edge_scrolling()
     }
 
     /// Moves what animates to where it is at `now`; those that come to rest stop asking.
@@ -450,6 +450,7 @@ impl Ui {
             }
             self.track(id);
         }
+        self.tick_edge(now);
     }
 
     pub(super) fn forget_scroll_area(&mut self, id: NodeId) {
@@ -588,6 +589,82 @@ impl Ui {
             && let Some((id, axis)) = self.bar_hover.take()
         {
             self.set_bar_hot(id, axis, false);
+        }
+    }
+}
+
+/// A selection being dragged past its scroll area's top or bottom: the area scrolls toward the
+/// pointer, faster the further out (half the distance a frame, 40 px at most, as Kapelle's),
+/// and the selection follows. It wants frames only while the area can move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EdgeScroll {
+    area: NodeId,
+    /// The pointer, logical, in the window; and how far past the area's edge (negative: above).
+    pointer: (f32, f32),
+    out: f32,
+    last: Option<Instant>,
+    /// The area can't move further that way: nothing to wait for until the pointer moves.
+    stalled: bool,
+}
+
+/// At most this far a frame (of 16 ms), logical pixels.
+const EDGE_STEP: f32 = 40.0;
+
+impl Ui {
+    /// The nearest scroll area around `id` that scrolls vertically, and what of it shows.
+    fn vertical_area(&self, id: NodeId) -> Option<(NodeId, LRect)> {
+        let mut at = self.node(id).parent;
+        while let Some(a) = at {
+            let n = self.node(a);
+            if n.scroll.as_deref().is_some_and(|s| s.axes.y) {
+                let p = self.placed_of(a)?;
+                let shows = p.reach.map_or(p.bounds, |r| p.bounds.intersect(&r));
+                return Some((a, shows));
+            }
+            at = n.parent;
+        }
+        None
+    }
+
+    /// The pointer is at `x`, `y` with a selection in `id` held: past its area's top or bottom,
+    /// the area is to scroll; inside, it stops.
+    pub(super) fn edge_scroll_at(&mut self, id: NodeId, x: f32, y: f32) {
+        let Some((area, shows)) = self.vertical_area(id) else {
+            self.edge = None;
+            return;
+        };
+        let out = if y < shows.y { y - shows.y } else if y > shows.y + shows.h { y - (shows.y + shows.h) } else { 0.0 };
+        if out == 0.0 {
+            self.edge = None;
+            return;
+        }
+        let last = self.edge.filter(|e| e.area == area).and_then(|e| e.last);
+        self.edge = Some(EdgeScroll { area, pointer: (x, y), out, last, stalled: false });
+    }
+
+    /// Whether a held selection is scrolling its area.
+    pub(super) fn edge_scrolling(&self) -> bool {
+        self.edge.is_some_and(|e| !e.stalled)
+    }
+
+    /// The area under a held selection moves on by `now`, and the selection follows the pointer
+    /// over what came into view.
+    pub(super) fn tick_edge(&mut self, now: Instant) {
+        let Some(e) = self.edge.filter(|e| !e.stalled) else { return };
+        if !self.is_alive(e.area) {
+            self.edge = None;
+            return;
+        }
+        let ms = e.last.map_or(16.0, |l| now.saturating_duration_since(l).as_secs_f32() * 1000.0).min(100.0);
+        let step = (e.out / 2.0).clamp(-EDGE_STEP, EDGE_STEP) * ms / 16.0;
+        let moved = self.scroll_axis_by(e.area, Axis::Y, step);
+        if let Some(edge) = self.edge.as_mut() {
+            edge.last = Some(now);
+            edge.stalled = !moved;
+        }
+        if moved {
+            let (x, y) = e.pointer;
+            self.edit_drag(x, y);
         }
     }
 }

@@ -415,6 +415,8 @@ pub struct Ui {
     /// was drawn.
     group: Option<Box<groups::GroupSel>>,
     group_dirty: bool,
+    /// A held selection scrolling its area (`scrolling.rs`).
+    edge: Option<scrolling::EdgeScroll>,
 }
 
 impl Ui {
@@ -469,6 +471,7 @@ impl Ui {
             bands_dirty: false,
             group: None,
             group_dirty: false,
+            edge: None,
         };
         ui.size_window();
         ui

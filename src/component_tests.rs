@@ -1946,3 +1946,56 @@ fn a_group_inside_a_group_keeps_its_texts() {
     press_key(&mut d, KeyEvent::typed("c").ctrl());
     assert_eq!(d.take_copy().as_deref(), Some("first paragraph\n\nand the"));
 }
+
+// Scrolling while selecting.
+
+#[test]
+fn a_selection_held_below_its_scroll_area_scrolls_it_and_reaches_further() {
+    let (mut d, _) = group_rows(500);
+    let area = d.ui.borrow().root().unwrap();
+    let from = at_byte(&d, &row_text(0), 2);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, 340.0);
+    d.update();
+    assert!(d.animating(), "held 40 below the edge, it wants frames");
+    let start = std::time::Instant::now();
+    for i in 1..=30 {
+        d.animate(start + Duration::from_millis(16 * i));
+        d.update();
+    }
+    let offset = d.ui.borrow().scroll_offset(area);
+    // 40 out: 20 px a frame, about 30 frames.
+    assert!((560.0..=640.0).contains(&offset), "{offset}");
+    let reached = (0..500).filter(|&i| selection(&d, &row_text(i)).is_some_and(|r| !r.is_empty())).count();
+    assert!(reached > 15, "the selection follows the rows coming up: {reached}");
+    // Back inside, it stops.
+    d.pointer_move(from.0, 150.0);
+    d.update();
+    assert!(!d.animating());
+    d.release();
+}
+
+#[test]
+fn a_selection_held_past_an_area_that_cant_move_wants_no_frames() {
+    let (mut d, _) = group_rows(500);
+    let from = at_byte(&d, &row_text(0), 2);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, -30.0);
+    d.update();
+    let start = std::time::Instant::now();
+    d.animate(start + Duration::from_millis(16));
+    d.update();
+    assert!(!d.animating(), "at its top already: nothing to wait for");
+    d.release();
+    // Let go below the edge, nothing more moves.
+    let (mut d, _) = group_rows(500);
+    d.pointer_move(from.0, from.1);
+    d.press();
+    d.pointer_move(from.0, 340.0);
+    d.update();
+    d.release();
+    d.update();
+    assert!(!d.animating());
+}
