@@ -630,34 +630,6 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         if std::mem::take(&mut win.state.close) && driver.close_requested() {
             break;
         }
-        let mut quit = false;
-        for request in driver.take_window_requests() {
-            match request {
-                crate::ui::WindowRequest::Quit => quit = true,
-                crate::ui::WindowRequest::Hide if mapped => {
-                    win.unmap();
-                    mapped = false;
-                    window_shown = false;
-                }
-                crate::ui::WindowRequest::Hide => {}
-                crate::ui::WindowRequest::Show(token) => {
-                    if !mapped {
-                        win.remap()?;
-                        mapped = true;
-                        // What the images hold was the compositor's while unmapped: all of it
-                        // is drawn again.
-                        main.history.reset(main.target.image_count());
-                        driver.ui.borrow_mut().damage_all();
-                    }
-                    if token.is_some() {
-                        activate_with = token;
-                    }
-                }
-            }
-        }
-        if quit {
-            break;
-        }
         // Entering, the pointer took the default shape.
         if std::mem::take(&mut win.state.cursor_reset) {
             last_cursor = Some(CursorShape::Default);
@@ -714,6 +686,36 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         }
 
         driver.update();
+        // What handlers asked of the window, in this turn (a timer's, a click's, another
+        // thread's): done before drawing, and before the loop sleeps.
+        let mut quit = false;
+        for request in driver.take_window_requests() {
+            match request {
+                crate::ui::WindowRequest::Quit => quit = true,
+                crate::ui::WindowRequest::Hide if mapped => {
+                    win.unmap();
+                    mapped = false;
+                    window_shown = false;
+                }
+                crate::ui::WindowRequest::Hide => {}
+                crate::ui::WindowRequest::Show(token) => {
+                    if !mapped {
+                        win.remap()?;
+                        mapped = true;
+                        // What the images hold was the compositor's while unmapped: all of it
+                        // is drawn again.
+                        main.history.reset(main.target.image_count());
+                        driver.ui.borrow_mut().damage_all();
+                    }
+                    if token.is_some() {
+                        activate_with = token;
+                    }
+                }
+            }
+        }
+        if quit {
+            break;
+        }
         if lint {
             for line in driver.design_lint() {
                 if linted.insert(line.clone()) {
