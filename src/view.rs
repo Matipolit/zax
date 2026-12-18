@@ -56,6 +56,11 @@ impl Cx {
         self.ui.borrow_mut().add_window_key(Rc::new(RefCell::new(f)), Scope::current());
     }
 
+    /// The clipboard, for handlers: `clipboard.copy(text)` puts text on it.
+    pub fn clipboard(&self) -> Clipboard {
+        Clipboard(self.ui.clone())
+    }
+
     /// Whether the window has the keyboard: a caret blinks only while it does.
     pub fn window_active(&self) -> Signal<bool> {
         let active = self.ui.borrow().window_active();
@@ -66,6 +71,17 @@ impl Cx {
     /// `motion::animated`.
     pub fn animated<T: Animatable>(&self, target: impl IntoProp<T>, transition: Transition) -> Signal<T> {
         motion::animated(target.into_prop(), transition)
+    }
+}
+
+/// The clipboard, from a handler (see `Cx::clipboard`).
+#[derive(Clone)]
+pub struct Clipboard(Rc<RefCell<Ui>>);
+
+impl Clipboard {
+    /// Puts `text` on the clipboard, as a copy.
+    pub fn copy(&self, text: impl Into<String>) {
+        self.0.borrow_mut().request_copy(text.into());
     }
 }
 

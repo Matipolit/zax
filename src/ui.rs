@@ -118,6 +118,17 @@ struct TextNode {
     want_ghosts: bool,
     /// Set when it can be selected (and edited).
     edit: Option<Box<EditState>>,
+    /// Runs of lines drawn tinted behind the glyphs, across its whole box.
+    tints: Vec<LineTint>,
+}
+
+/// A run of a text's lines (its `\n`-separated lines, counted from 0) tinted behind its glyphs,
+/// across the text's whole box: a diff's added and removed lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineTint {
+    pub first: usize,
+    pub count: usize,
+    pub color: Color,
 }
 
 /// A text's paragraphs as they are on screen, waiting for a new text's layout.
@@ -698,13 +709,13 @@ impl Ui {
 
     /// Text set as `style` says.
     pub fn new_styled_text(&mut self, text: &str, style: TextStyle) -> NodeId {
-        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new() })), Style::default())
     }
 
     /// Text made of `spans`, each styled its own way over `style`.
     pub fn new_rich(&mut self, spans: &[Span], style: TextStyle) -> NodeId {
         let (text, spans) = join_spans(spans);
-        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new() })), Style::default())
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
@@ -1008,7 +1019,8 @@ impl Ui {
         let scale = self.scale;
         let r = p.local.snap(scale);
         let d = &n.decor;
-        let mut e = if d.background.is_some() || d.border > 0.0 || d.stripe.is_some() || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
+        let tinted = matches!(&n.kind, Kind::Text(t) if !t.tints.is_empty());
+        let mut e = if d.background.is_some() || d.border > 0.0 || d.stripe.is_some() || tinted || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
         if let Some(s) = &d.shadow {
             e = e.union(&shadow_quad(p.local, s, d.radius, scale, p.zoom).bounds());
         }
@@ -1110,6 +1122,22 @@ impl Ui {
                 decor.border_color = color;
             });
         }
+    }
+
+    /// Runs of a text's lines tinted behind its glyphs (see `LineTint`).
+    pub fn set_line_tints(&mut self, id: NodeId, tints: Vec<LineTint>) {
+        if matches!(&self.node(id).kind, Kind::Text(t) if t.tints != tints) {
+            self.repaint(id, |ui| {
+                if let Kind::Text(t) = &mut ui.node_mut(id).kind {
+                    t.tints = tints;
+                }
+            });
+        }
+    }
+
+    /// Text for the clipboard, as a copy from a view's handler.
+    pub fn request_copy(&mut self, text: String) {
+        self.copy_request = Some(text);
     }
 
     /// A radius per corner (top-left, top-right, bottom-right, bottom-left), or none: `radius`.
@@ -2103,6 +2131,15 @@ impl Ui {
                     };
                     // One paragraph (most texts): the scissor test per quad is enough.
                     let single = block.paras.len() == 1;
+                    for tint in &t.tints {
+                        let (Some(first), Some(last)) = (block.paras.get(tint.first), block.paras.get((tint.first + tint.count).saturating_sub(1))) else { continue };
+                        if tint.count == 0 {
+                            continue;
+                        }
+                        let y0 = oy + (first.y * zoom).round() as i32;
+                        let y1 = oy + ((last.y + last.size.1) * zoom).round() as i32;
+                        push(out, Instance::quad(Rect { y0, y1, ..r }, tint.color, 0.0, 0.0));
+                    }
                     for para in block.paras.iter().filter(|para| single || shows(para)) {
                         for q in &para.decor {
                             push(out, place(q, para.y as i32));

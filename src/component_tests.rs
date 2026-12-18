@@ -1158,3 +1158,52 @@ fn a_stripes_colour_change_repaints_only_the_box() {
     assert!(!region.is_empty() && region.rects().iter().all(|r| own.intersect(r) == *r), "{:?} in {own:?}", region.rects());
     assert!(!touches(&region, after));
 }
+
+// Step 4: a clipboard for handlers, line tints.
+
+use crate::LineTint;
+
+#[test]
+fn a_clipboard_handle_copies_from_a_click() {
+    let mut d = button_driver(|cx| {
+        let clip = cx.clipboard();
+        crate::AnyView::new(button("Copy it").on_click(move || clip.copy("hello")))
+    });
+    click(&mut d, "Copy it");
+    assert_eq!(d.take_copy().as_deref(), Some("hello"));
+}
+
+const LINES: &str = "first\nsecond\nthird\nfourth";
+
+fn tinted_driver() -> (Driver, NodeId) {
+    let d = button_driver(|_| crate::AnyView::new(text(LINES).width(200.0)));
+    let id = node(&d, LINES);
+    (d, id)
+}
+
+#[test]
+fn line_tints_cover_their_lines_across_the_whole_width() {
+    let (mut d, id) = tinted_driver();
+    d.ui.borrow_mut().set_line_tints(id, vec![LineTint { first: 1, count: 2, color: RED }]);
+    d.update();
+    let b = d.ui.borrow().bounds(id);
+    let second = d.ui.borrow().position_of(id, 7).unwrap();
+    let third = d.ui.borrow().position_of(id, 14).unwrap();
+    let quads: Vec<_> = instances(&d, d.ui.borrow().extent(id)).into_iter().filter(|i| i.color == RED).collect();
+    assert_eq!(quads.len(), 1, "one quad for the run");
+    let [x0, y0, x1, y1] = quads[0].rect;
+    assert_eq!((x0, x1), (b.x, b.x + b.w), "the text's whole width");
+    assert_eq!((y0, y1), (second.y, third.y + third.h), "from the second line's top to the third's bottom");
+}
+
+#[test]
+fn changing_line_tints_repaints_only_the_text() {
+    let mut d = button_driver(|_| crate::AnyView::new(column((text(LINES).width(200.0), text("after"))).gap(8.0)));
+    let id = node(&d, LINES);
+    damage(&mut d);
+    d.ui.borrow_mut().set_line_tints(id, vec![LineTint { first: 0, count: 1, color: RED }]);
+    let region = damage(&mut d);
+    let own = d.ui.borrow().extent(id);
+    assert!(!region.is_empty() && region.rects().iter().all(|r| own.intersect(r) == *r));
+    assert!(!touches(&region, extent(&d, "after")));
+}
