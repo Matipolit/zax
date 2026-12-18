@@ -1419,3 +1419,113 @@ fn spans_ending_in_a_newline_dont_show_it() {
     let d = code_driver(|| code_block("a\nb\n").spans(vec![crate::span("a\n"), crate::span("b\n").color(RED)]));
     assert!(d.ui.borrow().find_text("a\nb").is_some());
 }
+
+// Step 4: markdown, drawn.
+
+use crate::components::markdown;
+
+const DOC: &str = "# Title\n\npara one with [a link](https://x.org)\n\n- a\n- b\n\n> quoted\n\n---\n\n```rust\nfn x() {}\n```\n";
+
+/// A markdown view of a signal's source, and the links clicked.
+fn md_driver(source: &str) -> (Driver, Signal<String>, Log) {
+    let log: Log = Default::default();
+    let l = log.clone();
+    let mut sig = None;
+    let src = source.to_owned();
+    let d = button_driver(|cx| {
+        let s = cx.signal(src);
+        sig = Some(s);
+        crate::AnyView::new(markdown(s).on_link(move |t| l.borrow_mut().push(t.to_owned())).width(500.0))
+    });
+    (d, sig.unwrap(), log)
+}
+
+fn count_texts(d: &Driver, id: NodeId) -> usize {
+    usize::from(d.ui.borrow().is_text(id)) + d.ui.borrow().children(id).iter().map(|&c| count_texts(d, c)).sum::<usize>()
+}
+
+#[test]
+fn markdown_draws_a_text_per_paragraph_and_item() {
+    let (d, _, _) = md_driver("# Title\n\npara one\n\n- a\n- b\n\n> quoted\n");
+    for t in ["Title", "para one", "a", "b", "quoted"] {
+        assert!(d.ui.borrow().find_text(t).is_some(), "{t}");
+    }
+    let root = d.ui.borrow().root().unwrap();
+    assert_eq!(count_texts(&d, root), 7, "five texts and two bullets, nothing per span");
+}
+
+#[test]
+fn headings_take_the_type_scales_steps() {
+    let (d, _, _) = md_driver("# Title\n\nbody");
+    let t = Theme::default();
+    assert_eq!(d.ui.borrow().bounds(node(&d, "Title")).h, t.type_scale.heading.line);
+    assert_eq!(d.ui.borrow().bounds(node(&d, "body")).h, t.type_scale.body.line);
+}
+
+#[test]
+fn a_quote_has_a_stripe() {
+    let (d, _, _) = md_driver("> quoted");
+    let quote = parent_of(&d, "quoted");
+    let faint = Theme::default().text_faint;
+    assert!(instances(&d, d.ui.borrow().extent(quote)).iter().any(|i| i.color == faint && i.rect[2] - i.rect[0] == 3.0));
+}
+
+#[test]
+fn a_fence_is_a_code_block() {
+    let (d, _, _) = md_driver("```rust\nfn x() {}\n```\n");
+    assert!(d.ui.borrow().find_text("rust").is_some() && d.ui.borrow().find_text("fn x() {}").is_some());
+}
+
+#[test]
+fn links_call_on_link() {
+    let (mut d, _, log) = md_driver("see [a link](https://x.org)");
+    let id = node(&d, "see a link");
+    let l = d.ui.borrow().link_bounds(id)[0];
+    d.pointer_move(l.x + l.w / 2.0, l.y + l.h / 2.0);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(*log.borrow(), ["https://x.org"]);
+}
+
+#[test]
+fn streaming_into_the_last_paragraph_shapes_it_alone() {
+    let (mut d, source, _) = md_driver("first\n\nsecond");
+    let (first, second) = (node(&d, "first"), node(&d, "second"));
+    let shaped = d.ui.borrow().text.shaped;
+    source.set("first\n\nsecond and more".into());
+    d.update();
+    assert_eq!(node(&d, "first"), first, "kept");
+    assert_eq!(node(&d, "second and more"), second, "the same node, its text set");
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 1, "one paragraph shaped");
+}
+
+#[test]
+fn a_new_paragraph_rebuilds_and_frees_the_old_nodes() {
+    let (mut d, source, _) = md_driver(DOC);
+    let before = d.ui.borrow().node_count();
+    source.set(format!("{DOC}\nanother paragraph\n"));
+    d.update();
+    assert!(d.ui.borrow().find_text("another paragraph").is_some());
+    source.set(DOC.into());
+    d.update();
+    assert_eq!(d.ui.borrow().node_count(), before, "nothing left behind");
+}
+
+#[test]
+fn markdown_text_is_selectable_within_a_paragraph() {
+    let (mut d, _, _) = md_driver("select me please");
+    let b = d.ui.borrow().bounds(node(&d, "select me please"));
+    d.pointer_move(b.x + 1.0, b.y + b.h / 2.0);
+    d.press();
+    d.pointer_move(b.x + b.w - 1.0, b.y + b.h / 2.0);
+    d.release();
+    d.update();
+    assert!(selection(&d, "select me please").is_some_and(|r| !r.is_empty()));
+}
+
+#[test]
+fn markdown_keeps_the_design_rules() {
+    let (d, _, _) = md_driver(&format!("{DOC}\n1. [x] done\n2. [ ] not\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"));
+    assert_eq!(d.design_lint(), Vec::<String>::new());
+}

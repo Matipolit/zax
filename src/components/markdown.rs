@@ -2,11 +2,22 @@
 //! into a small tree of blocks, then drawn as one text per paragraph or list item. Tables are
 //! shown as their source; raw HTML and images are dropped (nothing is fetched).
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, Style};
 
+use super::blocks::code_block;
+use super::chips::separator;
+use crate::icons::Icon;
+use crate::reactive::{self, Scope, Signal};
 use crate::text::{Span, span};
+use crate::theme::{Theme, TypeSize, radius, space};
+use crate::ui::{BoxStyle, NodeId};
+use crate::view::{Cx, IntoProp, Prop, View};
+use crate::widgets::{icon, rich, scroll};
 
 /// A block of Markdown.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +48,9 @@ enum Frame {
     List { start: Option<u64>, items: Vec<MdItem> },
     Item(MdItem),
 }
+
+/// What makes inline code a link: its target, if any.
+pub(crate) type CodeHook = dyn Fn(&str) -> Option<String>;
 
 /// The text being read: a paragraph or a heading, and the styles open.
 #[derive(Default)]
@@ -78,7 +92,7 @@ impl Inline {
 
 /// The blocks of `source`. `code_link` makes inline code a link when it gives a target (a file
 /// path); a link it is in already wins.
-pub(crate) fn parse(source: &str, code_link: Option<&dyn Fn(&str) -> Option<String>>) -> Vec<Md> {
+pub(crate) fn parse(source: &str, code_link: Option<&CodeHook>) -> Vec<Md> {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     let mut frames = vec![Frame::Root(Vec::new())];
     let mut inline = Inline::default();
@@ -271,6 +285,266 @@ fn close_inline(frames: &mut [Frame], inline: &mut Inline) {
         });
     }
 }
+
+// Drawing.
+
+/// A block's shape: what it is and holds, without its text. While a new source keeps the shape
+/// (a reply streaming into its last paragraph), only the texts are set.
+#[derive(Clone, Debug, PartialEq)]
+enum Shape {
+    Para,
+    Heading(u8),
+    List(Option<u64>, Vec<(Option<bool>, Vec<Shape>)>),
+    Quote(Vec<Shape>),
+    Rule,
+    Code(String),
+    Table,
+}
+
+fn shape(blocks: &[Md]) -> Vec<Shape> {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Md::Para(_) => Shape::Para,
+            Md::Heading(l, _) => Shape::Heading(*l),
+            Md::List { start, items } => Shape::List(*start, items.iter().map(|i| (i.task, shape(&i.blocks))).collect()),
+            Md::Quote(inner) => Shape::Quote(shape(inner)),
+            Md::Rule => Shape::Rule,
+            Md::Code { lang, .. } => Shape::Code(lang.clone()),
+            Md::Table(_) => Shape::Table,
+        })
+        .collect()
+}
+
+/// A block's text, depth first: what a source of the same shape sets.
+enum Leaf {
+    Spans(Signal<Vec<Span>>),
+    Text(Signal<String>),
+}
+
+fn leaf_values(blocks: &[Md], out: &mut Vec<LeafValue>) {
+    for b in blocks {
+        match b {
+            Md::Para(s) | Md::Heading(_, s) => out.push(LeafValue::Spans(s.clone())),
+            Md::List { items, .. } => {
+                for i in items {
+                    leaf_values(&i.blocks, out);
+                }
+            }
+            Md::Quote(inner) => leaf_values(inner, out),
+            Md::Rule => {}
+            Md::Code { text, .. } | Md::Table(text) => out.push(LeafValue::Text(text.clone())),
+        }
+    }
+}
+
+enum LeafValue {
+    Spans(Vec<Span>),
+    Text(String),
+}
+
+type LinkFn = Rc<RefCell<dyn FnMut(&str)>>;
+/// What is shown: its blocks' shape, their texts, and the scope and nodes they were built in.
+type Shown = (Vec<Shape>, Vec<Leaf>, Scope, Vec<NodeId>);
+type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
+
+pub struct Markdown {
+    source: Prop<String>,
+    size: Option<TypeSize>,
+    on_link: Option<LinkFn>,
+    code_link: Option<CodeLink>,
+}
+
+/// Markdown: paragraphs, headings, lists (task lists too), quotes, rules, code fences (as
+/// `code_block`s), inline code, bold, italic, strikethrough and links; tables as their source.
+/// One text per paragraph or list item, selectable within it. A new source that keeps the
+/// blocks' shape (text streaming in) sets their texts and builds nothing.
+pub fn markdown(source: impl IntoProp<String>) -> Markdown {
+    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None }
+}
+
+impl Markdown {
+    /// Its text's size (body unless told); headings step up from it.
+    pub fn size(mut self, size: TypeSize) -> Markdown {
+        self.size = Some(size);
+        self
+    }
+
+    /// Runs `f` with a link's target when one is clicked.
+    pub fn on_link(mut self, f: impl FnMut(&str) + 'static) -> Markdown {
+        self.on_link = Some(Rc::new(RefCell::new(f)));
+        self
+    }
+
+    /// Makes inline code a link to what `hook` gives (a file path's target), if anything.
+    pub fn link_for_code(mut self, hook: impl Fn(&str) -> Option<String> + 'static) -> Markdown {
+        self.code_link = Some(Rc::new(hook));
+        self
+    }
+}
+
+/// What a block is drawn with.
+#[derive(Clone)]
+struct Look {
+    theme: Rc<Theme>,
+    size: TypeSize,
+    on_link: Option<LinkFn>,
+}
+
+impl View for Markdown {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let theme = cx.theme.clone();
+        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link };
+        let column = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::M) }, ..Style::default() });
+        let owner = Scope::current();
+        let code_link = self.code_link;
+        let mut cx = cx.fork();
+        // What is shown: its shape, its texts, the scope and nodes it was built in.
+        let mut shown: Option<Shown> = None;
+        let source = self.source;
+        reactive::effect(move || {
+            let text = match &source {
+                Prop::Const(s) => s.clone(),
+                Prop::Dyn(f) => f(),
+            };
+            let blocks = parse(&text, code_link.as_deref());
+            let new_shape = shape(&blocks);
+            if let Some((old, leaves, _, _)) = &shown
+                && *old == new_shape
+            {
+                let mut values = Vec::new();
+                leaf_values(&blocks, &mut values);
+                for (leaf, value) in leaves.iter().zip(values) {
+                    match (leaf, value) {
+                        (Leaf::Spans(s), LeafValue::Spans(v)) => s.set(v),
+                        (Leaf::Text(s), LeafValue::Text(v)) => s.set(v),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            if let Some((_, _, scope, nodes)) = shown.take() {
+                scope.dispose();
+                let mut ui = cx.ui.borrow_mut();
+                for n in nodes {
+                    ui.remove(n);
+                }
+            }
+            let scope = owner.child();
+            let mut leaves = Vec::new();
+            let nodes = scope.run(|| blocks.iter().map(|b| build_block(&mut cx, b, &look, &mut leaves)).collect::<Vec<_>>());
+            cx.ui.borrow_mut().set_children(column, &nodes);
+            shown = Some((new_shape, leaves, scope, nodes));
+        });
+        column
+    }
+}
+
+fn lp(v: f32) -> LengthPercentage {
+    LengthPercentage::length(v)
+}
+
+/// A paragraph's (or item's) text: its spans in a signal, selectable, its links handed on.
+fn text_block(cx: &mut Cx, spans: Vec<Span>, size: TypeSize, look: &Look, leaves: &mut Vec<Leaf>) -> NodeId {
+    let s = reactive::signal(spans);
+    leaves.push(Leaf::Spans(s));
+    let mut r = rich(move || s.get()).size(size).selectable();
+    if let Some(f) = &look.on_link {
+        let f = f.clone();
+        r = r.on_link(move |t| (f.borrow_mut())(t));
+    }
+    r.build(cx)
+}
+
+fn build_block(cx: &mut Cx, block: &Md, look: &Look, leaves: &mut Vec<Leaf>) -> NodeId {
+    let theme = look.theme.clone();
+    match block {
+        Md::Para(spans) => text_block(cx, spans.clone(), look.size, look, leaves),
+        Md::Heading(level, spans) => {
+            let size = theme.type_scale.heading_step(look.size.size, *level as u16).unwrap_or(look.size);
+            let bold = spans.iter().cloned().map(Span::bold).collect();
+            text_block(cx, bold, size, look, leaves)
+        }
+        Md::List { start, items } => {
+            let rows: Vec<NodeId> = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let marker = marker(cx, *start, i, item.task, look);
+                    let inner: Vec<NodeId> = item.blocks.iter().map(|b| build_block(cx, b, look, leaves)).collect();
+                    let mut ui = cx.ui.borrow_mut();
+                    let body = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, flex_grow: 1.0, gap: taffy::Size { width: lp(0.0), height: lp(space::S) }, ..Style::default() });
+                    ui.set_children(body, &inner);
+                    let row = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Row, align_items: AlignItems::START, ..Style::default() });
+                    ui.set_children(row, &[marker, body]);
+                    row
+                })
+                .collect();
+            let mut ui = cx.ui.borrow_mut();
+            let list = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::XS) }, ..Style::default() });
+            ui.set_children(list, &rows);
+            list
+        }
+        Md::Quote(inner) => {
+            let nodes: Vec<NodeId> = inner.iter().map(|b| build_block(cx, b, look, leaves)).collect();
+            let mut ui = cx.ui.borrow_mut();
+            let quote = ui.new_box(
+                BoxStyle { stripe: Some(theme.text_faint), ..BoxStyle::default() },
+                Style { flex_direction: FlexDirection::Column, padding: taffy::Rect { left: lp(space::L), right: lp(0.0), top: lp(0.0), bottom: lp(0.0) }, gap: taffy::Size { width: lp(0.0), height: lp(space::M) }, ..Style::default() },
+            );
+            ui.set_children(quote, &nodes);
+            quote
+        }
+        Md::Rule => separator().build(cx),
+        Md::Code { lang, text } => {
+            let s = reactive::signal(text.clone());
+            leaves.push(Leaf::Text(s));
+            code_block(move || s.get()).lang(lang.clone()).build(cx)
+        }
+        Md::Table(source) => {
+            let s = reactive::signal(source.clone());
+            leaves.push(Leaf::Text(s));
+            scroll(rich(move || vec![span(s.get()).mono()]).size(theme.type_scale.small).selectable()).horizontal().build(cx)
+        }
+    }
+}
+
+/// The marker column of a list item: a bullet, its number, or a task's box.
+fn marker(cx: &mut Cx, start: Option<u64>, i: usize, task: Option<bool>, look: &Look) -> NodeId {
+    let theme = &look.theme;
+    let line = look.size.line;
+    let column = cx.ui.borrow_mut().new_box(
+        BoxStyle::default(),
+        Style { size: taffy::Size { width: Dimension::length(MARKER), height: Dimension::length(line) }, flex_shrink: 0.0, align_items: AlignItems::CENTER, ..Style::default() },
+    );
+    let inner = match task {
+        Some(done) => {
+            let side = Dimension::length(16.0);
+            let (bg, border) = if done { (Some(theme.accent), 0.0) } else { (None, 1.0) };
+            let b = cx.ui.borrow_mut().new_box(
+                BoxStyle { background: bg, border, border_color: theme.text_faint, radius: radius::SMALL, ..BoxStyle::default() },
+                Style { size: taffy::Size { width: side, height: side }, align_items: AlignItems::CENTER, justify_content: taffy::JustifyContent::CENTER, ..Style::default() },
+            );
+            if done {
+                let check = icon(Icon::Check).size(12.0).color(theme.on_accent).build(cx);
+                cx.ui.borrow_mut().set_children(b, &[check]);
+            }
+            b
+        }
+        None => {
+            let mark = match start {
+                Some(n) => format!("{}.", n + i as u64),
+                None => "•".to_owned(),
+            };
+            rich(vec![span(mark)]).size(look.size).color(theme.text_dim).build(cx)
+        }
+    };
+    cx.ui.borrow_mut().set_children(column, &[inner]);
+    column
+}
+
+/// How wide a list's marker column is.
+const MARKER: f32 = 24.0;
 
 #[cfg(test)]
 mod tests {
