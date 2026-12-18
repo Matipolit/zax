@@ -975,6 +975,26 @@ impl<T: PartialEq + 'static> Rows<T> {
             v.remove(i);
         });
     }
+
+    /// Replaces every item with `values`, in one change of the list: the old items' views go and
+    /// each new one is made (another thread opened).
+    pub fn replace(&self, values: impl IntoIterator<Item = T>) {
+        let items: Vec<_> = values.into_iter().map(|v| Self::make(self.owner, v)).collect();
+        self.items.update(|v| *v = items);
+    }
+
+    /// How many there are, without depending on the list.
+    pub fn len_untracked(&self) -> usize {
+        self.items.with_untracked(Vec::len)
+    }
+
+    /// Item `i`'s value now, without depending on it.
+    pub fn get_untracked(&self, i: usize) -> T
+    where
+        T: Clone,
+    {
+        self.row(i).get_untracked()
+    }
 }
 
 /// An item `for_rows` shows, in order: the item's own scope and signal, its view's scope, and

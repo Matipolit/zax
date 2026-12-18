@@ -135,6 +135,13 @@ impl<V: View> ViewSeq for Vec<V> {
     }
 }
 
+/// No children: an empty box (a spacer, with `.grow(1.0)`).
+impl ViewSeq for () {
+    fn build_seq(self, _: &mut Cx) -> Vec<NodeId> {
+        Vec::new()
+    }
+}
+
 macro_rules! view_tuples {
     ($($name:ident)+) => {
         impl<$($name: View),+> ViewSeq for ($($name,)+) {

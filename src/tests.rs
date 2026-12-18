@@ -738,6 +738,49 @@ fn a_list_following_its_end_opens_on_its_last_rows() {
 }
 
 #[test]
+fn a_following_list_filled_after_it_opened_shows_its_last_rows() {
+    // Kapelle's chat: the window opens on an empty list, then a thread's rows arrive at once.
+    let mut store = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows: Rows<String> = Rows::new([]);
+        store = Some(rows);
+        scroll(column((for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0),))).follow_end().grow(1.0)
+    });
+    damage(&mut d);
+    store.unwrap().replace((0..500).map(row_text));
+    d.update();
+    damage(&mut d);
+    let ui = d.ui.borrow();
+    let last = ui.find_text(&row_text(499)).map(|n| ui.bounds(n));
+    assert!(last.is_some_and(|last| (last.y + last.h - 200.0).abs() < 0.01), "the last row ends at the bottom: {last:?}");
+}
+
+#[test]
+fn a_following_list_of_switched_code_rows_filled_after_it_opened_shows_its_last_rows() {
+    let mut store = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows: Rows<String> = Rows::new([]);
+        store = Some(rows);
+        let list = for_rows(rows, |r: Signal<String>| {
+            crate::switch(move || r.with(|t| t.len() % 3), move |k| {
+                if k == 0 { crate::AnyView::new(crate::code_block(move || r.get())) } else { crate::AnyView::new(text(move || r.get())) }
+            })
+        });
+        scroll(column((list.gap(4.0),))).follow_end().selection_group().grow(1.0)
+    });
+    damage(&mut d);
+    store.unwrap().replace([]);
+    d.update();
+    store.unwrap().replace((0..60).map(row_text));
+    d.update();
+    damage(&mut d);
+    let ui = d.ui.borrow();
+    let i = (0..60).rev().find(|&i| row_text(i).len() % 3 != 0).unwrap();
+    let last = ui.find_text(&row_text(i)).map(|n| ui.bounds(n));
+    assert!(last.is_some_and(|last| last.y + last.h <= 200.0 + 0.01 && last.y + last.h > 100.0), "row {i}, among the last, ends near the bottom: {last:?}");
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);
