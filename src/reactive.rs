@@ -84,7 +84,23 @@ type Callback = Rc<RefCell<dyn FnMut()>>;
 
 struct SignalSlot {
     value: Rc<RefCell<dyn Any>>,
-    subscribers: Vec<Id>,
+    /// The effects that read it, each with the run it read it in: an entry of an earlier run
+    /// (or of an effect gone) is stale, skipped, and dropped once they are half of them.
+    subscribers: Vec<(Id, u32)>,
+    /// How many entries went stale since the list was last compacted.
+    stale: u32,
+}
+
+impl SignalSlot {
+    /// One more of its entries went stale: compacted once they are half, so that dropping a
+    /// dependency costs O(1) however many effects read the signal (a theme, a text size).
+    fn went_stale(&mut self, effects: &Arena<EffectSlot>) {
+        self.stale += 1;
+        if self.stale as usize * 2 > self.subscribers.len() {
+            self.subscribers.retain(|&(e, run)| effects.get(e).is_some_and(|effect| effect.run == run));
+            self.stale = 0;
+        }
+    }
 }
 
 struct EffectSlot {
@@ -93,6 +109,8 @@ struct EffectSlot {
     /// What its runs make lives here; emptied before each rerun.
     inner: Id,
     order: u64,
+    /// Counts its runs: a signal's entry for it is current only with the same count.
+    run: u32,
 }
 
 struct TimerSlot {
@@ -114,6 +132,9 @@ struct TaskSlot {
 struct ScopeSlot {
     parent: Option<Id>,
     children: Vec<Id>,
+    /// Children disposed on their own since `children` was last compacted: they are dropped
+    /// once half are gone, so that disposing N siblings one by one costs O(N), not O(N²).
+    gone: u32,
     signals: Vec<Id>,
     effects: Vec<Id>,
     timers: Vec<Id>,
@@ -234,7 +255,14 @@ impl Scope {
             if let Some(slot) = rt.scopes.remove(self.0)
                 && let Some(parent) = slot.parent.and_then(|p| rt.scopes.get_mut(p))
             {
-                parent.children.retain(|c| *c != self.0);
+                parent.gone += 1;
+                if parent.gone as usize * 2 > parent.children.len() {
+                    let mut children = std::mem::take(&mut parent.children);
+                    children.retain(|&c| rt.scopes.get(c).is_some());
+                    let parent = rt.scopes.get_mut(slot.parent.unwrap()).unwrap();
+                    parent.children = children;
+                    parent.gone = 0;
+                }
             }
         });
     }
@@ -250,6 +278,7 @@ fn dispose_contents(scope: Id) {
     let (children, cleanups) = rt(|rt| {
         let Some(slot) = rt.scopes.get_mut(scope) else { return (Vec::new(), Vec::new()) };
         let children = std::mem::take(&mut slot.children);
+        slot.gone = 0;
         let signals = std::mem::take(&mut slot.signals);
         let effects = std::mem::take(&mut slot.effects);
         let timers = std::mem::take(&mut slot.timers);
@@ -271,7 +300,7 @@ fn dispose_contents(scope: Id) {
                 rt.dirty.remove(&(effect.order, e));
                 for d in effect.deps {
                     if let Some(s) = rt.signals.get_mut(d) {
-                        s.subscribers.retain(|x| *x != e);
+                        s.went_stale(&rt.effects);
                     }
                 }
                 inner.push(effect.inner);
@@ -359,7 +388,7 @@ pub fn signal<T: 'static>(value: T) -> Signal<T> {
 
 fn add_signal(value: Rc<RefCell<dyn Any>>) -> Id {
     rt(|rt| {
-        let id = rt.signals.insert(SignalSlot { value, subscribers: Vec::new() });
+        let id = rt.signals.insert(SignalSlot { value, subscribers: Vec::new(), stale: 0 });
         let scope = rt.scope;
         if let Some(slot) = rt.scopes.get_mut(scope) {
             slot.signals.push(id);
@@ -374,15 +403,14 @@ fn signal_cell(id: Id, track: bool) -> Rc<RefCell<dyn Any>> {
         let effect = if track && rt.tracking { rt.effect } else { None };
         let Some(slot) = rt.signals.get_mut(id) else { panic!("Signal({}:{}) was used after its scope was disposed", id.index, id.generation) };
         let cell = slot.value.clone();
-        if let Some(e) = effect {
-            if !slot.subscribers.contains(&e) {
-                slot.subscribers.push(e);
-            }
-            if let Some(effect) = rt.effects.get_mut(e)
-                && !effect.deps.contains(&id)
-            {
-                effect.deps.push(id);
-            }
+        // An effect's own list is short, a signal's may be long: whether it already reads the
+        // signal is asked of the effect.
+        if let Some(e) = effect
+            && let Some(effect) = rt.effects.get_mut(e)
+            && !effect.deps.contains(&id)
+        {
+            effect.deps.push(id);
+            slot.subscribers.push((e, effect.run));
         }
         cell
     })
@@ -391,13 +419,17 @@ fn signal_cell(id: Id, track: bool) -> Rc<RefCell<dyn Any>> {
 /// Marks dirty whatever read the signal.
 fn notify_signal(id: Id) {
     rt(|rt| {
-        let subscribers = rt.signals.get(id).map(|s| s.subscribers.clone()).unwrap_or_default();
-        for e in subscribers {
-            if let Some(effect) = rt.effects.get(e) {
-                let key = (effect.order, e);
-                rt.dirty.insert(key);
+        let Runtime { signals, effects, dirty, .. } = rt;
+        let Some(slot) = signals.get_mut(id) else { return };
+        // The stale entries go on the way.
+        slot.subscribers.retain(|&(e, run)| match effects.get(e) {
+            Some(effect) if effect.run == run => {
+                dirty.insert((effect.order, e));
+                true
             }
-        }
+            _ => false,
+        });
+        slot.stale = 0;
     });
 }
 
@@ -476,7 +508,7 @@ fn add_effect(f: Callback) {
         let inner = rt.scopes.insert(ScopeSlot { parent: Some(owner), ..ScopeSlot::default() });
         let order = rt.next_order;
         rt.next_order += 1;
-        let id = rt.effects.insert(EffectSlot { f, deps: Vec::new(), inner, order });
+        let id = rt.effects.insert(EffectSlot { f, deps: Vec::new(), inner, order, run: 0 });
         if let Some(slot) = rt.scopes.get_mut(owner) {
             slot.effects.push(id);
         }
@@ -489,10 +521,12 @@ fn run_effect(id: Id) {
     let Some((f, inner)) = rt(|rt| {
         let effect = rt.effects.get_mut(id)?;
         let deps = std::mem::take(&mut effect.deps);
+        // The entries of the run before go stale; this run subscribes anew.
+        effect.run = effect.run.wrapping_add(1);
         let (f, inner) = (effect.f.clone(), effect.inner);
         for d in deps {
             if let Some(s) = rt.signals.get_mut(d) {
-                s.subscribers.retain(|x| *x != id);
+                s.went_stale(&rt.effects);
             }
         }
         Some((f, inner))
@@ -821,6 +855,63 @@ mod tests {
             b.set(1);
             assert_eq!(flush(), 1);
             assert_eq!(runs.get(), 3);
+        });
+    }
+
+    #[test]
+    fn dependencies_dropped_over_many_runs_stay_dropped_and_their_lists_stay_short() {
+        scoped(|| {
+            let use_a = signal(true);
+            let a = signal(0);
+            let b = signal(0);
+            let runs = Rc::new(Cell::new(0));
+            let r = runs.clone();
+            effect(move || {
+                r.set(r.get() + 1);
+                if use_a.get() { a.get() } else { b.get() };
+            });
+            // Many effects read `a`, and go: a theme's signal, read by every row of a list.
+            let rows = Scope::current().child();
+            rows.run(|| {
+                for _ in 0..100 {
+                    effect(move || {
+                        a.get();
+                    });
+                }
+            });
+            for _ in 0..1000 {
+                use_a.update(|on| *on = !*on);
+                flush();
+            }
+            rows.dispose();
+            // It read `a` last (an even number of flips), and still does; `b` no longer.
+            let before = runs.get();
+            b.set(1);
+            assert_eq!(flush(), 0);
+            a.set(1);
+            assert_eq!(flush(), 1);
+            assert_eq!(runs.get(), before + 1);
+            let lengths = rt(|rt| (rt.signals.get(a.id).unwrap().subscribers.len(), rt.signals.get(b.id).unwrap().subscribers.len()));
+            assert!(lengths.0 <= 2 && lengths.1 <= 2, "stale entries are dropped: {lengths:?}");
+        });
+    }
+
+    #[test]
+    fn disposing_many_siblings_one_by_one_leaves_their_parent_s_list_short() {
+        scoped(|| {
+            let parent = Scope::current().child();
+            let children: Vec<Scope> = (0..1000).map(|_| parent.run(|| Scope::current().child())).collect();
+            let kept = children[500];
+            for (i, child) in children.into_iter().enumerate() {
+                if i != 500 {
+                    child.dispose();
+                }
+            }
+            let left = rt(|rt| rt.scopes.get(parent.0).unwrap().children.len());
+            assert!(left <= 2, "the gone children are dropped: {left}");
+            assert!(kept.is_alive());
+            parent.dispose();
+            assert!(!kept.is_alive(), "the one left goes with its parent");
         });
     }
 
