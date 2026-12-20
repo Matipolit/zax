@@ -27,6 +27,7 @@ use crate::render::{Batch, Instance};
 mod caret;
 mod editing;
 mod groups;
+mod images;
 mod layers;
 mod lint;
 mod lists;
@@ -38,6 +39,7 @@ pub use popups::{Align, PopupInfo, PopupSpec, Side};
 pub use editing::EditMode;
 use editing::EditState;
 
+use images::ImageNode;
 use layers::LayerState;
 use lists::ListState;
 pub use scrolling::{Axes, Axis};
@@ -86,6 +88,8 @@ pub struct NodeId {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BoxStyle {
     pub background: Option<Color>,
+    /// A fill from its top colour to its bottom one, over its background.
+    pub gradient: Option<(Color, Color)>,
     /// Drawn only; it takes no layout space.
     pub border: f32,
     pub border_color: Color,
@@ -206,6 +210,7 @@ enum Kind {
     Icon(IconNode),
     Spinner { step: u32, color: Color },
     Strokes(Vec<Stroke>),
+    Image(ImageNode),
 }
 
 /// A line through points (logical, from its node's top-left), `width` wide with round caps and
@@ -382,6 +387,8 @@ pub struct Ui {
     pub thumb_colors: (Color, Color),
     damage: Region,
     pub text: TextSystem,
+    /// The pictures' textures, CPU side: painting gives a picture one (`images.rs`).
+    pub(crate) images: RefCell<crate::images::ImageCache>,
     layout_dirty: bool,
     /// A layer's place, opacity or crop may have changed without a layout pass (a scroll, a fade).
     layers_dirty: bool,
@@ -489,6 +496,7 @@ impl Ui {
             thumb_colors: ([1.0, 1.0, 1.0, 0.28], [1.0, 1.0, 1.0, 0.5]),
             damage: Region::new(),
             text: TextSystem::new(),
+            images: RefCell::new(crate::images::ImageCache::new()),
             layout_dirty: true,
             layers_dirty: false,
             layer_ids: Vec::new(),
@@ -718,7 +726,7 @@ impl Ui {
             }
         };
         let taffy = match kind {
-            Kind::Text(_) => self.taffy.new_leaf_with_context(style, id).unwrap(),
+            Kind::Text(_) | Kind::Image(_) => self.taffy.new_leaf_with_context(style, id).unwrap(),
             _ => self.taffy.new_leaf(style).unwrap(),
         };
         let node = Node {
@@ -991,6 +999,9 @@ impl Ui {
             self.remove_subtree(c);
         }
         self.unwrap_list_child(id);
+        if let Kind::Image(i) = &self.node(id).kind {
+            self.images.get_mut().unhold(&i.data);
+        }
         let node = self.node(id);
         let (t, layer, list) = (node.taffy, node.layer.is_some(), node.list.is_some());
         if list {
@@ -1142,12 +1153,15 @@ impl Ui {
         let r = p.local.snap(scale);
         let d = &n.decor;
         let tinted = matches!(&n.kind, Kind::Text(t) if !t.tints.is_empty());
-        let mut e = if d.background.is_some() || d.border > 0.0 || d.stripe.is_some() || tinted || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
+        let mut e = if d.background.is_some() || d.gradient.is_some() || d.border > 0.0 || d.stripe.is_some() || tinted || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
         if let Some(s) = &d.shadow {
             e = e.union(&shadow_quad(p.local, s, d.radius, scale, p.zoom).bounds());
         }
         if let Kind::Icon(i) = &n.kind {
             e = e.union(&icon_quad(p, i.size, scale));
+        }
+        if let Kind::Image(i) = &n.kind {
+            e = e.union(&self.image_extent(i, p));
         }
         if let Kind::Strokes(strokes) = &n.kind {
             // Its lines' caps and edges reach past its box by half their width and a pixel.
@@ -1239,6 +1253,13 @@ impl Ui {
     pub fn set_background(&mut self, id: NodeId, color: Option<Color>) {
         if self.node(id).decor.background != color {
             self.repaint(id, |ui| ui.node_mut(id).decor.background = color);
+        }
+    }
+
+    /// A fill from `top` to `bottom` over its background, or none.
+    pub fn set_gradient(&mut self, id: NodeId, gradient: Option<(Color, Color)>) {
+        if self.node(id).decor.gradient != gradient {
+            self.repaint(id, |ui| ui.node_mut(id).decor.gradient = gradient);
         }
     }
 
@@ -1701,8 +1722,11 @@ impl Ui {
                         };
                         return taffy::Size { width: known.width.or(given).or(list.width).unwrap_or(0.0), height: known.height.unwrap_or(list.height) };
                     }
-                    let Kind::Text(t) = &mut node.kind else { return taffy::Size::ZERO };
-                    measure_text(text, t, scale, known, available)
+                    match &mut node.kind {
+                        Kind::Text(t) => measure_text(text, t, scale, known, available),
+                        Kind::Image(i) => images::measure_image(i, scale, style, known, available),
+                        _ => taffy::Size::ZERO,
+                    }
                 })
             })
             .unwrap();
@@ -2253,6 +2277,9 @@ impl Ui {
         let push = |out: &mut Vec<Instance>, mut i: Instance| {
             if alpha < 1.0 {
                 i.color[3] *= alpha;
+                if i.is_gradient() {
+                    i.uv[3] *= alpha;
+                }
             }
             if let Some(c) = clip {
                 i = i.clipped(c);
@@ -2273,6 +2300,9 @@ impl Ui {
         if let Some(bg) = d.background {
             push(out, shape(bg, 0.0));
         }
+        if let Some((top, bottom)) = d.gradient {
+            push(out, Instance::gradient(r, top, bottom, d.radius * k));
+        }
         if d.border > 0.0 {
             push(out, shape(d.border_color, d.border * k));
         }
@@ -2283,6 +2313,11 @@ impl Ui {
         }
         match &n.kind {
             Kind::Box => {}
+            Kind::Image(i) => {
+                if let Some(q) = self.image_instance(i, p, d.radius * k) {
+                    push(out, q);
+                }
+            }
             Kind::Icon(i) => {
                 let px = icon_px(i.size, scale);
                 if let Some((at, uv)) = i.image
