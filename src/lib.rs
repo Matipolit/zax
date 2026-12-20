@@ -83,7 +83,7 @@ pub use view::{AnyView, Clipboard, Cx, IntoProp, Prop, Styled, View, ViewExt, Vi
 pub use motion::{Ease, Transition};
 pub use text::{Span, SpanStyle, span};
 pub use components::{FieldControl, MenuItem, PanelPart, PickList, pick_list, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};
-pub use widgets::{Editor, ImageView, Popup, Rows, ScrollControl, Strokes, Switch, column, editor, for_each, for_rows, icon, image, rich, row, scroll, spinner, strokes, switch, text};
+pub use widgets::{Editor, Empty, ImageView, Popup, Rows, ScrollControl, Strokes, Switch, column, editor, empty, for_each, for_rows, icon, image, rich, row, scroll, spinner, strokes, switch, text};
 pub use images::{Fit, ImageData, clamp_center, fit_zoom};
 
 #[cfg(test)]

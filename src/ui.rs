@@ -1742,6 +1742,11 @@ impl Ui {
         }
     }
 
+    /// How it is laid out: `None` takes no space and no gap.
+    pub fn display(&self, id: NodeId) -> taffy::Display {
+        self.taffy.style(self.node(id).taffy).map_or(taffy::Display::Flex, |s| s.display)
+    }
+
     /// Changes its Taffy style; nothing happens if it ends up the same.
     pub fn update_style(&mut self, id: NodeId, f: impl FnOnce(&mut Style)) {
         let t = self.node(id).taffy;

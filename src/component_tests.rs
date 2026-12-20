@@ -2771,6 +2771,31 @@ fn a_switch_rebuilds_its_view_when_its_key_changes_and_only_then() {
     assert_eq!(d.ui.borrow().node_count(), count, "the old view's nodes are gone");
 }
 
+#[test]
+fn a_switch_showing_nothing_takes_no_gap_in_its_column() {
+    let mut shown = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let s = cx.signal(false);
+        shown = Some(s);
+        column((text("above"), crate::switch(move || s.get(), |on| if on { crate::AnyView::new(text("middle")) } else { crate::AnyView::new(crate::empty()) }), crate::empty(), text("below"))).gap(10.0).align_start()
+    });
+    d.update();
+    let shown = shown.unwrap();
+    let gap = |d: &Driver| {
+        let ui = d.ui.borrow();
+        let (above, below) = (ui.bounds(ui.find_text("above").unwrap()), ui.bounds(ui.find_text("below").unwrap()));
+        below.y - (above.y + above.h)
+    };
+    assert_eq!(gap(&d), 10.0, "one gap, as if neither nothing were there");
+    shown.set(true);
+    d.update();
+    let middle = d.ui.borrow().bounds(node(&d, "middle"));
+    assert_eq!(gap(&d), 20.0 + middle.h, "something shown: its gaps back");
+    shown.set(false);
+    d.update();
+    assert_eq!(gap(&d), 10.0);
+}
+
 // Elided text: one line, cut short with an ellipsis.
 
 const LONG_LINE: &str = "a long line of words that will never fit in the box";

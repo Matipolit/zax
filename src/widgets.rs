@@ -486,6 +486,22 @@ impl View for IconView {
 
 pub struct Spinner;
 
+// Empty.
+
+pub struct Empty;
+
+/// Nothing: no space, and no gap in the row or column it is in. What a `switch` builds when
+/// there is nothing to show; the switch then drops out of its parent's gaps too.
+pub fn empty() -> Empty {
+    Empty
+}
+
+impl View for Empty {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { display: taffy::Display::None, ..Style::default() })
+    }
+}
+
 // Switch.
 
 pub struct Switch<K, V> {
@@ -528,7 +544,12 @@ where
             }
             let scope = owner.child();
             let node = scope.run(|| reactive::untrack(|| build(k.clone()).build(&mut cx)));
-            cx.ui.borrow_mut().set_children(holder, &[node]);
+            let mut ui = cx.ui.borrow_mut();
+            ui.set_children(holder, &[node]);
+            // Showing nothing (`empty()`), it is nothing too: no gap around it.
+            let display = if ui.display(node) == taffy::Display::None { taffy::Display::None } else { taffy::Display::Flex };
+            ui.update_style(holder, |s| s.display = display);
+            drop(ui);
             shown = Some((k, scope, node));
         });
         holder
