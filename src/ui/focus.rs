@@ -98,7 +98,7 @@ impl Ui {
                 before = out.len();
             }
             let n = self.node(id);
-            if !n.shown || n.disabled {
+            if !n.shown || n.disabled || n.inert {
                 continue;
             }
             if n.tab == Some(true) && n.placed {

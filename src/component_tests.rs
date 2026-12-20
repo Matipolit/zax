@@ -3456,3 +3456,118 @@ fn a_row_in_a_list_that_takes_a_click_opens_its_menu_on_a_right_press() {
     assert_eq!(d.ui.borrow().popups().len(), 1, "its menu");
     assert!(d.ui.borrow().find_text("Rename").is_some());
 }
+
+// Inert views and screens.
+
+#[test]
+fn an_inert_view_takes_no_pointer_no_tab_and_gives_up_the_focus() {
+    let clicks = Rc::new(Cell::new(0));
+    let c = clicks.clone();
+    let mut inert = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let on = cx.signal(false);
+        inert = Some(on);
+        let c = c.clone();
+        column((column((button("under").on_click(move || c.set(c.get() + 1)), text_input())).inert(on), button("free").on_click(|| {}))).gap(8.0).align_start()
+    });
+    d.update();
+    let on = inert.unwrap();
+    // The field has the keyboard, then its column goes inert.
+    press_key(&mut d, crate::KeyEvent::key(crate::Key::Tab));
+    press_key(&mut d, crate::KeyEvent::key(crate::Key::Tab));
+    assert!(d.ui.borrow().focused().is_some());
+    on.set(true);
+    d.update();
+    assert_eq!(d.ui.borrow().focused(), None, "the focus leaves what went inert");
+    click(&mut d, "under");
+    assert_eq!(clicks.get(), 0, "no press reaches it");
+    press_key(&mut d, crate::KeyEvent::key(crate::Key::Tab));
+    let free = parent_of(&d, "free");
+    assert_eq!(d.ui.borrow().focused(), Some(free), "Tab passes it by");
+    on.set(false);
+    d.update();
+    click(&mut d, "under");
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
+fn a_whole_screen_hides_what_it_covers_and_escape_goes_back_to_the_field_that_had_the_keyboard() {
+    let clicks = Rc::new(Cell::new(0));
+    let c = clicks.clone();
+    let mut open = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let o = cx.signal(false);
+        open = Some(o);
+        let c = c.clone();
+        let base = column((button("under").on_click(move || c.set(c.get() + 1)), text_input())).grow(1.0);
+        crate::screens(base, vec![crate::screen(column((text("the page"),)).grow(1.0)).open(o).on_back(move || o.set(false))])
+    });
+    d.update();
+    let open = open.unwrap();
+    let field = {
+        press_key(&mut d, crate::KeyEvent::key(crate::Key::Tab));
+        press_key(&mut d, crate::KeyEvent::key(crate::Key::Tab));
+        d.ui.borrow().focused().unwrap()
+    };
+    open.set(true);
+    d.update();
+    assert!(!d.ui.borrow().is_shown(node(&d, "under")), "what a whole screen covers isn't drawn");
+    assert!(d.ui.borrow().is_shown(node(&d, "the page")));
+    click(&mut d, "under");
+    assert_eq!(clicks.get(), 0, "nor does it take a press");
+    // The keyboard is the screen's: Escape goes back, and the field has it again.
+    press_key(&mut d, crate::KeyEvent::key(crate::Key::Escape));
+    assert!(!open.get_untracked());
+    assert!(d.ui.borrow().is_shown(node(&d, "under")));
+    assert_eq!(d.ui.borrow().focused(), Some(field), "the keyboard goes back where it was");
+    click(&mut d, "under");
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
+fn a_card_screen_goes_back_on_a_press_beside_it_and_lets_nothing_under_it_hear_a_key() {
+    let heard = Rc::new(Cell::new(0));
+    let h = heard.clone();
+    let mut open = None;
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let o = cx.signal(false);
+        open = Some(o);
+        let h = h.clone();
+        cx.on_key(move |_| {
+            h.set(h.get() + 1);
+            true
+        });
+        let card = column((text("a question"), button("Yes"))).padding(16.0).width(200.0);
+        crate::screens(column((text("under"),)).grow(1.0), vec![crate::screen(card).card().open(o).on_back(move || o.set(false))])
+    });
+    d.update();
+    let open = open.unwrap();
+    press_key(&mut d, crate::KeyEvent::typed("x"));
+    assert_eq!(heard.get(), 1, "the window hears keys");
+    open.set(true);
+    d.update();
+    assert!(d.ui.borrow().is_shown(node(&d, "under")), "a card leaves what is under it drawn, dimmed");
+    press_key(&mut d, crate::KeyEvent::typed("x"));
+    assert_eq!(heard.get(), 1, "nothing under the card hears a key");
+    click(&mut d, "a question");
+    assert!(open.get_untracked(), "a press on the card is the card's");
+    d.pointer_move(5.0, 5.0);
+    d.press();
+    d.release();
+    d.update();
+    assert!(!open.get_untracked(), "a press beside it goes back");
+}
+
+#[test]
+fn a_scroll_area_in_a_switch_is_held_to_its_place_and_scrolls() {
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |_| {
+        let content = || column((0..60).map(|i| crate::AnyView::new(text(format!("row {i}")))).collect::<Vec<_>>());
+        // The switch is given no size of its own: it takes its view's (grow, no least height).
+        column((column((crate::switch(|| 0, move |_| crate::scroll(content()).grow(1.0)),)).height(200.0).width(300.0),)).align_start()
+    });
+    d.update();
+    let ui = d.ui.borrow();
+    let area = ui.parent(ui.parent(node(&d, "row 0")).unwrap()).unwrap();
+    let b = ui.bounds(area);
+    assert!((b.h - 200.0).abs() < 0.5, "the column's height, not its content's: {b:?}");
+}

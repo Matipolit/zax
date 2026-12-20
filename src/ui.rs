@@ -253,6 +253,8 @@ struct Node {
     inset: [f32; 4],
     /// Its own visibility; `shown` also needs every ancestor's.
     visible: bool,
+    /// It and everything under it take no pointer, focus or keys (`ViewExt::inert`).
+    inert: bool,
     shown: bool,
     shown_signal: Option<Signal<bool>>,
     /// Where Taffy put it within its parent's content, and its size, logical, as last placed.
@@ -823,6 +825,7 @@ impl Ui {
             decor: BoxStyle::default(),
             inset: [0.0; 4],
             visible: true,
+            inert: false,
             shown: true,
             shown_signal: None,
             loc: (0.0, 0.0),
@@ -1497,6 +1500,53 @@ impl Ui {
     }
 
     /// Hidden, it keeps its space; so do its descendants, hidden with it.
+    /// Inert, it and everything under it take no pointer (no press, hover, tooltip, wheel or
+    /// drop), no focus and no keys, and Tab passes them by; it still shows. Becoming inert, it
+    /// gives up the focus and the pointer's hover if it held them.
+    pub fn set_inert(&mut self, id: NodeId, on: bool) {
+        if self.node(id).inert == on {
+            return;
+        }
+        self.node_mut(id).inert = on;
+        if !on {
+            return;
+        }
+        let under = |ui: &Ui, n: Option<NodeId>| n.is_some_and(|n| ui.is_alive(n) && ui.is_under(n, id));
+        if under(self, self.focused) {
+            self.set_focus(None);
+        }
+        if under(self, self.hovered) || under(self, self.hovered_link.map(|l| l.0)) {
+            self.set_watched(&[]);
+            self.set_hovered(None);
+            self.set_hovered_link(None);
+            self.cursor = CursorShape::Default;
+        }
+    }
+
+    /// Whether it, or a view it is under, is inert.
+    pub fn is_inert(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(n) = at {
+            if self.node(n).inert {
+                return true;
+            }
+            at = self.node(n).parent;
+        }
+        false
+    }
+
+    /// Whether `id` is `root` or under it.
+    pub fn is_under(&self, id: NodeId, root: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(n) = at {
+            if n == root {
+                return true;
+            }
+            at = self.node(n).parent;
+        }
+        false
+    }
+
     pub fn set_visible(&mut self, id: NodeId, visible: bool) {
         if self.node(id).visible == visible {
             return;
@@ -1754,6 +1804,11 @@ impl Ui {
             }
             self.layout_changed(id);
         }
+    }
+
+    /// Its Taffy style, as it is now.
+    pub fn style(&self, id: NodeId) -> Option<Style> {
+        self.taffy.style(self.get(id)?.taffy).ok().cloned()
     }
 
     /// How it is laid out: `None` takes no space and no gap.
@@ -2722,7 +2777,7 @@ impl Ui {
 
     fn hit_walk(&self, id: NodeId, p: &Placed, x: f32, y: f32, out: &mut Vec<(NodeId, LRect)>) {
         let n = self.node(id);
-        if !n.visible || p.reach.is_some_and(|r| !r.contains(x, y)) {
+        if !n.visible || n.inert || p.reach.is_some_and(|r| !r.contains(x, y)) {
             return;
         }
         // Layers under it aren't in its subtree bounds: with any, it is always entered.

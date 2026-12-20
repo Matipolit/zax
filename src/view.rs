@@ -368,6 +368,7 @@ pub(crate) enum Modifier {
     Radius(f32),
     Shadow(Prop<Option<Shadow>>),
     Visible(Prop<bool>),
+    Inert(Prop<bool>),
     Offset(Prop<(f32, f32)>),
     Scale(Prop<f32>),
     Opacity(Prop<f32>),
@@ -425,6 +426,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Radius(r) => ui.borrow_mut().set_radius(id, r),
         Modifier::Shadow(p) => p.bind(move |s| ui.borrow_mut().set_shadow(id, s)),
         Modifier::Visible(p) => p.bind(move |v| ui.borrow_mut().set_visible(id, v)),
+        Modifier::Inert(p) => p.bind(move |v| ui.borrow_mut().set_inert(id, v)),
         Modifier::Offset(p) => p.bind(move |o| ui.borrow_mut().set_offset(id, o)),
         Modifier::Scale(p) => p.bind(move |k| ui.borrow_mut().set_scale(id, k)),
         Modifier::Opacity(p) => p.bind(move |a| ui.borrow_mut().set_opacity(id, a)),
@@ -669,6 +671,12 @@ pub trait ViewExt: View + Sized {
     /// Hidden, it keeps its space and paints nothing, nor does anything under it.
     fn visible(self, visible: impl IntoProp<bool>) -> Styled<Self> {
         styled(self, Modifier::Visible(visible.into_prop()))
+    }
+
+    /// Inert, it shows but takes no pointer, focus or keys, nor does anything under it (what a
+    /// dialog or a page covers). `screens` makes what its screens cover inert.
+    fn inert(self, on: impl IntoProp<bool>) -> Styled<Self> {
+        styled(self, Modifier::Inert(on.into_prop()))
     }
 
     /// Moves it (and what it holds) by `dx`, `dy` logical pixels, without taking or giving up

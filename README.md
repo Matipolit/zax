@@ -141,7 +141,12 @@ fn main() {
   - The primary selection: what is selected (a text, a field, a selection group) goes there as
     Qt puts it, on the release; a middle press on a field pastes it at that point;
     `cx.clipboard().set_primary(text)` for a selection a view makes on its own.
-  - `switch(key, build)`: a view built again whenever its key changes (a page per state).
+  - `switch(key, build)`: a view built again whenever its key changes (a page per state); it is
+    laid out as its view is (grow, shrink, least and most size), unless told otherwise.
+  - `screens(base, [screen(view).open(…).on_back(…)])`: pages and questions over a window. The
+    topmost open screen has the pointer, the keyboard and Tab; what it covers stays built but is
+    inert (`.inert(on)`: no pointer, focus or keys), and what a whole screen covers isn't drawn.
+    Escape goes back, as does a press beside a `.card()`; the keyboard returns where it was.
   - `text_input().password()`; `.elide()` on `text` and `rich`, or `.elide_middle()` (a path
     keeps its file name); `strokes(lines)`, lines through points with round caps and joins
     (graphs).
