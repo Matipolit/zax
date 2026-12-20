@@ -18,7 +18,6 @@ use crate::theme::radius;
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
 const SPIN_STEP: Duration = Duration::from_nanos(1_000_000_000 / 12);
-const BLINK: Duration = Duration::from_millis(500);
 
 // Rows and columns.
 
@@ -678,19 +677,30 @@ impl Editor {
             ui.set_edit_activity(id, activity);
         }
         // The blink lives in the effect's run: losing the focus or the keyboard stops it, and
-        // each edit or move starts it again from shown.
+        // each edit or move starts it again from shown. After `caret_rest` without either, it
+        // stays lit (and wakes nothing), as Qt's does.
         let active = cx.window_active();
+        let (blink, rest) = (theme.caret_blink, theme.caret_rest);
+        let resting = reactive::signal(false);
+        reactive::effect(move || {
+            activity.get();
+            focus.get();
+            reactive::untrack(|| resting.set(false));
+            if !rest.is_zero() {
+                reactive::timeout(rest, move || resting.set(true));
+            }
+        });
         let ui = cx.ui.clone();
         reactive::effect(move || {
             activity.get();
             let on = focus.get() && active.get();
             ui.borrow_mut().set_caret_on(id, on);
-            if !on {
+            if !on || blink.is_zero() || resting.get() {
                 return;
             }
             let ui = ui.clone();
             let mut shown = true;
-            reactive::interval(BLINK, move || {
+            reactive::interval(blink, move || {
                 shown = !shown;
                 ui.borrow_mut().set_caret_on(id, shown);
             });

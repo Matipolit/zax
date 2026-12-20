@@ -87,6 +87,7 @@ impl Driver {
         {
             let mut ui = ui.borrow_mut();
             ui.background = theme.canvas;
+            ui.focus_ring = theme.focus_ring;
             let thumb = |a: f32| [theme.text[0], theme.text[1], theme.text[2], a];
             ui.thumb_colors = (thumb(0.28), thumb(0.5));
         }
@@ -96,6 +97,7 @@ impl Driver {
             // Until told otherwise, the window has the keyboard.
             ui.borrow_mut().set_window_active_signal(reactive::signal(true));
             ui.borrow_mut().set_window_shown_signal(reactive::signal(true));
+            ui.borrow_mut().set_text_focus_signal(reactive::signal(false));
             let root = build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
@@ -260,7 +262,19 @@ impl Driver {
         // The focused text's own keys (selecting, editing) come after its handlers, which may
         // take a key first (Enter to send).
         let edited = self.ui.borrow_mut().edit_key(ev);
-        edited || run(&up) || run(&window)
+        if edited {
+            return true;
+        }
+        // Tab moves the focus; Space or Enter clicks the button (or row) Tab came to.
+        if self.ui.borrow_mut().tab_key(ev) {
+            return true;
+        }
+        let click = self.ui.borrow().focus_activation(ev);
+        if let Some((h, s)) = click {
+            s.run(|| (h.borrow_mut())());
+            return true;
+        }
+        run(&up) || run(&window)
     }
 
     /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,

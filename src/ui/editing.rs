@@ -367,6 +367,8 @@ impl Ui {
             Key::Backspace => caret::back_range(b, text, focus, m.ctrl).map(|r| (r, String::new(), EditKind::Back)),
             Key::Delete => caret::forward_range(b, focus, m.ctrl).map(|r| (r, String::new(), EditKind::Forward)),
             Key::Enter if multiline && !m.ctrl => Some((range, "\n".to_owned(), EditKind::Typing)),
+            // One line: Tab moves the focus on.
+            Key::Tab if !multiline => None,
             _ if !m.ctrl => ev.text.as_ref().map(|t| (range, if multiline { t.clone() } else { t.replace(['\n', '\r'], " ") }, EditKind::Typing)),
             _ => None,
         };

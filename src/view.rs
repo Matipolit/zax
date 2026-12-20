@@ -80,6 +80,13 @@ impl Cx {
         Clipboard(self.ui.clone())
     }
 
+    /// Whether a text the user edits (a field) has the keyboard: an app deciding whether
+    /// something new may take it (a prompt arriving while a rename is being typed).
+    pub fn text_focus(&self) -> Signal<bool> {
+        let focus = self.ui.borrow().text_focus();
+        focus.unwrap_or_else(|| reactive::signal(false))
+    }
+
     /// Whether the window has the keyboard: a caret blinks only while it does.
     pub fn window_active(&self) -> Signal<bool> {
         let active = self.ui.borrow().window_active();
@@ -321,6 +328,7 @@ pub(crate) enum Modifier {
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
     OnPasteImage(crate::ui::ImageHandler),
     SelectionGroup,
+    TabStop(bool),
 }
 
 /// A view with one modifier applied after it's built.
@@ -358,6 +366,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
         Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
         Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
+        Modifier::TabStop(on) => ui.borrow_mut().set_tab_stop(id, on),
         Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
         Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
         Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
@@ -569,6 +578,12 @@ pub trait ViewExt: View + Sized {
     /// text to select, `Pointer` over something to click.
     fn cursor(self, shape: CursorShape) -> Styled<Self> {
         styled(self, Modifier::Cursor(shape))
+    }
+
+    /// Whether Tab stops on it (what takes a click does, unless told otherwise): focused by
+    /// Tab, it shows a ring, and Space or Enter clicks it.
+    fn tab_stop(self, on: bool) -> Styled<Self> {
+        styled(self, Modifier::TabStop(on))
     }
 
     /// Cuts what it holds to its box: it paints and takes the pointer only inside.

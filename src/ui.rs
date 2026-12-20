@@ -691,6 +691,14 @@ impl Ui {
         }
     }
 
+    /// A text node's text.
+    pub fn text_of(&self, id: NodeId) -> Option<&str> {
+        match &self.get(id)?.kind {
+            Kind::Text(t) => Some(&t.text),
+            _ => None,
+        }
+    }
+
     /// Whether it and every view above it are enabled.
     pub fn is_enabled(&self, id: NodeId) -> bool {
         let mut at = Some(id);
@@ -2394,6 +2402,8 @@ impl Ui {
     // Input.
 
     pub fn set_on_click(&mut self, id: NodeId, handler: Handler, scope: Scope) {
+        // What takes a click takes Tab, unless told otherwise.
+        self.default_tab_stop(id, true);
         self.node_mut(id).on_click = Some((handler, scope));
     }
 
