@@ -28,7 +28,7 @@ fn lp(v: f32) -> LengthPercentage {
 pub struct MenuItem(Entry);
 
 enum Entry {
-    Item { label: Prop<String>, icon: Option<Glyph>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler> },
+    Item { label: Prop<String>, icon: Option<(Glyph, Option<crate::ui::Color>)>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler> },
     Separator,
 }
 
@@ -43,17 +43,23 @@ impl MenuItem {
         MenuItem(Entry::Separator)
     }
 
-    fn set(mut self, f: impl FnOnce(&mut Option<Glyph>, &mut Prop<bool>, &mut Prop<bool>, &mut Option<Handler>)) -> MenuItem {
+    fn set(mut self, f: impl FnOnce(&mut Option<(Glyph, Option<crate::ui::Color>)>, &mut Prop<bool>, &mut Prop<bool>, &mut Option<Handler>)) -> MenuItem {
         if let Entry::Item { icon, checked, enabled, on_select, .. } = &mut self.0 {
             f(icon, checked, enabled, on_select);
         }
         self
     }
 
-    /// An icon before its label.
+    /// An icon before its label, in the dim text colour.
     pub fn icon(self, glyph: impl Into<Glyph>) -> MenuItem {
         let glyph = glyph.into();
-        self.set(|i, _, _, _| *i = Some(glyph))
+        self.set(|i, _, _, _| *i = Some((glyph, None)))
+    }
+
+    /// An icon before its label in a colour of its own (a brand's logo).
+    pub fn icon_colored(self, glyph: impl Into<Glyph>, color: crate::ui::Color) -> MenuItem {
+        let glyph = glyph.into();
+        self.set(|i, _, _, _| *i = Some((glyph, Some(color))))
     }
 
     /// A check at its end while true: the current choice.
@@ -144,8 +150,8 @@ fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuIt
             },
         );
         let mut parts = Vec::new();
-        if let Some(glyph) = glyph {
-            parts.push(icon(glyph).size(16.0).color(theme.text_dim).build(cx));
+        if let Some((glyph, color)) = glyph {
+            parts.push(icon(glyph).size(16.0).color(color.unwrap_or(theme.text_dim)).build(cx));
         }
         let words = match label {
             Prop::Const(s) => text(s),
