@@ -569,6 +569,26 @@ impl Ui {
         self.edit_activity(id);
     }
 
+    /// A field's menu asks to cut what is selected: it goes to the clipboard, and out of the text.
+    pub fn edit_cut(&mut self, id: NodeId) {
+        let Some(text) = self.selected_text(id) else { return };
+        self.copy_request = Some(text);
+        self.edit_insert(id, "");
+    }
+
+    /// A field's menu asks to copy what is selected.
+    pub fn edit_copy(&mut self, id: NodeId) {
+        if let Some(text) = self.selected_text(id) {
+            self.copy_request = Some(text);
+        }
+    }
+
+    /// A field's menu asks to paste: the clipboard's text, into it, once read.
+    pub fn edit_paste(&mut self, id: NodeId) {
+        self.set_focus(Some(id));
+        self.paste_request = true;
+    }
+
     /// Selects all of its text.
     pub fn edit_select_all(&mut self, id: NodeId) {
         let len = match &self.node(id).kind {

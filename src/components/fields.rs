@@ -185,6 +185,39 @@ field_extras!(TextArea);
 /// border eases to the accent with the focus, and disabled it fades and takes no focus.
 fn dress(cx: &Cx, field: NodeId, text: NodeId, focus: Signal<bool>, enabled: Prop<bool>, autofocus: Prop<bool>) {
     let theme = cx.theme.clone();
+    // A right press: the editing menu (Undo, Redo, Cut, Copy, Paste, Select all), as Qt's fields
+    // have it; the press gives the field the keyboard, and leaves its selection.
+    {
+        let ui = Rc::downgrade(&cx.ui);
+        let items = Rc::new(move || {
+            let Some(ui) = ui.upgrade() else { return Vec::new() };
+            ui.borrow_mut().set_focus(Some(text));
+            let (selected, can_undo, can_redo) = {
+                let u = ui.borrow();
+                (u.selected_text(text).is_some(), u.can_undo(text, false), u.can_undo(text, true))
+            };
+            let act = |f: fn(&mut crate::ui::Ui, NodeId)| {
+                let ui = Rc::downgrade(&ui);
+                move || {
+                    if let Some(ui) = ui.upgrade() {
+                        f(&mut ui.borrow_mut(), text);
+                    }
+                }
+            };
+            use super::menus::{MenuItem, item};
+            vec![
+                item("Undo").enabled(can_undo).on_select(act(|ui, id| { ui.undo(id, false); })),
+                item("Redo").enabled(can_redo).on_select(act(|ui, id| { ui.undo(id, true); })),
+                MenuItem::separator(),
+                item("Cut").enabled(selected).on_select(act(crate::ui::Ui::edit_cut)),
+                item("Copy").icon(crate::icons::Icon::Copy).enabled(selected).on_select(act(crate::ui::Ui::edit_copy)),
+                item("Paste").icon(crate::icons::Icon::ClipboardPaste).on_select(act(crate::ui::Ui::edit_paste)),
+                MenuItem::separator(),
+                item("Select all").on_select(act(crate::ui::Ui::edit_select_all)),
+            ]
+        });
+        super::menus::attach_context(cx, field, items);
+    }
     {
         let mut ui = cx.ui.borrow_mut();
         ui.set_focus_target(field, text);

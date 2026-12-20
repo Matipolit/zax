@@ -3332,3 +3332,32 @@ fn what_is_selected_says_where_in_its_text() {
     c.clear_selection();
     assert!(c.selected().is_none(), "cleared");
 }
+
+#[test]
+fn a_fields_right_press_offers_cut_copy_and_paste() {
+    let mut value = None;
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let v = cx.signal("some words".to_string());
+        value = Some(v);
+        column((text_input().value(v),)).padding(20.0).align_start()
+    });
+    d.update();
+    let value = value.unwrap();
+    let id = node(&d, "some words");
+    d.ui.borrow_mut().set_focus(Some(id));
+    d.ui.borrow_mut().set_selection(id, 0..4);
+    let b = d.ui.borrow().bounds(id);
+    d.pointer_move(b.x + 10.0, b.y + 5.0);
+    d.press_button(crate::MouseButton::Secondary);
+    d.release_button(crate::MouseButton::Secondary);
+    d.update();
+    for label in ["Cut", "Copy", "Paste", "Select all"] {
+        assert!(d.ui.borrow().find_text(label).is_some(), "{label} offered");
+    }
+    assert_eq!(d.ui.borrow().selection(id), Some(0..4), "the selection stays");
+    let popup = d.ui.borrow().popups()[0];
+    d.pointer_surface(Some(popup));
+    click(&mut d, "Cut");
+    assert_eq!(d.take_copy().as_deref(), Some("some"));
+    assert_eq!(value.get_untracked(), " words");
+}

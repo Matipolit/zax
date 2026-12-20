@@ -104,6 +104,7 @@ fn main() {
     the keyboard. Ctrl+Z and Ctrl+Shift+Z (Ctrl+Y) take back and redo a word of typing, a run of
     Backspace or a paste at a time; Shift+Insert pastes, Ctrl+Insert copies, Shift+Delete cuts.
     The caret blinks at Plasma's rate and rests, lit, after 10 s without typing.
+    A right press on a field opens its editing menu (Undo, Redo, Cut, Copy, Paste, Select all).
   - Tab and Shift+Tab move the keyboard through the fields and what takes a click
     (`.tab_stop(bool)` to say otherwise): what Tab came to shows a ring, and Space or Enter
     clicks it.
