@@ -941,6 +941,19 @@ fn a_scroll_area_in_a_growing_column_scrolls_and_what_follows_it_stays_in_the_wi
 }
 
 #[test]
+fn a_view_growing_in_a_row_keeps_its_height() {
+    use crate::ViewExt;
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..100).map(row_text));
+        column((row((text("tall\nhead").grow(1.0), text("x"))), scroll(for_rows(rows, |r: Signal<String>| text(move || r.get()))).grow(1.0))).grow(1.0)
+    });
+    let ui = d.ui.borrow();
+    let head = ui.bounds(ui.find_text("tall\nhead").unwrap());
+    let line = Theme::default().type_scale.body.line;
+    assert!(head.h >= 2.0 * line - 0.01, "two lines tall, though the list below wants the room: {head:?}");
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);

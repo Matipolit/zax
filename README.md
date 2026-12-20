@@ -229,7 +229,7 @@ fn main() {
 - **Modifiers on every view** (`ViewExt`):
   - layout: `padding`, `padding_xy`, `gap`, `size`, `width` and `height` (values or signals),
     `min_width`, `min_height`, `max_width`, `grow` (which also lets it be smaller than what it
-    holds), `align_center`, `align_start`, `justify_center`,
+    holds along the way it grows), `align_center`, `align_start`, `justify_center`,
     `justify_between`
   - paint: `background`, `border`, `radius`, `shadow`, `visible` (hidden keeps its space),
     `clip`

@@ -866,6 +866,28 @@ impl Ui {
 
     /// `children` become `parent`'s, in this order; children it had before and doesn't keep
     /// are detached, not removed.
+    /// A child that grows along `parent`'s main axis (`ViewExt::grow`) may also be smaller than
+    /// what it holds along it, unless it says how small: a scroll area inside it then scrolls,
+    /// instead of the child taking its content's length (CSS's automatic minimum). Across the
+    /// axis it keeps that minimum: a field growing in a row stays as tall as its text.
+    fn let_growers_shrink(&mut self, parent: NodeId, children: &[NodeId]) {
+        let row = matches!(self.taffy.style(self.node(parent).taffy).map(|s| s.flex_direction), Ok(taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse));
+        for &c in children {
+            let t = self.node(c).taffy;
+            let Ok(style) = self.taffy.style(t) else { continue };
+            let along = if row { style.min_size.width } else { style.min_size.height };
+            if style.flex_grow > 0.0 && along == taffy::LengthPercentageAuto::auto() {
+                let mut style = style.clone();
+                if row {
+                    style.min_size.width = taffy::LengthPercentageAuto::length(0.0);
+                } else {
+                    style.min_size.height = taffy::LengthPercentageAuto::length(0.0);
+                }
+                let _ = self.taffy.set_style(t, style);
+            }
+        }
+    }
+
     pub fn set_children(&mut self, parent: NodeId, children: &[NodeId]) {
         let n = self.node(parent).children.len();
         self.splice_children(parent, 0..n, children);
@@ -875,6 +897,7 @@ impl Ui {
     /// are detached, not removed. The rest stay as they are: inserting a row into a long list
     /// touches the row, not the list.
     pub fn splice_children(&mut self, parent: NodeId, range: std::ops::Range<usize>, new: &[NodeId]) {
+        self.let_growers_shrink(parent, new);
         let old: Vec<NodeId> = self.node(parent).children[range.clone()].to_vec();
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
