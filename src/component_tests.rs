@@ -1140,6 +1140,7 @@ fn a_stripe_is_drawn_down_the_left_edge_inside_the_box() {
     assert_eq!(quads.len(), 1);
     let [x0, y0, x1, y1] = quads[0].rect;
     assert_eq!((x0, y0, x1 - x0, y1 - y0), (bounds.x, bounds.y, 3.0, bounds.h));
+    assert_eq!(quads[0].params[0], 0.0, "square ends: the stripes of rows one under the other meet with no notch");
 }
 
 #[test]

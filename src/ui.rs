@@ -2486,7 +2486,9 @@ impl Ui {
         if let Some(c) = d.stripe {
             let w = (STRIPE * k).round().max(1.0);
             let bar = Rect { x1: r.x0 + w as i32, ..r };
-            push(out, Instance::quad(bar, c, w / 2.0, 0.0));
+            // Square at its ends: the stripes of rows one under the other (a message's) meet as
+            // one, with no notch where rounded ends would.
+            push(out, Instance::quad(bar, c, 0.0, 0.0));
         }
         match &n.kind {
             Kind::Box => {}
