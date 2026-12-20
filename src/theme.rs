@@ -6,6 +6,7 @@
 //! light or dark, and the fonts come from Plasma (`kdeglobals`), read once at start.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::motion::{Ease, Transition, to_linear, to_srgb};
 use crate::ui::{Color, rgb};
@@ -137,6 +138,17 @@ pub struct Theme {
     /// How far a notch of the mouse wheel scrolls, logical pixels: Plasma's lines a notch
     /// (`WheelScrollLines`, 3 unless set) of Qt's 20 px.
     pub wheel_step: f32,
+    /// How long the caret shows, then hides, while it blinks (Plasma's `CursorBlinkRate`, half
+    /// of it; 500 ms otherwise). Zero: it doesn't blink.
+    pub caret_blink: Duration,
+    /// After this long without typing or moving it, the caret stops blinking and stays lit (10 s,
+    /// as Qt and GTK do).
+    pub caret_rest: Duration,
+    /// The ring around a view that has the keyboard focus from Tab (a button, a row).
+    pub focus_ring: Color,
+    /// Animations off (Plasma's `AnimationDurationFactor=0`): animated values go to their targets
+    /// at once and spinners stand still. Set it to override what Plasma says.
+    pub reduced_motion: bool,
     /// The accent as given, before it was fitted to the mode.
     given_accent: Color,
 }
@@ -148,6 +160,8 @@ const WHEEL_LINES: u32 = 3;
 
 /// Without Plasma's: a blue accent, dark, the generic families.
 const DEFAULT_ACCENT: u32 = 0x3b82f6;
+/// Without Plasma's: Qt's default flash time, 1 s, shown half of it.
+const CARET_BLINK: Duration = Duration::from_millis(500);
 
 impl Default for Theme {
     fn default() -> Theme {
@@ -213,6 +227,10 @@ impl Theme {
                 gentle: Transition::Spring { response: 0.45, damping: 0.8 },
             },
             wheel_step: WHEEL_LINES as f32 * WHEEL_LINE,
+            caret_blink: CARET_BLINK,
+            caret_rest: Duration::from_secs(10),
+            focus_ring: fitted,
+            reduced_motion: false,
             given_accent: accent,
         }
     }
@@ -231,18 +249,26 @@ impl Theme {
     pub(crate) fn from_plasma_text(text: &str) -> Theme {
         let p = parse_kdeglobals(text);
         let dark = p.window.is_none_or(|w| luminance(w) < 0.5);
-        let t = Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or(""));
-        Theme { wheel_step: p.wheel_lines.unwrap_or(WHEEL_LINES) as f32 * WHEEL_LINE, ..t }
+        let theme = Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or("")).reduced_motion(p.reduced_motion);
+        // Qt's flash time is a whole blink, shown and hidden, within 200 ms and 2 s; 0 is steady.
+        let blink = p.blink.map_or(CARET_BLINK, |ms| if ms <= 0 { Duration::ZERO } else { Duration::from_millis(ms.clamp(200, 2000) as u64 / 2) });
+        Theme { caret_blink: blink, wheel_step: p.wheel_lines.unwrap_or(WHEEL_LINES) as f32 * WHEEL_LINE, ..theme }
     }
 
-    /// The same accent and fonts, light.
+    /// The same accent and fonts (and caret), light.
     pub fn light(self) -> Theme {
-        Theme { wheel_step: self.wheel_step, ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font) }
+        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, wheel_step: self.wheel_step, ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion) }
     }
 
-    /// The same accent and fonts, dark.
+    /// The same accent and fonts (and caret), dark.
     pub fn dark(self) -> Theme {
-        Theme { wheel_step: self.wheel_step, ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font) }
+        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, wheel_step: self.wheel_step, ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion) }
+    }
+
+    /// With animations off, or on, whatever Plasma says (an app's own setting).
+    pub fn reduced_motion(mut self, on: bool) -> Theme {
+        self.reduced_motion = on;
+        self
     }
 }
 
@@ -254,6 +280,10 @@ pub(crate) struct Plasma {
     pub font: Option<String>,
     pub fixed: Option<String>,
     pub wheel_lines: Option<u32>,
+    /// `[KDE] CursorBlinkRate`: a whole blink, ms (what Plasma hands Qt as its flash time).
+    pub blink: Option<i32>,
+    /// `[KDE] AnimationDurationFactor=0`: animations off.
+    pub reduced_motion: bool,
 }
 
 pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
@@ -275,6 +305,8 @@ pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
             ("General", "font") => p.font = family(value),
             ("General", "fixed") => p.fixed = family(value),
             ("KDE", "WheelScrollLines") => p.wheel_lines = value.parse().ok().filter(|&n| n > 0),
+            ("KDE", "CursorBlinkRate") => p.blink = value.parse().ok(),
+            ("KDE", "AnimationDurationFactor") => p.reduced_motion = value.parse::<f32>().is_ok_and(|f| f <= 0.0),
             _ => {}
         }
     }
@@ -441,6 +473,16 @@ font=Ubuntu Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
         assert_eq!(t.wheel_step, 100.0);
         assert_eq!(t.light().wheel_step, 100.0, "kept in the other mode");
         assert_eq!(Theme::from_plasma_text("[KDE]\nWheelScrollLines=0\n").wheel_step, 60.0);
+    }
+
+    #[test]
+    fn kdeglobals_gives_the_caret_blink() {
+        assert_eq!(Theme::from_plasma_text(SAMPLE).caret_blink, Duration::from_millis(500), "unsaid: Qt's 1 s");
+        let blink = |rate: &str| Theme::from_plasma_text(&format!("{SAMPLE}\n[KDE]\nCursorBlinkRate={rate}\n")).caret_blink;
+        assert_eq!(blink("1200"), Duration::from_millis(600));
+        assert_eq!(blink("0"), Duration::ZERO, "steady");
+        assert_eq!(blink("50"), Duration::from_millis(100), "at least 200 ms a blink");
+        assert_eq!(Theme::from_plasma_text(&format!("{SAMPLE}\n[KDE]\nCursorBlinkRate=1200\n")).light().caret_blink, Duration::from_millis(600));
     }
 
     #[test]

@@ -248,6 +248,21 @@ pub fn animated_by<T: Animatable>(target: Prop<T>, transition: impl Fn(&T) -> Tr
     animated_with(target, Rc::new(transition))
 }
 
+thread_local! {
+    static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether motion is reduced on this thread (the window's theme says so, `Theme::reduced_motion`):
+/// animated values go to their targets at once, and spinners stand still.
+pub fn reduced() -> bool {
+    REDUCED.with(|r| r.get())
+}
+
+/// Reduces motion, or not, on this thread: the driver sets it from the theme before building.
+pub fn set_reduced(on: bool) {
+    REDUCED.with(|r| r.set(on));
+}
+
 fn animated_with<T: Animatable>(target: Prop<T>, transition: Rc<dyn Fn(&T) -> Transition>) -> Signal<T> {
     let initial = target.get_untracked();
     let out = reactive::signal(initial.clone());
@@ -278,7 +293,7 @@ fn animated_with<T: Animatable>(target: Prop<T>, transition: Rc<dyn Fn(&T) -> Tr
             if value == state.1 {
                 return;
             }
-            let transition = transition(&value);
+            let transition = if reduced() { Transition::None } else { transition(&value) };
             if transition == Transition::None {
                 for (c, g) in state.0.iter_mut().zip(value.channels()) {
                     *c = Channel::still(g, now);

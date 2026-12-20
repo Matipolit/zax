@@ -75,12 +75,12 @@ pub use icons::{Glyph, Icon, filled};
 pub use keys::{Key, KeyEvent, Mods};
 pub use reactive::Signal;
 pub use mail::Sender;
-pub use ui::{Align, Color, CursorShape, EditMode, LineTint, NodeId, PopupInfo, PopupSpec, Side, Stroke, WindowRequest, rgb};
+pub use ui::{Align, Click, Color, CursorShape, Drag, DragPhase, EditMode, LineTint, MouseButton, NodeId, PopupInfo, PopupSpec, Side, Stroke, Wheel, WindowRequest, rgb};
 pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space};
 pub use view::{AnyView, Clipboard, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq, WindowControl};
 pub use motion::{Ease, Transition};
 pub use text::{Span, SpanStyle, span};
-pub use components::{MenuItem, PanelPart, PickList, pick_list, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};
+pub use components::{FieldControl, MenuItem, PanelPart, PickList, pick_list, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};
 pub use widgets::{Editor, Popup, Rows, ScrollControl, Strokes, Switch, column, editor, for_each, for_rows, icon, rich, row, scroll, spinner, strokes, switch, text};
 
 #[cfg(test)]

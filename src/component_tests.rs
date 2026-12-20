@@ -2882,3 +2882,293 @@ fn a_click_that_comes_with_the_pointer_entering_still_clicks() {
     d.update();
     assert_eq!(clicks.get(), 1);
 }
+
+#[test]
+fn markdown_streaming_shows_an_end_mark_after_its_last_text() {
+    let on = crate::reactive::signal(true);
+    let mut src = None;
+    let mut d = button_driver(|cx| {
+        let s = cx.signal("para one\n\n- item".to_owned());
+        src = Some(s);
+        crate::AnyView::new(markdown(s).end_mark(on).width(400.0))
+    });
+    assert!(d.ui.borrow().find_text("item\u{258D}").is_some(), "after the last item's text");
+    assert!(d.ui.borrow().find_text("para one").is_some(), "not after the others");
+    src.unwrap().set("para one\n\n```\ncode\n```".into());
+    d.update();
+    assert!(d.ui.borrow().find_text("para one").is_some(), "ending in code: none");
+    src.unwrap().set("para one".into());
+    on.set(false);
+    d.update();
+    assert!(d.ui.borrow().find_text("para one").is_some(), "streaming over: gone");
+}
+
+#[test]
+fn markdown_takes_a_colour_for_all_its_text() {
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let d = button_driver(|_| crate::AnyView::new(markdown("plain and **bold**").color(red).italic().width(400.0)));
+    let id = node(&d, "plain and bold");
+    let glyphs = d.ui.borrow().text_glyphs(id);
+    assert!(!glyphs.is_empty() && glyphs.iter().all(|g| g.color == red), "every glyph red");
+}
+
+#[test]
+fn a_path_elided_in_the_middle_keeps_its_file_name() {
+    let path = "/home/someone/projects/a-long-project-name/src/components/widgets.rs";
+    let d = button_driver(|_| crate::AnyView::new(text(path).elide_middle().width(200.0)));
+    let ui = d.ui.borrow();
+    let shown = ui.shown_text(ui.find_text(path).unwrap()).unwrap();
+    assert!(shown.ends_with("/widgets.rs") && shown.starts_with("/home") && shown.contains('\u{2026}'), "{shown}");
+}
+
+#[test]
+fn a_wrapping_row_flows_onto_more_lines() {
+    let d = button_driver(|_| crate::AnyView::new(crate::row((text("first chip"), text("second chip"), text("third chip"))).gap(8.0).wrap().width(180.0)));
+    let ui = d.ui.borrow();
+    let (a, c) = (ui.bounds(ui.find_text("first chip").unwrap()), ui.bounds(ui.find_text("third chip").unwrap()));
+    assert!(c.y > a.y + a.h - 0.5, "the third on a line below: {a:?} {c:?}");
+    assert!((c.x - a.x).abs() < 0.5, "from the start: {a:?} {c:?}");
+}
+
+// Editing: undo, keys, control, Tab, suggestions that act, menu extras.
+
+use crate::Mods;
+use std::cell::RefCell;
+
+fn field_driver(make: impl FnOnce(Signal<String>, crate::FieldControl) -> crate::AnyView + 'static) -> (Driver, Signal<String>, crate::FieldControl) {
+    let mut out = None;
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        let c = crate::FieldControl::new();
+        out = Some((v, c.clone()));
+        column((make(v, c), crate::button("Other"))).padding(20.0).gap(20.0).align_start()
+    });
+    d.update();
+    let (v, c) = out.unwrap();
+    (d, v, c)
+}
+
+#[test]
+fn ctrl_z_takes_back_a_word_at_a_time_and_ctrl_shift_z_does_it_again() {
+    let (mut d, value, c) = field_driver(|v, c| crate::AnyView::new(crate::text_area().value(v).control(c)));
+    c.focus();
+    type_text(&mut d, "hello world");
+    press_key(&mut d, KeyEvent::typed("z").ctrl());
+    assert_eq!(value.get_untracked(), "hello ");
+    press_key(&mut d, KeyEvent::typed("z").ctrl());
+    assert_eq!(value.get_untracked(), "");
+    press_key(&mut d, KeyEvent { key: Key::Char('Z'), mods: Mods::CTRL_SHIFT, text: None, repeat: false });
+    assert_eq!(value.get_untracked(), "hello ");
+    press_key(&mut d, KeyEvent::typed("y").ctrl());
+    assert_eq!(value.get_untracked(), "hello world");
+}
+
+#[test]
+fn shift_insert_pastes_and_ctrl_insert_copies() {
+    let (mut d, value, c) = field_driver(|v, c| crate::AnyView::new(crate::text_input().value(v).control(c)));
+    c.focus();
+    type_text(&mut d, "abc");
+    c.select_all();
+    press_key(&mut d, KeyEvent::key(Key::Insert).ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("abc"));
+    press_key(&mut d, KeyEvent::key(Key::Insert).shift());
+    assert!(d.wants_paste(), "a paste asked for");
+    d.paste("xyz");
+    d.update();
+    assert_eq!(value.get_untracked(), "xyz");
+}
+
+#[test]
+fn a_field_control_focuses_puts_the_caret_and_inserts() {
+    let blurred = Rc::new(Cell::new(0u32));
+    let b = blurred.clone();
+    let (mut d, value, c) = field_driver(move |v, c| crate::AnyView::new(crate::text_area().value(v).control(c).on_blur(move || b.set(b.get() + 1))));
+    value.set("draft".into());
+    d.update();
+    assert!(!c.focused().get_untracked());
+    c.focus();
+    d.update();
+    assert!(c.focused().get_untracked(), "it has the keyboard");
+    assert!(d.ui.borrow().text_focus().unwrap().get_untracked(), "a field has the keyboard");
+    c.caret_to_end();
+    c.insert("\n> quoted");
+    d.update();
+    assert_eq!(value.get_untracked(), "draft\n> quoted");
+    press_key(&mut d, KeyEvent::typed("z").ctrl());
+    assert_eq!(value.get_untracked(), "draft", "an insert is a step");
+    click(&mut d, "Other");
+    assert_eq!(blurred.get(), 1, "leaving it runs on_blur once");
+    assert!(!d.ui.borrow().text_focus().unwrap().get_untracked());
+}
+
+#[test]
+fn tab_moves_the_focus_with_a_ring_and_enter_clicks() {
+    let clicks = Rc::new(Cell::new(0u32));
+    let k = clicks.clone();
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), move |_| {
+        column((crate::text_input().autofocus(true), button("First").on_click(move || k.set(k.get() + 1)), button("Second").on_click(|| {}))).padding(20.0).gap(8.0).align_start()
+    });
+    d.update();
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    let first = d.ui.borrow().ring();
+    assert!(first.is_some(), "Tab from the field to the first button, ringed");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(clicks.get(), 1, "Enter clicks it");
+    press_key(&mut d, KeyEvent::typed(" "));
+    assert_eq!(clicks.get(), 2, "and Space");
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    assert!(d.ui.borrow().ring().is_some_and(|r| Some(r) != first), "on to the second");
+    press_key(&mut d, KeyEvent::key(Key::Tab).shift());
+    assert_eq!(d.ui.borrow().ring(), first, "Shift+Tab goes back");
+    d.pointer_move(400.0, 280.0);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(d.ui.borrow().ring(), None, "a press puts the ring out");
+}
+
+fn acting(text: &str, caret: usize) -> Option<Suggestions> {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    if !text.starts_with('/') || caret < 1 || caret > end {
+        return None;
+    }
+    let mut items: Vec<_> = (0..20).map(|i| suggestion(format!("/cmd{i:02}")).hint("<arg>").insert(format!("/cmd{i:02} "))).collect();
+    items.insert(0, suggestion("/clear").acts().insert("/clear"));
+    Some(Suggestions { range: 0..end, items: items.into_iter().filter(|s| s.label.starts_with(&text[..end])).collect() })
+}
+
+#[test]
+fn a_long_list_of_suggestions_all_show_and_one_that_acts_passes_enter_on() {
+    let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+    let s = sent.clone();
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 600), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        let area = crate::text_area().value(v).suggest(acting).autofocus(true).on_key(move |ev| {
+            if ev.key == Key::Enter && ev.mods == Mods::NONE {
+                s.borrow_mut().push(v.get_untracked());
+                return true;
+            }
+            false
+        });
+        column((text("top"), area)).padding(20.0).gap(400.0).align_start()
+    });
+    d.update();
+    let value = sig.unwrap();
+    type_text(&mut d, "/");
+    assert!(shown(&d, "/cmd19"), "past eight, all of them, in a list that scrolls");
+    assert!(d.ui.borrow().find_text("<arg>").is_some(), "with their hints");
+    for _ in 0..19 {
+        press_key(&mut d, KeyEvent::key(Key::Down));
+    }
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    assert_eq!(value.get_untracked(), "/cmd18 ", "the highlight went down the list");
+    assert!(sent.borrow().is_empty(), "taking an ordinary one sends nothing");
+    value.set(String::new());
+    d.update();
+    type_text(&mut d, "/cl");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(*sent.borrow(), ["/clear"], "one that acts is put in, then Enter goes on");
+}
+
+#[test]
+fn a_menu_item_shows_a_coloured_detail_and_bold_label() {
+    let amber = [1.0, 0.6, 0.0, 1.0];
+    let mut d = button_driver(|cx| {
+        let open = cx.signal(true);
+        crate::AnyView::new(button("Profiles").menu(open, move || vec![item("Work").bold().checked(true), item("Home").detail_colored("3 waiting", amber).tooltip("Your home profile")]))
+    });
+    d.update();
+    assert!(d.ui.borrow().find_text("3 waiting").is_some());
+    let id = node(&d, "3 waiting");
+    assert!(d.ui.borrow().text_glyphs(id).iter().all(|g| g.color == amber));
+}
+
+// The pointer: other buttons, context menus, drags, the wheel.
+
+use crate::{Drag, DragPhase, MouseButton, Wheel};
+
+#[test]
+fn a_right_click_opens_a_menu_at_the_pointer_and_leaves_the_selection() {
+    let log: Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+    let l = log.clone();
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), move |_| {
+        let l = l.clone();
+        column((crate::selectable("some words to select").context_menu(move || {
+            let l = l.clone();
+            vec![item("Copy").on_select(move || l.borrow_mut().push("Copy".into()))]
+        }),))
+        .padding(20.0)
+        .align_start()
+    });
+    d.update();
+    let t = node(&d, "some words to select");
+    let b = d.ui.borrow().bounds(t);
+    // Select it all with a triple press, then right-click inside it.
+    d.pointer_move(b.x + 10.0, b.y + 5.0);
+    for _ in 0..3 {
+        d.press();
+        d.release();
+    }
+    d.update();
+    let before = d.ui.borrow().selection(t);
+    assert!(before.as_ref().is_some_and(|r| !r.is_empty()), "selected: {before:?}");
+    d.pointer_move(b.x + 40.0, b.y + 8.0);
+    d.press_button(MouseButton::Secondary);
+    d.release_button(MouseButton::Secondary);
+    d.update();
+    let popups = d.ui.borrow().popups();
+    assert_eq!(popups.len(), 1, "a menu opened");
+    let anchor = d.ui.borrow().popup_info(popups[0]).unwrap().anchor;
+    assert_eq!((anchor[0], anchor[1]), ((b.x + 40.0).round() as i32, (b.y + 8.0).round() as i32), "at the pointer");
+    assert_eq!(d.ui.borrow().selection(t), before, "the selection stays");
+}
+
+#[test]
+fn a_drag_is_told_its_start_moves_and_end_even_outside_its_view() {
+    let seen: Rc<std::cell::RefCell<Vec<Drag>>> = Default::default();
+    let s = seen.clone();
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), move |_| {
+        let s = s.clone();
+        column((column(()).size(8.0, 200.0).cursor(crate::CursorShape::ColResize).on_drag(move |g| s.borrow_mut().push(g)),)).padding(20.0).align_start()
+    });
+    d.update();
+    d.pointer_move(24.0, 50.0);
+    d.press();
+    d.pointer_move(60.0, 50.0);
+    d.pointer_move(300.0, 280.0);
+    d.release();
+    let seen = seen.borrow();
+    let phases: Vec<DragPhase> = seen.iter().map(|g| g.phase).collect();
+    assert_eq!(phases, [DragPhase::Start, DragPhase::Move, DragPhase::Move, DragPhase::End]);
+    assert_eq!(seen[0].start, (4.0, 30.0), "from its corner");
+    assert_eq!(seen[1].delta, (36.0, 0.0));
+    assert_eq!(seen[2].total(), (276.0, 230.0), "past its box and on");
+}
+
+#[test]
+fn ctrl_wheel_goes_to_a_view_that_takes_it_and_alt_scrolls_sideways() {
+    let zoom: Rc<Cell<f32>> = Rc::default();
+    let z = zoom.clone();
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), move |_| {
+        let z = z.clone();
+        let long: String = (0..100).map(|i| format!("line {i} {}\n", "wide ".repeat(30))).collect();
+        crate::scroll(text(long)).both().grow(1.0).on_wheel(move |w: Wheel| {
+            if w.mods.ctrl {
+                z.set(z.get() - w.notches.1);
+                return true;
+            }
+            false
+        })
+    });
+    d.update();
+    d.pointer_move(100.0, 100.0);
+    d.modifiers(crate::Mods::CTRL);
+    d.wheel(0.0, -1.0, Instant::now());
+    assert_eq!(zoom.get(), 1.0, "Ctrl and the wheel: the view took it");
+    d.modifiers(crate::Mods { alt: true, ..crate::Mods::NONE });
+    assert!(d.wheel(0.0, 1.0, Instant::now()), "Alt and the wheel scroll sideways");
+    d.modifiers(crate::Mods::SHIFT);
+    assert!(d.wheel(0.0, 1.0, Instant::now()), "Shift and the wheel scroll a page");
+}

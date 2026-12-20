@@ -77,6 +77,12 @@ pub(super) struct ScrollState {
     viewport: f32,
     /// Where its content was asked to show from before it was laid out (`scroll_to_y`).
     pending_y: Option<f32>,
+    /// What it was asked to bring into view (`scroll_to_view`), and where: 0 its top at the
+    /// view's top, 1 its bottom at the view's bottom, 0.5 centred. Kept until it is laid out where
+    /// it was aimed at: a row far away had only an estimated place.
+    pub(super) aim: Option<(NodeId, f32)>,
+    /// Its scrollbars always as wide as when hot, over a faint track (`Scroll::tracked`).
+    pub(super) tracked: bool,
 }
 
 impl ScrollState {
@@ -158,16 +164,27 @@ impl ScrollState {
         }
     }
 
-    /// Its scrollbars' thumbs for its box `b` (in its surface), physical: horizontal, vertical.
-    /// Its scrollbars' thumbs, for an area at `b` (logical, in its surface) scaled by `zoom`.
-    /// Its scrollbars' thumbs, in `colors` (at rest, and hovered or dragged).
-    pub(super) fn thumbs(&self, b: LRect, zoom: f32, scale: f32, colors: (Color, Color)) -> [Option<Instance>; 2] {
-        Axis::BOTH.map(|axis| {
-            bar(b, zoom, self, axis).map(|(_, t)| {
-                let color = if self.hot[axis.index()] { colors.1 } else { colors.0 };
-                Instance::quad(t.snap(scale), color, t.w.min(t.h) * scale / 2.0, 0.0)
-            })
-        })
+    /// Its scrollbars, for an area at `b` (logical, in its surface) scaled by `zoom`, physical, in
+    /// `colors` (at rest, and hovered or dragged): each one's track if it shows one, then its
+    /// thumb.
+    pub(super) fn thumbs(&self, b: LRect, zoom: f32, scale: f32, colors: (Color, Color)) -> Vec<Instance> {
+        let mut out = Vec::new();
+        for axis in Axis::BOTH {
+            let Some((_, t)) = bar(b, zoom, self, axis) else { continue };
+            let color = if self.hot[axis.index()] { colors.1 } else { colors.0 };
+            let radius = t.w.min(t.h) * scale / 2.0;
+            if self.tracked {
+                // The track: the thumb's strip the whole way along, faint.
+                let track = match axis {
+                    Axis::Y => LRect::new(t.x, b.y, t.w, b.h - if overflows(self, LRect::new(0.0, 0.0, b.w / zoom, b.h / zoom), Axis::X) { BAR_ZONE * zoom } else { 0.0 }),
+                    Axis::X => LRect::new(b.x, t.y, b.w - if overflows(self, LRect::new(0.0, 0.0, b.w / zoom, b.h / zoom), Axis::Y) { BAR_ZONE * zoom } else { 0.0 }, t.h),
+                };
+                let [r, g, bl, a] = colors.0;
+                out.push(Instance::quad(track.snap(scale), [r, g, bl, a * 0.3], radius, 0.0));
+            }
+            out.push(Instance::quad(t.snap(scale), color, radius, 0.0));
+        }
+        out
     }
 }
 
@@ -218,9 +235,11 @@ fn own_bar(b: LRect, state: &ScrollState, axis: Axis) -> Option<(LRect, LRect)> 
     let track_len = len - if overflows(state, b, other) { BAR_ZONE } else { 0.0 };
     let s = state.scroller(axis);
     let overflow = content - len;
-    let thickness = if state.hot[axis.index()] { THUMB_WIDE } else { THUMB_WIDTH };
+    let thickness = if state.hot[axis.index()] || state.tracked { THUMB_WIDE } else { THUMB_WIDTH };
+    // A tracked bar's thumb may be as short as a twentieth of its track, as Qt's.
+    let shortest = if state.tracked { (track_len * 0.05).max(thickness * 2.0) } else { THUMB_MIN };
     // Stretched past an edge, the thumb shortens against it, as on iOS.
-    let thumb_len = ((track_len * len / content).max(THUMB_MIN) - s.overscroll().abs()).clamp(thickness * 2.0, track_len);
+    let thumb_len = ((track_len * len / content).max(shortest) - s.overscroll().abs()).clamp(thickness * 2.0, track_len);
     let at = (track_len - thumb_len) * s.position().clamp(0.0, overflow) / overflow;
     Some(match axis {
         Axis::Y => (
@@ -309,6 +328,112 @@ impl Ui {
         let s = state.scroller(Axis::Y);
         let d = y.clamp(0.0, s.max().max(0.0)) - s.position();
         self.scroll_axis_by(id, Axis::Y, d)
+    }
+
+    /// Brings `target` (inside it) into view, `align` saying where: 0 its top at the top of what
+    /// shows, 1 its bottom at the bottom, 0.5 centred, as far as the content goes. A row of a list
+    /// far from the view has only an estimated place: the next layout passes lay out the rows
+    /// around it and aim again until it lands where asked. It stops following its end.
+    pub fn scroll_to_view(&mut self, id: NodeId, target: NodeId, align: f32) -> bool {
+        let Some(state) = self.state_mut(id) else { return false };
+        state.aim = Some((target, align.clamp(0.0, 1.0)));
+        state.pinned = false;
+        if !self.aiming.contains(&id) {
+            self.aiming.push(id);
+        }
+        self.mark_dirty(id);
+        true
+    }
+
+    /// Scrolls area `id` the least that shows all of `target` (a highlighted row moved off the
+    /// view); nothing if it shows already.
+    pub fn scroll_into_view(&mut self, id: NodeId, target: NodeId) -> bool {
+        let Some((y, h)) = self.place_in_area(id, target) else { return false };
+        let Some(state) = self.state(id) else { return false };
+        let (top, view) = (state.scroller(Axis::Y).position(), state.viewport);
+        if view <= 0.0 {
+            return false;
+        }
+        if y < top {
+            self.scroll_to_view(id, target, 0.0)
+        } else if y + h > top + view {
+            self.scroll_to_view(id, target, 1.0)
+        } else {
+            false
+        }
+    }
+
+    /// The `i`th row of the first list in scroll area `id` (searched depth first).
+    pub fn list_row_in(&self, id: NodeId, i: usize) -> Option<NodeId> {
+        let n = self.get(id)?;
+        if n.list.is_some() {
+            return n.children.get(i).copied();
+        }
+        n.children.iter().find_map(|&c| self.list_row_in(c, i))
+    }
+
+    /// Where `target` is in scroll area `area`'s content (logical), and how tall, from the last
+    /// Taffy pass (a list's row by its place in the stack); `None` if it isn't inside it.
+    fn place_in_area(&self, area: NodeId, target: NodeId) -> Option<(f32, f32)> {
+        let t = self.get(target)?;
+        let h = if t.wrapper.is_some() { t.row_h } else { self.taffy.layout(t.taffy).ok()?.size.height };
+        let (mut y, mut cur) = (0.0, target);
+        loop {
+            let n = self.get(cur)?;
+            let parent = n.parent?;
+            y += self.taffy_loc(cur, self.taffy.layout(n.taffy).ok()?).1;
+            if parent == area {
+                return Some((y, h));
+            }
+            cur = parent;
+        }
+    }
+
+    /// Takes the scroll areas aiming at something (`scroll_to_view`) to where it now is, after a
+    /// Taffy pass: returns whether one moved, which may bring rows near the view that need laying
+    /// out. One whose target is laid out where it aims is done.
+    pub(super) fn apply_aims(&mut self) -> bool {
+        let mut moved = false;
+        for area in self.aiming.clone() {
+            let aim = self.get(area).and_then(|n| n.scroll.as_deref()).and_then(|s| s.aim);
+            let Some((target, align)) = aim else {
+                self.aiming.retain(|&a| a != area);
+                continue;
+            };
+            let Some((y, h)) = self.place_in_area(area, target) else {
+                self.state_mut(area).unwrap().aim = None;
+                self.aiming.retain(|&a| a != area);
+                continue;
+            };
+            let layout = *self.taffy.layout(self.node(area).taffy).unwrap();
+            let content = self.node(area).children.iter().fold(0.0f32, |acc, c| {
+                let l = self.taffy.layout(self.node(*c).taffy).unwrap();
+                acc.max(l.location.y + l.size.height)
+            });
+            let view = layout.size.height;
+            let laid = self.get(target).is_some_and(|t| t.wrapper.is_none() || t.row_laid);
+            let state = self.state_mut(area).unwrap();
+            let s = state.scroller_mut(Axis::Y);
+            s.set_bounds(content - view, view, 1.0);
+            let want = (y - align * (view - h)).clamp(0.0, (content - view).max(0.0));
+            let d = want - s.position();
+            if d.abs() > 0.25 {
+                s.jump(d);
+                moved = true;
+            } else if laid && view > 0.0 {
+                state.aim = None;
+                self.aiming.retain(|&a| a != area);
+            }
+        }
+        moved
+    }
+
+    /// Its scrollbars always wide, over a faint track (`Scroll::tracked`).
+    pub fn set_scroll_tracked(&mut self, id: NodeId, on: bool) {
+        if let Some(state) = self.state_mut(id) {
+            state.tracked = on;
+        }
+        self.mark_dirty(id);
     }
 
     /// Keeps it at its end as its content grows, while it is there; it starts there.

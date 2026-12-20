@@ -86,24 +86,40 @@ fn main() {
     `separator()` (`.vertical()`).
   - `toggle(signal)`, `segmented(options, index)`: knob and pill slide by offset.
   - `.menu(open, items)` on any view (`item(label)` with `.icon()`, `.checked()`, `.enabled()`,
-    `.on_select()`; `MenuItem::separator()`), taking the keyboard; `select(options, index)`.
+    `.on_select()`, `.tooltip()`, `.detail()` or `.detail_colored()` at its end, `.bold()`;
+    `MenuItem::separator()`), taking the keyboard; `select(options, index)`.
   - `state_mark(status)` (running, needs you, done, failed, stopped), `elapsed(since, active)`
     (`.ago()`): it wakes only when its text changes, and never while inactive or hidden.
   - `banner(text)` (`.tone()`, `.action()`, `.shown()`): grows open and closed.
   - `text_input()` (`.value`, `.placeholder`, `.autofocus`, `.enabled`), `text_area()`
     (`.max_lines`, `.styling`): grows with its lines, then scrolls, keeping the caret in view;
     `selectable(text)`. Both fields take `.suggest(source)`: completions for the word at the
-    caret (`suggestion(label)` with `.detail()`, `.insert()`), in a popup beside that word; Up and
-    Down, Enter or Tab, Escape, or a click, and the field keeps its focus.
+    caret (`suggestion(label)` with `.hint()` in a column of its own, `.detail()`, `.insert()`,
+    `.acts()`: taken with Enter, Enter goes on to the field, a command sent at once), in a popup
+    beside that word that scrolls when long; Up and Down, Enter or Tab, Escape, or a click, and
+    the field keeps its focus.
+  - Both fields: `.size(TypeSize)`, `.on_focus(f)`, `.on_blur(f)`, `.select_on_focus()`, and
+    `.control(FieldControl::new())` to drive them (`focus()`, `select_all()`, `caret_to_end()`,
+    `select(range)`, `insert(text)`, `focused()`); `cx.text_focus()` says whether any field has
+    the keyboard. Ctrl+Z and Ctrl+Shift+Z (Ctrl+Y) take back and redo a word of typing, a run of
+    Backspace or a paste at a time; Shift+Insert pastes, Ctrl+Insert copies, Shift+Delete cuts.
+    The caret blinks at Plasma's rate and rests, lit, after 10 s without typing.
+  - Tab and Shift+Tab move the keyboard through the fields and what takes a click
+    (`.tab_stop(bool)` to say otherwise): what Tab came to shows a ring, and Space or Enter
+    clicks it.
 - **Blocks** (`GALLERY_PART=6` and `7`):
-  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`, `.highlight()`): paragraphs, headings,
+  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`, `.highlight()`, `.italic()`,
+    `.color(c)` or `.dim()` for all its text, `.end_mark(on)`: an accent `▍` after its last text
+    while a reply streams): paragraphs, headings,
     lists and task lists, quotes, rules, fences, inline styles and links; tables (a column per
     column, as wide as its widest cell, scrolling sideways when wider than the block; the head
     bold on `sunken`, every other row tinted).
     One text per paragraph or item; a new source changes only the blocks that changed (a reply
     streaming sets their texts; a list growing an item builds that item alone).
-  - `code_block(code)` (`.lang()`, `.spans()`, none showing it plain, `.tints()`, `.wrap()`): a copy button whose icon
-    turns to a check for 1.5 s; the code selectable, scrolling sideways unless wrapped.
+  - `code_block(code)` (`.lang()`, `.spans()`, none showing it plain, `.tints()`, `.wrap()`,
+    `.size(px)`): a copy button whose icon turns to a check for 1.5 s; the code selectable,
+    scrolling sideways unless wrapped. `.bare()`: the code alone, no header, frame or padding (a
+    diff inside something that frames it).
   - `disclosure(header, body)` (`.open()`): its body built on first open, growing to its height.
   - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;
     `.corners([…])`, a radius per corner; `.stripe(color)`, a bar down a view's side.
@@ -115,8 +131,12 @@ fn main() {
     state kept; nothing in it is in view, so spinners and clocks stop), `quit()`, `shown()`;
     `cx.on_close(f)` decides what a close request does (hide to a tray instead).
   - `switch(key, build)`: a view built again whenever its key changes (a page per state).
-  - `text_input().password()`; `.elide()` on `text` and `rich`; `strokes(lines)`, lines through
-    points with round caps and joins (graphs).
+  - `text_input().password()`; `.elide()` on `text` and `rich`, or `.elide_middle()` (a path
+    keeps its file name); `strokes(lines)`, lines through points with round caps and joins
+    (graphs).
+  - `.wrap()` on a row: its children flow onto more lines (chips).
+  - Spinners all step on one clock and wake the loop together. `Theme::reduced_motion` (Plasma's
+    `AnimationDurationFactor=0`, or the app's own) stops them and makes animated values jump.
 - **Chat parts, general** (`GALLERY_PART=8`):
   - `.selection_group()` on any view: one selection runs across the selectable texts it holds (a
     drag, Shift and a press, by words or lines after a double or triple press); Ctrl+A takes them
@@ -146,11 +166,15 @@ fn main() {
   `.horizontal()` scrolls sideways instead (the content keeps its own width), and `.both()`
   scrolls both ways, each axis with its own physics and scrollbar. The physics follow iOS
   (`src/scroll.rs`, from `reports/Scrolling physics and overscroll.md`).
+  - **`.tracked()`**: its scrollbar always 8 px wide over a faint track, the thumb as short as a
+    twentieth of it (a long chat or file).
   - **`.follow_end()`** opens at the end and stays there as the content grows, while the view
     rests there: a chat being written. Scrolling away stops following; back at the end it starts
     again.
   - **`.control(ScrollControl::new())`** drives it from a handler (`to_end()`, `to_start()`,
-    `to_y(y)`) and says whether it is within half its height of its end (`near_end()`, a signal
+    `to_y(y)`, `to_row(i, align)` for a row of the list it shows and `to_view(node, align)`, 0
+    the top, 0.5 centred, 1 the bottom: a far row lands exactly, its neighbours laid out on the
+    way) and says whether it is within half its height of its end (`near_end()`, a signal
     set only when that changes): a chat's "newest" button.
   - **Nesting**, as browsers do it (`src/ui/scrolling.rs`): a touchpad gesture attaches each
     axis, at its first push that way, to the innermost area under the pointer that can still move
@@ -234,8 +258,18 @@ fn main() {
   - paint: `background`, `border`, `radius`, `shadow`, `visible` (hidden keeps its space),
     `clip`
   - transform (nothing laid out again): `offset`, `scale`, `opacity`, `layer`
-  - input: `on_click`, `on_key`, `hovered`, `pressed`, `cursor`
-  - `popup(open, Popup::below(), || view)`: a popup beside it while `open` holds
+  - input: `on_click`, `on_key`, `hovered`, `pressed`, `cursor` (with resize, grab, move and
+    zoom shapes); `on_secondary_click(f)`, `on_middle_click(f)`, `on_button_press(button, f)`
+    (a `Click`: the button, where from its corner, the modifiers; no focus moves, no selection
+    is cleared); `context_menu(|| items)`, a menu at the pointer on a right press, its items
+    made as it opens (`cx.clipboard().copy_selection()` for a Copy); `on_drag(f)`, a `Drag`
+    told its start, moves and end, keeping the pointer past its box while held (a splitter);
+    `on_wheel(f)`, offered the wheel with its modifiers before any scroll area (true takes it:
+    Ctrl+wheel zooming).
+  - The wheel scrolls Plasma's `WheelScrollLines` of 20 px a notch (`Theme::wheel_step`), Ctrl or
+    Shift a page, Alt sideways.
+  - `popup(open, Popup::below(), || view)`: a popup beside it while `open` holds;
+    `Popup::at(point)` at a point of it, flipped to stay on screen
   - `measure`: its laid-out size into a signal, for a box that animates toward its content's
     height. If what reads it changes layout, one more pass follows in the same update.
 - **Design values** (`theme`): every colour role (canvas, surfaces, borders, three text
@@ -474,7 +508,6 @@ In rough order:
 - **Step 3 of the components** (`docs/superpowers/specs/2026-12-17-zax-components-design.md`):
   buttons in their kinds, toggle, segmented control, chips, badges, state marks, elapsed time,
   menus and selects on the popups, the text input and area.
-- **Undo** in the editor, and keeping the caret in view inside a scroll area.
 - **Scrolling by moving kept pixels.** A scroll repaints its whole view, and with 4 swapchain
   images each such repaint is drawn into each of them. Following a stream, that is 98.6% of the
   pixels zax draws (0.71% GPU here). Keeping one retained image that is always current, moving
@@ -492,8 +525,6 @@ In rough order:
 - **Automatic layers:** promoting large moving things on their own, once measurements say where
   the line is.
 - **More scrolling features:**
-  - scrolling to keep something in view;
-  - Shift+wheel for sideways scrolling (it needs the keyboard first);
   - tuning the constants by feel on this laptop: touchpad gain, fling cut-off, bounce
     stiffness.
 - **Messages from other threads** (a proxy that wakes the loop), for Kapelle's service events.

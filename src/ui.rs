@@ -26,6 +26,7 @@ use crate::render::{Batch, Instance};
 
 mod caret;
 mod editing;
+mod focus;
 mod groups;
 mod layers;
 mod lint;
@@ -139,6 +140,8 @@ struct TextNode {
     /// characters its shape now keeps, if it was cut, with the width it was cut for.
     elide: bool,
     elided: Option<(usize, f32)>,
+    /// Elided, it is cut in the middle (a path keeps its file name), not at its end.
+    elide_middle: bool,
 }
 
 /// What an elided text ends in.
@@ -323,6 +326,8 @@ struct Node {
     scroll: Option<Box<ScrollState>>,
     /// A selection group: a selection can run across the texts under it (`groups.rs`).
     group: bool,
+    /// Whether Tab stops on it (`focus.rs`): unset, it doesn't.
+    tab: Option<bool>,
 }
 
 /// Where a parent places its children: its content's origin (logical, in the window), the
@@ -447,6 +452,8 @@ pub struct Ui {
     epoch: u32,
     /// The lists, in no order.
     lists: Vec<NodeId>,
+    /// Scroll areas bringing something into view (`scroll_to_view`).
+    aiming: Vec<NodeId>,
     /// Nodes with a `shown_signal`, and whether what is in view may have changed for them.
     watched: Vec<NodeId>,
     views_dirty: bool,
@@ -472,6 +479,11 @@ pub struct Ui {
     on_close: Option<(CloseHandler, Scope)>,
     /// The window was asked to hide: nothing in it is in view (a spinner stops, a clock waits).
     window_hidden: bool,
+    /// The focus came from the keyboard (Tab): the focused view shows its ring (`focus.rs`).
+    focus_visible: bool,
+    pub focus_ring: Color,
+    /// Whether a text the user edits has the focus (made by the driver).
+    text_focus: Option<Signal<bool>>,
 }
 
 /// What the app asks of its window (`Cx::window`): the run loop does it.
@@ -538,6 +550,7 @@ impl Ui {
             visits: Cell::new(Visits::default()),
             epoch: 0,
             lists: Vec::new(),
+            aiming: Vec::new(),
             watched: Vec::new(),
             views_dirty: false,
             raster_pending: false,
@@ -552,6 +565,9 @@ impl Ui {
             window_requests: Vec::new(),
             on_close: None,
             window_hidden: false,
+            focus_visible: false,
+            focus_ring: rgb(0x3b82f6),
+            text_focus: None,
         };
         ui.size_window();
         ui
@@ -702,6 +718,14 @@ impl Ui {
         }
     }
 
+    /// A text node's text.
+    pub fn text_of(&self, id: NodeId) -> Option<&str> {
+        match &self.get(id)?.kind {
+            Kind::Text(t) => Some(&t.text),
+            _ => None,
+        }
+    }
+
     /// Whether it and every view above it are enabled.
     pub fn is_enabled(&self, id: NodeId) -> bool {
         let mut at = Some(id);
@@ -792,6 +816,7 @@ impl Ui {
             disabled: false,
             scroll: None,
             group: false,
+            tab: None,
         };
         self.nodes[id.index as usize] = (id.generation, Some(node));
         self.layout_dirty = true;
@@ -810,13 +835,13 @@ impl Ui {
 
     /// Text set as `style` says.
     pub fn new_styled_text(&mut self, text: &str, style: TextStyle) -> NodeId {
-        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new(), elide: false, elided: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text: text.to_owned(), style, spans: Vec::new(), block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new(), elide: false, elided: None, elide_middle: false })), Style::default())
     }
 
     /// Text made of `spans`, each styled its own way over `style`.
     pub fn new_rich(&mut self, spans: &[Span], style: TextStyle) -> NodeId {
         let (text, spans) = join_spans(spans);
-        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new(), elide: false, elided: None })), Style::default())
+        self.insert(Kind::Text(Box::new(TextNode { text, style, spans, block: None, natural: 0.0, painted: None, stale: None, want_ghosts: false, edit: None, tints: Vec::new(), elide: false, elided: None, elide_middle: false })), Style::default())
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
@@ -1006,6 +1031,7 @@ impl Ui {
         self.remove_subtree(id);
         self.layout_dirty = true;
         self.layers_dirty = true;
+        self.sync_text_focus();
     }
 
     fn remove_subtree(&mut self, id: NodeId) {
@@ -1185,7 +1211,7 @@ impl Ui {
             e = e.union(&Rect { x0: ink.x0 + ox, y0: ink.y0 + oy, x1: ink.x1 + ox, y1: ink.y1 + oy });
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors).iter().flatten() {
+            for t in &state.thumbs(p.local, p.zoom, scale, self.thumb_colors) {
                 e = e.union(&t.bounds());
             }
         }
@@ -1619,6 +1645,28 @@ impl Ui {
         }
     }
 
+    /// Elided, it is cut in the middle, keeping its start and its end (a path's file name),
+    /// instead of at its end.
+    pub fn set_elide_middle(&mut self, id: NodeId, on: bool) {
+        if let Kind::Text(t) = &mut self.node_mut(id).kind
+            && t.elide_middle != on
+        {
+            t.elide_middle = on;
+            t.elided = None;
+            t.block = None;
+            self.layout_changed(id);
+        }
+    }
+
+    /// What a text shows: its text, or the cut of it an elided one shows.
+    pub fn shown_text(&self, id: NodeId) -> Option<String> {
+        let Kind::Text(t) = &self.get(id)?.kind else { return None };
+        Some(match t.elided {
+            Some((k, _)) => elided_cut(t, k).0,
+            None => t.text.clone(),
+        })
+    }
+
     pub fn set_font_size(&mut self, id: NodeId, size: f32) {
         if let Kind::Text(t) = &self.node(id).kind
             && t.style.size != size
@@ -1687,6 +1735,14 @@ impl Ui {
         self.layout_dirty = false;
         self.count(|v| v.passes += 1);
         self.compute_layout();
+        // An area aiming at a row far away: once there, the rows around it are laid out, which
+        // tells where it really is.
+        for _ in 0..4 {
+            if !self.apply_aims() {
+                break;
+            }
+            self.compute_layout();
+        }
         if let Some(root) = self.root {
             let ctx = self.root_ctx();
             self.place(root, ctx, ctx);
@@ -1703,6 +1759,9 @@ impl Ui {
         }
         self.reveal_caret();
         self.group_changed();
+        if !self.aiming.is_empty() {
+            self.layout_dirty = true;
+        }
         #[cfg(test)]
         self.check_placement();
         true
@@ -2296,7 +2355,9 @@ impl Ui {
         if let Some(bg) = d.background {
             push(out, shape(bg, 0.0));
         }
-        if d.border > 0.0 {
+        if self.shows_ring(id) {
+            push(out, shape(self.focus_ring, focus::RING * k));
+        } else if d.border > 0.0 {
             push(out, shape(d.border_color, d.border * k));
         }
         if let Some(c) = d.stripe {
@@ -2393,7 +2454,7 @@ impl Ui {
             }
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors).into_iter().flatten() {
+            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors) {
                 push(thumbs, t);
             }
         }
@@ -2402,6 +2463,8 @@ impl Ui {
     // Input.
 
     pub fn set_on_click(&mut self, id: NodeId, handler: Handler, scope: Scope) {
+        // What takes a click takes Tab, unless told otherwise.
+        self.default_tab_stop(id, true);
         self.node_mut(id).on_click = Some((handler, scope));
     }
 
@@ -2744,6 +2807,8 @@ impl Ui {
                 s.update(|c| *c += 1);
             }
         }
+        // The pointer took over: no ring until Tab again.
+        self.hide_ring();
         let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
         let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));
         // In a popup (a field's suggestions, a menu), choosing leaves the focus where it was.
@@ -2905,6 +2970,7 @@ impl Ui {
                 self.refresh_marks(id);
             }
         }
+        self.focus_moved(old, node);
     }
 
     // Painting.
@@ -3074,8 +3140,9 @@ fn block_natural(block: &TextBlock) -> f32 {
 }
 
 /// Cuts an elided text's shape to what fits `max` (physical pixels) with an ellipsis, or gives
-/// it back its whole text when that fits: the longest prefix that fits, by bisection over its
-/// characters (a few shapes, and only when its width or text changes).
+/// it back its whole text when that fits: the most characters that fit, by bisection (a few
+/// shapes, and only when its width or text changes). At its end, it keeps a prefix; in the
+/// middle (`elide_middle`), a start and an end (see `middle_split`).
 fn elide(text: &mut TextSystem, t: &mut TextNode, max: f32, scale: f32) {
     if t.natural <= max + 0.5 {
         if t.elided.take().is_some() {
@@ -3087,28 +3154,54 @@ fn elide(text: &mut TextSystem, t: &mut TextNode, max: f32, scale: f32) {
     if t.elided.is_some_and(|(_, at)| at == max) {
         return;
     }
-    let bounds: Vec<usize> = t.text.char_indices().map(|(i, _)| i).collect();
+    let n = t.text.chars().count();
     let shaped = |text: &mut TextSystem, k: usize| {
-        let end = bounds.get(k).copied().unwrap_or(t.text.len());
-        let kept = t.text[..end].trim_end();
-        let cut = format!("{kept}{ELLIPSIS}");
-        // The spans within what is kept; the ellipsis takes the last one's style.
-        let end = kept.len();
-        let mut spans: Vec<_> = t.spans.iter().filter(|(r, _)| r.start < end).map(|(r, s)| (r.start..r.end.min(end), s.clone())).collect();
-        if let Some(last) = spans.last_mut() {
-            last.0.end = cut.len();
-        }
+        let (cut, spans) = elided_cut(t, k);
         let mut block = text.shape(&cut, &t.style, &spans, scale);
         let w = TextSystem::size_at(&mut block, None).0;
         (block, w)
     };
-    let (mut lo, mut hi) = (0usize, bounds.len());
+    let (mut lo, mut hi) = (0usize, n);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         if shaped(text, mid).1 <= max + 0.5 { lo = mid } else { hi = mid - 1 }
     }
     t.block = Some(shaped(text, lo).0);
     t.elided = Some((lo, max));
+}
+
+/// What an elided text shows keeping `k` of its characters, and its spans: a prefix and the
+/// ellipsis, or (`elide_middle`) a start, the ellipsis and an end. The spans within what is kept,
+/// the end's moved to where it now is; the ellipsis takes the style of the span before it.
+fn elided_cut(t: &TextNode, k: usize) -> (String, Vec<(std::ops::Range<usize>, SpanStyle)>) {
+    let n = t.text.chars().count();
+    let byte = |k: usize| t.text.char_indices().nth(k).map_or(t.text.len(), |(i, _)| i);
+    let (pre, suf) = if t.elide_middle { middle_split(k, file_name_chars(&t.text)) } else { (k, 0) };
+    let head = t.text[..byte(pre)].trim_end();
+    let tail = if suf == 0 { "" } else { t.text[byte(n - suf)..].trim_start() };
+    let tail_start = t.text.len() - tail.len();
+    let cut = format!("{head}{ELLIPSIS}{tail}");
+    let (end, shift) = (head.len(), head.len() + ELLIPSIS.len());
+    let mut spans: Vec<_> = t.spans.iter().filter(|(r, _)| r.start < end).map(|(r, s)| (r.start..r.end.min(end), s.clone())).collect();
+    if let Some(last) = spans.last_mut() {
+        last.0.end = shift;
+    }
+    if !tail.is_empty() {
+        spans.extend(t.spans.iter().filter(|(r, _)| r.end > tail_start).map(|(r, s)| (r.start.max(tail_start) - tail_start + shift..r.end - tail_start + shift, s.clone())));
+    }
+    (cut, spans)
+}
+
+/// How many characters a path's file name is: those after its last `/`; none without one.
+fn file_name_chars(text: &str) -> usize {
+    text.rfind('/').map_or(0, |i| text[i + 1..].chars().count())
+}
+
+/// How `k` characters kept around a middle cut are shared: the end gets half, or all of the file
+/// name (`name` characters) if that is more, as far as `k` goes; the start the rest.
+fn middle_split(k: usize, name: usize) -> (usize, usize) {
+    let suf = (k / 2).max(name).min(k);
+    (k - suf, suf)
 }
 
 fn measure_text(text: &mut TextSystem, t: &mut TextNode, scale: f32, known: taffy::Size<Option<f32>>, available: taffy::Size<AvailableSpace>) -> taffy::Size<f32> {
@@ -3659,7 +3752,7 @@ mod tests {
         }
         let (ui, area) = scaled_area(150.0, 0.5);
         let p = ui.placed_of(area).unwrap();
-        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0, ui.thumb_colors).iter().all(|t| t.is_none()), "content that fits has no scrollbar");
+        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0, ui.thumb_colors).is_empty(), "content that fits has no scrollbar");
     }
 
     #[test]
