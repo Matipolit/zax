@@ -553,6 +553,12 @@ impl Driver {
         }
     }
 
+    /// What the run loop does once the window shows: finds, on a thread of its own, the fonts
+    /// that symbols and emoji fall back to, so that the first text needing one doesn't wait.
+    pub fn warm_fallbacks(&self, families: Vec<String>) {
+        self.ui.borrow().text.warm_fallbacks(families);
+    }
+
     pub fn resize(&mut self, scale: f32, size: (u32, u32)) {
         self.ui.borrow_mut().resize(scale, size);
         self.update();
@@ -694,7 +700,12 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
 
 /// `run`, not generic: the event loop is compiled once, not in every app.
 fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Result<()> {
+    // When each step of starting was done, for `ZAX_STATS`.
+    let started = Instant::now();
+    let families = vec![options.theme.ui_font.clone(), options.theme.mono_font.clone()];
+    crate::text::preload_fonts(families.clone());
     let mut win = Window::new(&options.title, &options.app_id)?;
+    let connected = started.elapsed();
     let mut logical = choose_size(win.state.configured_size, options.size);
     let mut scale = win.scale();
     win.state.reconfigured = false;
@@ -704,7 +715,9 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
     let mut main = Painted::new(&gpu, target, physical(logical, scale))?;
     win.set_logical_size(logical.0, logical.1);
     let extent = main.target.extent;
+    let gpu_ready = started.elapsed();
     let mut driver = Driver::new_erased(scale, (extent.width, extent.height), options.theme, build);
+    let built = started.elapsed();
     // The keyboard comes with the compositor's enter.
     driver.keyboard_focus(false);
     let mut layers: HashMap<NodeId, Layer> = HashMap::new();
@@ -1105,6 +1118,10 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     }
                     batches
                 }, || ui.images.borrow_mut().take_work())?;
+                // Shown: the fonts a chat's symbols fall back to are found meanwhile.
+                if drawn.presented && !window_shown {
+                    ui.text.warm_fallbacks(families.clone());
+                }
                 window_shown |= drawn.presented;
                 if !drawn.presented {
                     // Nothing was committed, so no frame callback will come.
@@ -1119,6 +1136,16 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 if stats.enabled {
                     let whole = Rect::new(0, 0, main.target.extent.width as i32, main.target.extent.height as i32);
                     stats.frames += 1;
+                    if stats.frames == 1 {
+                        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "zax: started: window {:.1} ms, GPU {:.1} ms, views {:.1} ms, first frame {:.1} ms",
+                            ms(connected),
+                            ms(gpu_ready),
+                            ms(built),
+                            ms(started.elapsed())
+                        );
+                    }
                     stats.full += drawn.full as u64;
                     stats.painted += drawn.painted.area();
                     stats.presented += damage.area();

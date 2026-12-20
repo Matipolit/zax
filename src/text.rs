@@ -491,9 +491,57 @@ fn split_paras(text: &str, spans: &[(Range<usize>, SpanStyle)]) -> Vec<Wanted> {
     paras
 }
 
+/// The system's fonts loaded ahead on a thread of their own (`preload_fonts`): what the next
+/// `TextSystem::new` takes instead of loading them itself.
+static PRELOADED: std::sync::Mutex<Option<std::sync::mpsc::Receiver<FontContext>>> = std::sync::Mutex::new(None);
+
+/// What fontconfig is asked for the first time a text needs a font its families don't have
+/// (tens of milliseconds each): the symbols and emoji a chat often shows, and Markdown's end mark.
+const FALLBACK_SAMPLE: &str = "▍ ✓ ✗ → ← ↑ ↓ … • ● ○ ■ □ ▶ ★ ⚠ ✔ ❌ 😀 👍 🎉";
+
+/// Shapes `text` in each of `families` (the system's sans and monospace after them), as a text
+/// would be: whatever fonts that finds are found once, and kept by the collection.
+fn shape_sample(font_cx: &mut FontContext, families: &[String], text: &str) {
+    let mut layout_cx = LayoutContext::<Brush>::new();
+    for (name, generic) in families.iter().map(|f| (f.as_str(), GenericFamily::SansSerif)).chain([("", GenericFamily::SansSerif), ("", GenericFamily::Monospace)]) {
+        let family = if name.is_empty() { generic.into() } else { FontFamily::List(Cow::Owned(vec![FontFamilyName::named(name), generic.into()])) };
+        let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(family));
+        builder.push_default(StyleProperty::FontSize(14.0));
+        let _: Layout<Brush> = builder.build(text);
+    }
+}
+
+/// Loads the system's fonts, and finds those of `families`, on a thread of their own while the
+/// caller goes on (the window connects, the GPU starts): fontconfig takes tens of milliseconds
+/// for it. The next `TextSystem::new` waits for them.
+pub(crate) fn preload_fonts(families: Vec<String>) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new().name("zax fonts".into()).spawn(move || {
+        let mut font_cx = FontContext::new();
+        shape_sample(&mut font_cx, &families, "Ag");
+        let _ = sender.send(font_cx);
+    });
+    if spawned.is_ok() {
+        *PRELOADED.lock().unwrap() = Some(receiver);
+    }
+}
+
 impl TextSystem {
     pub fn new() -> TextSystem {
-        TextSystem { font_cx: FontContext::new(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0, next_para: 0 }
+        let preloaded = PRELOADED.lock().unwrap().take().and_then(|receiver| receiver.recv().ok());
+        TextSystem { font_cx: preloaded.unwrap_or_default(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0, next_para: 0 }
+    }
+
+    /// Finds, on a thread of its own, the fonts that the symbols and emoji a chat often shows
+    /// fall back to (`FALLBACK_SAMPLE`), so that the first text needing one doesn't wait for
+    /// fontconfig. The collection's system fonts are shared with the clone it works on.
+    pub(crate) fn warm_fallbacks(&self, families: Vec<String>) {
+        let collection = self.font_cx.collection.clone();
+        let _ = std::thread::Builder::new().name("zax fallback fonts".into()).spawn(move || {
+            let mut font_cx = FontContext { collection, source_cache: Default::default() };
+            shape_sample(&mut font_cx, &families, FALLBACK_SAMPLE);
+        });
     }
 
     /// Shapes `text` once, set as `style` says with `spans` (byte ranges of it) styled their own
