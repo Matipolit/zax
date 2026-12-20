@@ -178,7 +178,8 @@ const THUMB_WIDE: f32 = 8.0;
 const THUMB_INSET: f32 = 2.0;
 const THUMB_MIN: f32 = 24.0;
 const BAR_ZONE: f32 = 12.0;
-/// A click on the track glides this much of the viewport toward it.
+/// A click on the track glides this much of the viewport toward it; so does a notch of the wheel
+/// with Ctrl or Shift.
 const PAGE: f32 = 0.875;
 
 /// The content's and the box's size along `axis`.
@@ -451,12 +452,28 @@ impl Ui {
     /// A wheel's `dx`, `dy`: along each axis, the innermost scroll area under the point that can
     /// move that way glides.
     pub fn scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, now: Instant) -> bool {
+        self.wheel_by(x, y, dx, dy, false, now)
+    }
+
+    /// A wheel's notches turned with Ctrl or Shift held: a page each (of the area it moves,
+    /// as a click on its track glides), as Qt's scroll areas do.
+    pub fn scroll_wheel_pages(&mut self, x: f32, y: f32, nx: f32, ny: f32, now: Instant) -> bool {
+        self.wheel_by(x, y, nx, ny, true, now)
+    }
+
+    fn wheel_by(&mut self, x: f32, y: f32, dx: f32, dy: f32, pages: bool, now: Instant) -> bool {
         let mut moved = false;
         for (axis, d) in [(Axis::X, dx), (Axis::Y, dy)] {
             if d == 0.0 {
                 continue;
             }
             for id in self.scroll_areas_at(x, y, axis) {
+                let d = if pages {
+                    let b = self.bounds(id);
+                    d * coord(axis, b.w, b.h) / self.zoom_of(id, b) * PAGE
+                } else {
+                    d
+                };
                 if self.scroller_mut(id, axis).is_some_and(|s| s.wheel(d, now)) {
                     self.track(id);
                     moved = true;

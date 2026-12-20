@@ -30,10 +30,13 @@ mod groups;
 mod layers;
 mod lint;
 mod lists;
+mod pointer;
 mod popups;
 mod scrolling;
 
 pub use popups::{Align, PopupInfo, PopupSpec, Side};
+pub use pointer::{MouseButton, Click, Drag, DragPhase, Wheel};
+pub(crate) use pointer::{Call, ClickHandler, DragHandler, On, WheelHandler};
 
 pub use editing::EditMode;
 use editing::EditState;
@@ -75,6 +78,16 @@ pub enum CursorShape {
     Grab,
     Grabbing,
     NotAllowed,
+    /// A splitter between columns, and between rows.
+    ColResize,
+    RowResize,
+    /// An edge to drag sideways, or up and down.
+    EwResize,
+    NsResize,
+    Move,
+    Crosshair,
+    ZoomIn,
+    ZoomOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -289,6 +302,8 @@ struct Node {
     on_key: Vec<(KeyHandler, Scope)>,
     /// Takes an image pasted while it or a view under it has the focus (`ViewExt::on_paste_image`).
     on_paste_image: Option<(ImageHandler, Scope)>,
+    /// Its other buttons', drag's and wheel's handlers (`pointer.rs`).
+    hooks: Option<Box<pointer::Hooks>>,
     /// The pointer's look over it (and what it holds that says nothing).
     cursor: Option<CursorShape>,
     /// Told while the pointer is over it, and while a press on it is held: the widget's own,
@@ -420,6 +435,10 @@ pub struct Ui {
     held: Vec<NodeId>,
     /// Layers removed since the run loop last looked.
     removed_layers: Vec<NodeId>,
+    /// A view being dragged; the view a press of another button went to; handlers to run.
+    drag: Option<pointer::DragState>,
+    button_press: Option<(MouseButton, NodeId)>,
+    calls: Vec<Call>,
     /// A scrollbar thumb being dragged, and the scrollbar under the pointer.
     bar_drag: Option<BarDrag>,
     bar_hover: Option<(NodeId, Axis)>,
@@ -510,6 +529,9 @@ impl Ui {
             animating: Vec::new(),
             gesture: Gesture::default(),
             held: Vec::new(),
+            drag: None,
+            button_press: None,
+            calls: Vec::new(),
             bar_drag: None,
             bar_hover: None,
             removed_layers: Vec::new(),
@@ -759,6 +781,7 @@ impl Ui {
             on_link: None,
             on_key: Vec::new(),
             on_paste_image: None,
+            hooks: None,
             cursor: None,
             hover: Vec::new(),
             pressed: Vec::new(),
@@ -2538,11 +2561,15 @@ impl Ui {
     fn takes_pointer(&self, hits: &[(NodeId, LRect)]) -> Option<NodeId> {
         hits.iter().map(|&(id, _)| id).find(|&id| {
             let n = self.node(id);
-            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() || n.focus_to.is_some() || matches!(&n.kind, Kind::Text(t) if t.edit.is_some())
+            n.on_click.is_some() || !n.hover.is_empty() || n.focus.is_some() || n.focus_to.is_some() || matches!(&n.kind, Kind::Text(t) if t.edit.is_some()) || self.drags(id)
         })
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) {
+        // A drag has the pointer while its button is held, wherever it goes.
+        if self.drag_move(x, y) {
+            return;
+        }
         // A grabbed or hovered scrollbar takes the pointer from what's under it.
         if self.move_bar(x, y) {
             self.set_watched(&[]);
@@ -2704,6 +2731,11 @@ impl Ui {
         // A disabled view is pressed by nothing, and passes the press to nothing under it.
         let node = self.takes_pointer(&hits).filter(|&n| self.is_enabled(n));
         self.pressed = node;
+        // A drag left unended (its release went elsewhere) ends before another starts.
+        self.end_drag(x, y);
+        if let Some(n) = node.filter(|&n| self.drags(n)) {
+            self.start_drag(n, x, y);
+        }
         for s in node.map_or(&[][..], |n| &self.node(n).pressed) {
             s.set(true);
         }
@@ -2714,8 +2746,8 @@ impl Ui {
         }
         let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
         let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));
-        // In a field's suggestions, choosing one leaves the field its focus.
-        if target.is_some() || !self.pointer_in_keyless_popup() {
+        // In a popup (a field's suggestions, a menu), choosing leaves the focus where it was.
+        if target.is_some() || self.pointer_popup().is_none() {
             self.set_focus(target);
         }
         if let Some(n) = target.filter(|&n| self.is_editing(n)) {
@@ -2730,6 +2762,7 @@ impl Ui {
         if self.release_bar(x, y) {
             return None;
         }
+        self.end_drag(x, y);
         let pressed = self.pressed.take();
         // A held selection stops scrolling its area, whatever became of its text.
         self.edge = None;

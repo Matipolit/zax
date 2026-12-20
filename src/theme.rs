@@ -134,9 +134,17 @@ pub struct Theme {
     pub shadow_rest: Shadow,
     pub shadow_float: Shadow,
     pub motion: Motion,
+    /// How far a notch of the mouse wheel scrolls, logical pixels: Plasma's lines a notch
+    /// (`WheelScrollLines`, 3 unless set) of Qt's 20 px.
+    pub wheel_step: f32,
     /// The accent as given, before it was fitted to the mode.
     given_accent: Color,
 }
+
+/// A line of a wheel's scrolling, as Qt's scroll areas take it.
+const WHEEL_LINE: f32 = 20.0;
+/// Plasma's lines a notch, unless set.
+const WHEEL_LINES: u32 = 3;
 
 /// Without Plasma's: a blue accent, dark, the generic families.
 const DEFAULT_ACCENT: u32 = 0x3b82f6;
@@ -204,6 +212,7 @@ impl Theme {
                 standard: Transition::Spring { response: 0.3, damping: 1.0 },
                 gentle: Transition::Spring { response: 0.45, damping: 0.8 },
             },
+            wheel_step: WHEEL_LINES as f32 * WHEEL_LINE,
             given_accent: accent,
         }
     }
@@ -222,17 +231,18 @@ impl Theme {
     pub(crate) fn from_plasma_text(text: &str) -> Theme {
         let p = parse_kdeglobals(text);
         let dark = p.window.is_none_or(|w| luminance(w) < 0.5);
-        Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or(""))
+        let t = Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or(""));
+        Theme { wheel_step: p.wheel_lines.unwrap_or(WHEEL_LINES) as f32 * WHEEL_LINE, ..t }
     }
 
     /// The same accent and fonts, light.
     pub fn light(self) -> Theme {
-        Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font)
+        Theme { wheel_step: self.wheel_step, ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font) }
     }
 
     /// The same accent and fonts, dark.
     pub fn dark(self) -> Theme {
-        Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font)
+        Theme { wheel_step: self.wheel_step, ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font) }
     }
 }
 
@@ -243,6 +253,7 @@ pub(crate) struct Plasma {
     pub window: Option<Color>,
     pub font: Option<String>,
     pub fixed: Option<String>,
+    pub wheel_lines: Option<u32>,
 }
 
 pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
@@ -263,6 +274,7 @@ pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
             ("Colors:Window", "BackgroundNormal") => p.window = parse_color(value),
             ("General", "font") => p.font = family(value),
             ("General", "fixed") => p.fixed = family(value),
+            ("KDE", "WheelScrollLines") => p.wheel_lines = value.parse().ok().filter(|&n| n > 0),
             _ => {}
         }
     }
@@ -419,6 +431,16 @@ font=Ubuntu Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
         assert_eq!(parse_kdeglobals(&with_accent).accent, Some([1.0 / 255.0, 2.0 / 255.0, 3.0 / 255.0, 1.0]));
         let light = SAMPLE.replace("BackgroundNormal=29,32,33", "BackgroundNormal=239,240,241");
         assert!(!Theme::from_plasma_text(&light).dark);
+    }
+
+    #[test]
+    fn kdeglobals_gives_the_wheel_step_in_qt_lines() {
+        assert_eq!(Theme::from_plasma_text(SAMPLE).wheel_step, 60.0, "3 lines of 20 px unless set");
+        let five = format!("{SAMPLE}\n[KDE]\nWheelScrollLines=5\n");
+        let t = Theme::from_plasma_text(&five);
+        assert_eq!(t.wheel_step, 100.0);
+        assert_eq!(t.light().wheel_step, 100.0, "kept in the other mode");
+        assert_eq!(Theme::from_plasma_text("[KDE]\nWheelScrollLines=0\n").wheel_step, 60.0);
     }
 
     #[test]

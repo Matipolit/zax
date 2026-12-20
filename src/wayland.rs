@@ -41,8 +41,9 @@ pub enum Input {
     ScrollFinger { dx: f32, dy: f32, time: u32 },
     /// The fingers lifted (`axis_stop`).
     ScrollStop { time: u32 },
-    /// A wheel turned (or tilted, sideways): its notches as `WHEEL_STEP` each.
-    ScrollWheel { dx: f32, dy: f32 },
+    /// A wheel turned (or tilted, sideways): by how many notches (fractions from a
+    /// high-resolution wheel), right and down when positive.
+    ScrollWheel { nx: f32, ny: f32 },
     /// Scrolling with no gesture to it (a trackpoint, or a source not said): moved at once.
     ScrollJump { dx: f32, dy: f32 },
     /// Fingers touched the touchpad, or lifted from it (`cancelled`: they went on to scroll).
@@ -62,8 +63,6 @@ pub enum Input {
     PasteImage(String, Vec<u8>),
 }
 
-/// How far one wheel notch scrolls: three lines.
-const WHEEL_STEP: f32 = 48.0;
 /// A wheel's `axis` value per notch on KWin (libinput's click angle), for wheels that send no
 /// `axis_value120`.
 const KWIN_NOTCH: f32 = 15.0;
@@ -359,6 +358,8 @@ impl Window {
             (Side::Left, Align::Center) => (A::Left, G::Left, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
             (Side::Left, Align::End) => (A::BottomLeft, G::TopLeft, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
         };
+        // At a point (a context menu), it flips to the other side either way, as menus do.
+        let adjust = if info.spec.point { C::FlipX | C::FlipY | C::SlideX | C::SlideY } else { adjust };
         p.set_anchor(anchor);
         p.set_gravity(gravity);
         p.set_offset(offset.0, offset.1);
@@ -388,6 +389,14 @@ impl Window {
             C::Grab => Shape::Grab,
             C::Grabbing => Shape::Grabbing,
             C::NotAllowed => Shape::NotAllowed,
+            C::ColResize => Shape::ColResize,
+            C::RowResize => Shape::RowResize,
+            C::EwResize => Shape::EwResize,
+            C::NsResize => Shape::NsResize,
+            C::Move => Shape::Move,
+            C::Crosshair => Shape::Crosshair,
+            C::ZoomIn => Shape::ZoomIn,
+            C::ZoomOut => Shape::ZoomOut,
         };
         if let Some(d) = &self.state.cursor_device {
             d.set_shape(self.state.enter_serial, shape);
@@ -547,7 +556,7 @@ impl State {
                 let notches = |v120: i32, v: f32| if v120 != 0 { v120 as f32 / 120.0 } else { v / KWIN_NOTCH };
                 let (nx, ny) = (notches(dx120, dx), notches(dy120, dy));
                 if nx != 0.0 || ny != 0.0 {
-                    self.input.push(Input::ScrollWheel { dx: nx * WHEEL_STEP, dy: ny * WHEEL_STEP });
+                    self.input.push(Input::ScrollWheel { nx, ny });
                 }
             }
             _ => {

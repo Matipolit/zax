@@ -712,11 +712,19 @@ pub struct Popup {
     input: bool,
     radius: Option<f32>,
     at: Option<Signal<usize>>,
+    point: Option<Signal<(f32, f32)>>,
 }
 
 impl Popup {
     fn on(side: Side) -> Popup {
-        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None, at: None }
+        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None, at: None, point: None }
+    }
+
+    /// At a point of its view (logical, from its top-left, as a `Click` gives it): its card's
+    /// corner there, opening down and right, or flipped up or left by the compositor where that
+    /// wouldn't fit on screen. A right-click's menu.
+    pub fn at(point: Signal<(f32, f32)>) -> Popup {
+        Popup { gap: 0.0, point: Some(point), ..Popup::on(Side::Below) }
     }
 
     pub fn below() -> Popup {
@@ -846,8 +854,9 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
         let root = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
         ui.set_children(root, &[card]);
         ui.set_opacity(root, 0.0);
-        ui.open_popup(root, anchor, PopupSpec { side: spec.side, align: spec.align, gap: spec.gap, grab: spec.grab, input: spec.input, margin }, Some(open));
+        ui.open_popup(root, anchor, PopupSpec { side: spec.side, align: spec.align, gap: spec.gap, grab: spec.grab, input: spec.input, margin, point: spec.point.is_some() }, Some(open));
         ui.set_popup_at(root, spec.at);
+        ui.set_popup_point(root, spec.point);
         (root, card)
     };
     let shown = reactive::signal(false);
