@@ -60,6 +60,8 @@ pub fn rgb(hex: u32) -> Color {
 pub(crate) type Handler = Rc<RefCell<dyn FnMut()>>;
 pub(crate) type LinkHandler = Rc<RefCell<dyn FnMut(&str)>>;
 pub(crate) type KeyHandlers = Vec<(KeyHandler, Scope)>;
+/// What takes an image pasted: its type (`image/png`) and its bytes, as the clipboard had them.
+pub(crate) type ImageHandler = Rc<RefCell<dyn FnMut(&str, Vec<u8>)>>;
 
 /// The pointer's look over a view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -285,6 +287,8 @@ struct Node {
     on_link: Option<(LinkHandler, Scope)>,
     /// Told keys while it or a view under it has the focus.
     on_key: Vec<(KeyHandler, Scope)>,
+    /// Takes an image pasted while it or a view under it has the focus (`ViewExt::on_paste_image`).
+    on_paste_image: Option<(ImageHandler, Scope)>,
     /// The pointer's look over it (and what it holds that says nothing).
     cursor: Option<CursorShape>,
     /// Told while the pointer is over it, and while a press on it is held: the widget's own,
@@ -754,6 +758,7 @@ impl Ui {
             on_click: None,
             on_link: None,
             on_key: Vec::new(),
+            on_paste_image: None,
             cursor: None,
             hover: Vec::new(),
             pressed: Vec::new(),

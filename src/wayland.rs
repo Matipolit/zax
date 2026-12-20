@@ -58,6 +58,8 @@ pub enum Input {
     RepeatInfo { rate: u32, delay: u32 },
     /// The clipboard's text, asked for by `request_paste`.
     Paste(String),
+    /// An image off the clipboard, asked for by `request_paste`: its type and bytes.
+    PasteImage(String, Vec<u8>),
 }
 
 /// How far one wheel notch scrolls: three lines.
@@ -128,6 +130,8 @@ pub enum PopupEvent {
 
 /// The types of text we offer and take, best first.
 const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+/// The types of image we take, best first.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 pub struct Window {
     pub conn: Connection,
@@ -144,8 +148,9 @@ pub struct Window {
     xdg_surface: xdg_surface::XdgSurface,
     data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
-    /// A paste being read: the pipe's read end, and what came so far.
-    paste: Option<(OwnedFd, Vec<u8>)>,
+    /// A paste being read: the pipe's read end, what came so far, and the image's type if it is
+    /// one.
+    paste: Option<(OwnedFd, Vec<u8>, Option<String>)>,
     wm_base: xdg_wm_base::XdgWmBase,
     seat: Option<wl_seat::WlSeat>,
     _toplevel: xdg_toplevel::XdgToplevel,
@@ -402,12 +407,15 @@ impl Window {
         }
     }
 
-    /// Asks for the clipboard's text: it comes as `Input::Paste` once read, without the loop
-    /// ever waiting for it. A paste asked for while one is read replaces it.
-    pub fn request_paste(&mut self) {
+    /// Asks for the clipboard's text, or with `images` an image it has before that: it comes as
+    /// `Input::Paste` or `Input::PasteImage` once read, without the loop ever waiting for it. A
+    /// paste asked for while one is read replaces it.
+    pub fn request_paste(&mut self, images: bool) {
         let Some(offer) = &self.state.selection_offer else { return };
         let types = offer.data::<Mutex<Vec<String>>>().map(|t| t.lock().unwrap().clone()).unwrap_or_default();
-        let Some(mime) = TEXT_TYPES.iter().find(|t| types.iter().any(|x| x == *t)) else { return };
+        let has = |t: &&&str| types.iter().any(|x| x == **t);
+        let image = images.then(|| IMAGE_TYPES.iter().find(has)).flatten();
+        let Some(mime) = image.or_else(|| TEXT_TYPES.iter().find(has)) else { return };
         let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
         // Only our end is non-blocking: the other client writes as it likes.
         if rustix::io::ioctl_fionbio(&read, true).is_err() {
@@ -417,18 +425,21 @@ impl Window {
         // The request holds its own copy of the write end, sent at the next flush.
         let _ = self.conn.flush();
         drop(write);
-        self.paste = Some((read, Vec::new()));
+        self.paste = Some((read, Vec::new(), image.map(|t| (*t).to_owned())));
     }
 
     /// Reads what the paste pipe has; at its end, the text as input.
     fn read_paste(&mut self) {
-        let Some((fd, buf)) = self.paste.as_mut() else { return };
+        let Some((fd, buf, image)) = self.paste.as_mut() else { return };
         let mut chunk = [0u8; 16384];
         loop {
             match rustix::io::read(&*fd, &mut chunk) {
                 Ok(0) => {
-                    let text = String::from_utf8_lossy(buf).into_owned();
-                    self.state.input.push(Input::Paste(text));
+                    let input = match image.take() {
+                        Some(mime) => Input::PasteImage(mime, std::mem::take(buf)),
+                        None => Input::Paste(String::from_utf8_lossy(buf).into_owned()),
+                    };
+                    self.state.input.push(input);
                     self.paste = None;
                     return;
                 }
@@ -481,7 +492,7 @@ impl Window {
             // Woken by another thread's message too (`mail.rs`): its handlers run in the update.
             let (ready, wayland, paste) = crate::mail::with_wake_fd(|wake| {
                 let mut fds = vec![rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN), rustix::event::PollFd::new(&wake, rustix::event::PollFlags::IN)];
-                if let Some((p, _)) = &self.paste {
+                if let Some((p, ..)) = &self.paste {
                     fds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
                 }
                 // Something already sent: no sleeping.

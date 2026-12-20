@@ -322,6 +322,20 @@ impl Driver {
         self.ui.borrow_mut().paste(text);
     }
 
+    /// Whether what has the focus takes an image pasted (`ViewExt::on_paste_image`): then an
+    /// image on the clipboard is asked for before its text.
+    pub fn paste_takes_images(&self) -> bool {
+        self.ui.borrow().image_paste_target().is_some()
+    }
+
+    /// An image off the clipboard, to what takes it: its type and bytes.
+    pub fn paste_image(&mut self, mime: &str, bytes: Vec<u8>) {
+        let target = self.ui.borrow().image_paste_target();
+        if let Some((handler, scope)) = target {
+            scope.run(|| (handler.borrow_mut())(mime, bytes));
+        }
+    }
+
     /// The modifiers held.
     pub fn modifiers(&mut self, mods: Mods) {
         self.ui.borrow_mut().set_mods(mods);
@@ -599,6 +613,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 Input::KeyboardFocus(on) => driver.keyboard_focus(on),
                 Input::RepeatInfo { rate, delay } => driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
                 Input::Paste(text) => driver.paste(&text),
+                Input::PasteImage(mime, bytes) => driver.paste_image(&mime, bytes),
                 _ => {}
             }
         }
@@ -606,7 +621,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
             win.set_clipboard(text);
         }
         if driver.wants_paste() {
-            win.request_paste();
+            win.request_paste(driver.paste_takes_images());
         }
         for (id, event) in std::mem::take(&mut win.state.popup_events) {
             match event {

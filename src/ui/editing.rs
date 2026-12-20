@@ -523,6 +523,25 @@ impl Ui {
         std::mem::take(&mut self.paste_request)
     }
 
+    /// What takes an image pasted now: the nearest handler on the focused view or around it.
+    pub(crate) fn image_paste_target(&self) -> Option<(super::ImageHandler, crate::reactive::Scope)> {
+        let mut at = self.focused.filter(|&f| self.is_alive(f));
+        while let Some(id) = at {
+            let n = self.node(id);
+            if let Some((h, scope)) = &n.on_paste_image
+                && scope.is_alive()
+            {
+                return Some((h.clone(), *scope));
+            }
+            at = n.parent;
+        }
+        None
+    }
+
+    pub(crate) fn set_on_paste_image(&mut self, id: NodeId, handler: super::ImageHandler, scope: crate::reactive::Scope) {
+        self.node_mut(id).on_paste_image = Some((handler, scope));
+    }
+
     /// Pastes `text` into the focused editor, over its selection, as if typed (one line in a
     /// single-line editor).
     pub fn paste(&mut self, text: &str) {

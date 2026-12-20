@@ -1992,6 +1992,26 @@ fn ctrl_v_asks_for_the_clipboard_and_pasting_inserts_it() {
 }
 
 #[test]
+fn an_image_pasted_goes_to_what_takes_images_around_the_focused_field() {
+    use crate::ViewExt;
+    let got: std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<u8>)>>> = Default::default();
+    let g = got.clone();
+    let mut d = Driver::new(1.0, (600, 400), Theme::default(), move |cx| {
+        let v = cx.signal("hello".to_string());
+        let g = g.clone();
+        column((editor(v).width(300.0).on_paste_image(move |mime, bytes| g.borrow_mut().push((mime.to_string(), bytes))), text("elsewhere"))).padding(40.0).gap(40.0).align_start()
+    });
+    d.update();
+    assert!(!d.paste_takes_images(), "nothing focused");
+    edit_at(&mut d, "hello", 5..5);
+    press_key(&mut d, KeyEvent::typed("v").ctrl());
+    assert!(d.wants_paste());
+    assert!(d.paste_takes_images(), "the field takes images");
+    d.paste_image("image/png", vec![1, 2, 3]);
+    assert_eq!(*got.borrow(), vec![("image/png".to_string(), vec![1, 2, 3])]);
+}
+
+#[test]
 fn copying_selectable_text_works_without_editing() {
     let mut d = select_driver(1.0);
     let p = at_byte(&d, FOX, 4);

@@ -291,7 +291,8 @@ fn main() {
   callback (`ZAX_PACED_INPUT=1`). `ZAX_STATS=1` prints each input's time to the screen.
 - **Clipboard:** copying offers the text through a `wl_data_source` (written from a thread, so a
   slow reader never holds the loop); pasting reads the offer through a pipe the event loop polls,
-  never waiting on it.
+  never waiting on it. A view with `.on_paste_image(f)` around the focused field takes an image
+  on the clipboard instead (PNG first, then JPEG, WebP, GIF): `f` gets its type and bytes.
 - **Popups** (`src/ui/popups.rs`): `xdg_popup` surfaces the compositor places beside their anchor
   (flipped or slid to stay on screen). A popup is a layer outside the window's tree: its own root,
   laid out at its content's size, painted into its own surface with a margin for its card's shadow.

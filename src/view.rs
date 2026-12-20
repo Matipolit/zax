@@ -319,6 +319,7 @@ pub(crate) enum Modifier {
     PanelPart(crate::components::PanelPart),
     Stripe(Prop<Color>),
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
+    OnPasteImage(crate::ui::ImageHandler),
     SelectionGroup,
 }
 
@@ -370,6 +371,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Stripe(p) => p.bind(move |c| ui.borrow_mut().set_stripe(id, Some(c))),
         Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
         Modifier::SelectionGroup => ui.borrow_mut().set_selection_group(id, true),
+        Modifier::OnPasteImage(h) => ui.borrow_mut().set_on_paste_image(id, h, Scope::current()),
     }
 }
 
@@ -615,6 +617,13 @@ pub trait ViewExt: View + Sized {
     /// elsewhere clears it. Texts far from the view (in a long list) are selected and copied too.
     fn selection_group(self) -> Styled<Self> {
         styled(self, Modifier::SelectionGroup)
+    }
+
+    /// Takes an image pasted (Ctrl+V) while it, or a field inside it, has the focus: `f` gets its
+    /// type (`image/png` first, then JPEG, WebP, GIF) and bytes. With an image on the clipboard,
+    /// it is pasted instead of the text that may come with it (a browser's copied picture).
+    fn on_paste_image(self, f: impl FnMut(&str, Vec<u8>) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnPasteImage(Rc::new(RefCell::new(f))))
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's
