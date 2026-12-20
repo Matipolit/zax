@@ -513,7 +513,9 @@ pub struct Switch<K, V> {
 /// For a page per state (signed out, connected, settings), or a part whose shape follows data
 /// (a select whose options arrive later). Only `key` is watched: what `build` reads directly
 /// doesn't make it again (what the views it builds read, they follow themselves). Its box is a
-/// column holding the view; its modifiers size that box.
+/// column holding the view, and takes on how the view sits in a row or column (its grow and
+/// shrink, its least and most size, its own alignment): a switch is laid out as its view is. Its
+/// own modifiers win over that.
 pub fn switch<K, V>(key: impl Fn() -> K + 'static, build: impl Fn(K) -> V + 'static) -> Switch<K, V>
 where
     K: PartialEq + Clone + 'static,
@@ -533,6 +535,9 @@ where
         let mut cx = cx.fork();
         let (key, build) = (self.key, self.build);
         let mut shown: Option<(K, Scope, NodeId)> = None;
+        // How the view sits in its parent, as last taken on: a value the holder no longer has was
+        // set on the switch itself (a modifier), and stays.
+        let mut taken = ItemStyle::of(&Style::default());
         reactive::effect(move || {
             let k = key();
             if shown.as_ref().is_some_and(|(old, _, _)| *old == k) {
@@ -549,10 +554,50 @@ where
             // Showing nothing (`empty()`), it is nothing too: no gap around it.
             let display = if ui.display(node) == taffy::Display::None { taffy::Display::None } else { taffy::Display::Flex };
             ui.update_style(holder, |s| s.display = display);
+            let wanted = ui.style(node).map(|s| ItemStyle::of(&s)).unwrap_or(taken);
+            ui.update_style(holder, |s| taken = taken.take_on(s, wanted));
             drop(ui);
             shown = Some((k, scope, node));
         });
         holder
+    }
+}
+
+/// How a view sits in the row or column it is in.
+#[derive(Clone, Copy, PartialEq)]
+struct ItemStyle {
+    grow: f32,
+    shrink: f32,
+    basis: Dimension,
+    min: taffy::Size<taffy::LengthPercentageAuto>,
+    max: taffy::Size<taffy::LengthPercentageAuto>,
+    align_self: Option<taffy::AlignSelf>,
+}
+
+impl ItemStyle {
+    fn of(s: &Style) -> ItemStyle {
+        ItemStyle { grow: s.flex_grow, shrink: s.flex_shrink, basis: s.flex_basis, min: s.min_size, max: s.max_size, align_self: s.align_self }
+    }
+
+    /// Puts `wanted` into `s` wherever `s` still has what was taken on last (`self`); a value
+    /// set since, by someone else, stays. Returns what is taken on now.
+    fn take_on(self, s: &mut Style, wanted: ItemStyle) -> ItemStyle {
+        let mut now = self;
+        macro_rules! field {
+            ($own:ident, $style:expr) => {
+                if $style == self.$own {
+                    $style = wanted.$own;
+                    now.$own = wanted.$own;
+                }
+            };
+        }
+        field!(grow, s.flex_grow);
+        field!(shrink, s.flex_shrink);
+        field!(basis, s.flex_basis);
+        field!(min, s.min_size);
+        field!(max, s.max_size);
+        field!(align_self, s.align_self);
+        now
     }
 }
 
