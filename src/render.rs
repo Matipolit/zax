@@ -424,6 +424,107 @@ impl Gpu {
         }
     }
 
+    /// Draws `batches` whole into an image of its own, `w`×`h`, on `background`, and reads it
+    /// back: its pixels as RGBA, rows top down (a screenshot). Waits for the GPU.
+    pub fn capture(&mut self, w: u32, h: u32, background: [f32; 4], batches: &[Batch]) -> Result<Vec<u8>> {
+        unsafe {
+            let device = self.device.clone();
+            let format = self.format;
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+            let image = device.create_image(&info, None)?;
+            let req = device.get_image_memory_requirements(image);
+            let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+            device.bind_image_memory(image, memory, 0)?;
+            let view = device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range()), None)?;
+            let total: usize = batches.iter().map(|b| b.instances.len()).sum();
+            let ibuf = self.host_buffer((total.max(1) * size_of::<Instance>()) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            let mut at = 0usize;
+            for b in batches {
+                std::ptr::copy_nonoverlapping(b.instances.as_ptr(), (ibuf.ptr as *mut Instance).add(at), b.instances.len());
+                at += b.instances.len();
+            }
+            let out = self.host_buffer(w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+            // The upload's command buffer, once the last upload is done.
+            device.wait_for_fences(&[self.upload_fence], true, u64::MAX)?;
+            device.reset_fences(&[self.upload_fence])?;
+            let cmd = self.upload_cmd;
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let barrier = |old, new, src_stage, src_access, dst_stage, dst_access| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .image(image)
+                    .subresource_range(color_range())
+            };
+            let to_draw = barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_draw)));
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: background } });
+            let extent = vk::Extent2D { width: w, height: h };
+            let whole = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
+            device.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(whole).layer_count(1).color_attachments(std::slice::from_ref(&attachment)));
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[self.set], &[]);
+            let push = [w as f32, h as f32, ATLAS_SIZE as f32, ATLAS_SIZE as f32];
+            device.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, std::slice::from_raw_parts(push.as_ptr().cast(), 16));
+            device.cmd_bind_vertex_buffers(cmd, 0, &[ibuf.buffer], &[0]);
+            let bounds = Rect::new(0, 0, w as i32, h as i32);
+            let mut first = 0u32;
+            for b in batches {
+                let s = b.scissor.intersect(&bounds);
+                let n = b.instances.len() as u32;
+                if !s.is_empty() && n > 0 {
+                    let rect = vk::Rect2D { offset: vk::Offset2D { x: s.x0, y: s.y0 }, extent: vk::Extent2D { width: s.width() as u32, height: s.height() as u32 } };
+                    device.cmd_set_scissor(cmd, 0, &[rect]);
+                    device.cmd_draw(cmd, 4, n, 0, first);
+                }
+                first += n;
+            }
+            device.cmd_end_rendering(cmd);
+            let to_copy = barrier(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE, vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ);
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_copy)));
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, out.buffer, &[region]);
+            device.end_command_buffer(cmd)?;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            device.queue_submit2(self.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)], self.upload_fence)?;
+            device.wait_for_fences(&[self.upload_fence], true, u64::MAX)?;
+            let mut rgba = std::slice::from_raw_parts(out.ptr as *const u8, (w * h * 4) as usize).to_vec();
+            if format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB {
+                for p in rgba.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
+            }
+            self.free_buffer(out);
+            self.free_buffer(ibuf);
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+            Ok(rgba)
+        }
+    }
+
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.mem_props.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(flags))

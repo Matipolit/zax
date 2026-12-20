@@ -18,13 +18,14 @@ pub(crate) use blocks::apply_panel_part;
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};
 pub use controls::{Segmented, Toggle, segmented, toggle};
-pub use fields::{TextArea, TextInput, selectable, text_area, text_input};
+pub use fields::{FieldControl, TextArea, TextInput, selectable, text_area, text_input};
 pub use menus::{MenuItem, Select, item, select};
 pub use markdown::{Markdown, markdown};
 pub use suggest::{Suggestion, Suggestions, suggestion};
 pub use pick::{PickList, pick_list};
 pub use status::{Banner, Elapsed, StateMark, Status, banner, describe, elapsed, next_change, state_mark};
 pub(crate) use menus::attach as attach_menu;
+pub(crate) use menus::attach_context as attach_context_menu;
 
 use crate::theme::Theme;
 use crate::ui::Color;

@@ -22,6 +22,7 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    Insert,
     /// Any other, by its keysym.
     Other(u32),
 }

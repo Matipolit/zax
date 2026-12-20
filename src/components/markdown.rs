@@ -14,7 +14,7 @@ use crate::icons::Icon;
 use crate::reactive::{self, Scope, Signal};
 use crate::text::{Span, span};
 use crate::theme::{Theme, TypeSize, radius, space};
-use crate::ui::{BoxStyle, NodeId};
+use crate::ui::{BoxStyle, Color, NodeId};
 use crate::view::{Cx, IntoProp, Prop, View};
 use crate::widgets::{icon, rich, scroll};
 
@@ -498,6 +498,10 @@ pub struct Markdown {
     on_link: Option<LinkFn>,
     code_link: Option<CodeLink>,
     highlight: Option<Highlight>,
+    italic: bool,
+    color: Option<Prop<Color>>,
+    dim: bool,
+    end_mark: Option<Prop<bool>>,
 }
 
 /// What colours a code block: its code and language in, its spans out (none: plain).
@@ -511,7 +515,7 @@ type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
 /// One text per paragraph or list item, selectable within it. A new source changes only the
 /// blocks that changed: text streaming in sets their texts, and a new item builds that item.
 pub fn markdown(source: impl IntoProp<String>) -> Markdown {
-    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None, highlight: None }
+    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None, highlight: None, italic: false, color: None, dim: false, end_mark: None }
 }
 
 impl Markdown {
@@ -539,6 +543,33 @@ impl Markdown {
         self.code_link = Some(Rc::new(hook));
         self
     }
+
+    /// All of its text in italic (a thought, a note); code blocks stay upright.
+    pub fn italic(mut self) -> Markdown {
+        self.italic = true;
+        self
+    }
+
+    /// Its text in `color` (a value, a signal or a closure) where a span says no other (links
+    /// keep theirs); code blocks keep theirs.
+    pub fn color(mut self, color: impl IntoProp<Color>) -> Markdown {
+        self.color = Some(color.into_prop());
+        self
+    }
+
+    /// Its text in the theme's dim colour (see `color`).
+    pub fn dim(mut self) -> Markdown {
+        self.dim = true;
+        self
+    }
+
+    /// While `on` holds (a reply still streaming), an accent bar `▍` stands after its last text:
+    /// the last paragraph, heading, list item or quote's text (after a code block, a table or a
+    /// rule at the end, none). It moves as the text grows and goes when `on` turns false.
+    pub fn end_mark(mut self, on: impl IntoProp<bool>) -> Markdown {
+        self.end_mark = Some(on.into_prop());
+        self
+    }
 }
 
 /// What a block is drawn with.
@@ -548,12 +579,26 @@ struct Look {
     size: TypeSize,
     on_link: Option<LinkFn>,
     highlight: Option<Highlight>,
+    italic: bool,
+    /// The text's colour where a span says no other.
+    color: Option<Rc<dyn Fn() -> Color>>,
 }
 
 impl View for Markdown {
     fn build(self, cx: &mut Cx) -> NodeId {
         let theme = cx.theme.clone();
-        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link, highlight: self.highlight };
+        let color: Option<Rc<dyn Fn() -> Color>> = match (self.color, self.dim) {
+            (Some(Prop::Const(c)), _) => Some(Rc::new(move || c)),
+            (Some(Prop::Dyn(f)), _) => Some(f),
+            (None, true) => {
+                let dim = theme.text_dim;
+                Some(Rc::new(move || dim))
+            }
+            (None, false) => None,
+        };
+        let mark = span(END_MARK).color(theme.accent);
+        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link, highlight: self.highlight, italic: self.italic, color };
+        let end_mark = self.end_mark;
         let column = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::M) }, ..Style::default() });
         let owner = Scope::current();
         let code_link = self.code_link;
@@ -565,10 +610,33 @@ impl View for Markdown {
                 Prop::Const(s) => s.clone(),
                 Prop::Dyn(f) => f(),
             };
-            let blocks = parse(&text, code_link.as_deref());
+            let mut blocks = parse(&text, code_link.as_deref());
+            if end_mark.as_ref().is_some_and(|on| match on {
+                Prop::Const(on) => *on,
+                Prop::Dyn(f) => f(),
+            }) {
+                put_end_mark(&mut blocks, mark.clone());
+            }
             reconcile(&mut cx, &mut shown, &blocks, column, owner, &look);
         });
         column
+    }
+}
+
+/// What stands after a streaming reply's last text.
+const END_MARK: &str = "\u{258D}";
+
+/// Adds `mark` after the last text of `blocks`, if they end in text (a paragraph, a heading, or
+/// one inside the last list item or quote); after a code block, a table or a rule, nothing.
+fn put_end_mark(blocks: &mut [Md], mark: Span) -> bool {
+    match blocks.last_mut() {
+        Some(Md::Para(spans) | Md::Heading(_, spans)) => {
+            spans.push(mark);
+            true
+        }
+        Some(Md::Quote(inner)) => put_end_mark(inner, mark),
+        Some(Md::List { items, .. }) => items.last_mut().is_some_and(|item| put_end_mark(&mut item.blocks, mark)),
+        _ => false,
     }
 }
 
@@ -586,7 +654,11 @@ fn build(cx: &mut Cx, md: &Md, owner: Scope, look: &Look) -> Built {
 /// A paragraph's (or item's) text: its spans in a signal, selectable, its links handed on.
 fn text_block(cx: &mut Cx, spans: Vec<Span>, size: TypeSize, look: &Look) -> (NodeId, Signal<Vec<Span>>) {
     let s = reactive::signal(spans);
-    let mut r = rich(move || s.get()).size(size).selectable();
+    let italic = look.italic;
+    let mut r = rich(move || if italic { s.get().into_iter().map(Span::italic).collect() } else { s.get() }).size(size).selectable();
+    if let Some(color) = look.color.clone() {
+        r = r.color(move || color());
+    }
     if let Some(f) = &look.on_link {
         let f = f.clone();
         r = r.on_link(move |t| (f.borrow_mut())(t));

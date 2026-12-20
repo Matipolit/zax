@@ -116,11 +116,11 @@ impl Ui {
     /// Returns whether a view there takes it.
     pub fn drag_enter(&mut self, x: f32, y: f32, kind: Option<DropKind>) -> bool {
         self.drops.kind = kind;
-        self.drag_move(x, y)
+        self.drop_drag_move(x, y)
     }
 
     /// The drag moved: returns whether a view there takes it.
-    pub fn drag_move(&mut self, x: f32, y: f32) -> bool {
+    pub fn drop_drag_move(&mut self, x: f32, y: f32) -> bool {
         let target = match self.drops.kind {
             Some(_) => {
                 let hits = self.hits(x, y);

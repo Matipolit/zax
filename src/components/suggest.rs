@@ -3,7 +3,9 @@
 //! offers something and the field has the focus, the popup shows it beside the word it would
 //! replace. Up and Down move the highlight (round from either end), Enter or Tab takes it,
 //! Escape closes the popup until the source offers nothing again; a click takes one too, and the
-//! field keeps its focus. The keys go to the field as ever while it is closed. The popup takes
+//! field keeps its focus. A long list scrolls, the highlight kept in view. A suggestion that
+//! `acts` (a command needing nothing more) passes Enter on after it is put in: the field's own
+//! Enter (sending a message) runs with it. The keys go to the field as ever while it is closed. The popup takes
 //! no keyboard: typing goes on in the field, and filters it.
 
 use std::cell::RefCell;
@@ -20,25 +22,42 @@ use crate::ui::{BoxStyle, CursorShape, NodeId, Side};
 use crate::view::{Cx, Prop, View};
 use crate::widgets::{Popup, attach_popup, text};
 
-/// One thing to offer: what it shows (`label`, and a dimmer `detail` after it) and what taking it
-/// puts in place of the word (`insert`; the label unless told).
+/// One thing to offer: what it shows (`label`, a `hint` of what follows it, and a dimmer
+/// `detail`) and what taking it puts in place of the word (`insert`; the label unless told).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggestion {
     pub label: String,
+    pub hint: String,
     pub detail: String,
     pub insert: String,
+    /// Taken with Enter, Enter goes on to the field after it is put in.
+    pub acts: bool,
 }
 
 /// A suggestion showing `label`, which taking puts in place of the word.
 pub fn suggestion(label: impl Into<String>) -> Suggestion {
     let label = label.into();
-    Suggestion { insert: label.clone(), label, detail: String::new() }
+    Suggestion { insert: label.clone(), label, hint: String::new(), detail: String::new(), acts: false }
 }
 
 impl Suggestion {
     /// A few dim words after its label.
     pub fn detail(mut self, detail: impl Into<String>) -> Suggestion {
         self.detail = detail.into();
+        self
+    }
+
+    /// What follows it, in a column of its own after the label (a command's argument:
+    /// `<file>`).
+    pub fn hint(mut self, hint: impl Into<String>) -> Suggestion {
+        self.hint = hint.into();
+        self
+    }
+
+    /// Taken with Enter, it is put in and Enter goes on to the field: a command that needs
+    /// nothing more is sent at once.
+    pub fn acts(mut self) -> Suggestion {
+        self.acts = true;
         self
     }
 
@@ -60,8 +79,8 @@ pub struct Suggestions {
 /// A field's source of suggestions: its text and caret (a byte) in.
 pub(crate) type Source = Rc<dyn Fn(&str, usize) -> Option<Suggestions>>;
 
-/// At most this many show; the source's order says which.
-pub const MOST: usize = 8;
+/// The list's height at most: past it, it scrolls (about eight rows).
+pub const MOST_HEIGHT: f32 = 296.0;
 
 /// Gives field `field` (which takes keys before its text, `text`) the suggestions `source`
 /// offers, in a popup on `side` of the word they replace.
@@ -73,10 +92,7 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
     let dismissed = reactive::signal(false);
     reactive::effect(move || {
         let now = if focus.get() { value.with(|t| source(t, t.floor_char_boundary(caret.get()))) } else { None };
-        let now = now.filter(|s| !s.items.is_empty()).map(|mut s| {
-            s.items.truncate(MOST);
-            s
-        });
+        let now = now.filter(|s| !s.items.is_empty());
         if now.is_none() {
             dismissed.set(false);
         }
@@ -105,9 +121,11 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
         highlight.set(0);
     });
     let ui = cx.ui.clone();
-    let take: Rc<dyn Fn(usize)> = Rc::new(move |i: usize| {
-        let Some((range, insert)) = offered.with_untracked(|o| o.as_ref().and_then(|s| s.items.get(i).map(|item| (s.range.clone(), item.insert.clone())))) else { return };
+    // Puts suggestion `i` in; says whether it acts.
+    let take: Rc<dyn Fn(usize) -> bool> = Rc::new(move |i: usize| {
+        let Some((range, insert, acts)) = offered.with_untracked(|o| o.as_ref().and_then(|s| s.items.get(i).map(|item| (s.range.clone(), item.insert.clone(), item.acts)))) else { return false };
         ui.borrow_mut().edit_replace(text, range, &insert);
+        acts
     });
     let keys = {
         let take = take.clone();
@@ -120,7 +138,11 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
             match ev.key {
                 Key::Down => highlight.set((at + 1) % n),
                 Key::Up => highlight.set((at + n - 1) % n),
-                Key::Enter | Key::Tab => take(at),
+                // One that acts lets Enter go on, to the field's own handler.
+                Key::Enter => return !take(at),
+                Key::Tab => {
+                    take(at);
+                }
                 Key::Escape => dismissed.set(true),
                 _ => return false,
             }
@@ -132,7 +154,12 @@ pub(crate) fn attach(cx: &Cx, field: NodeId, text: NodeId, value: Signal<String>
         Side::Above => Popup::above(),
         _ => Popup::below(),
     };
-    let content = Rc::new(move |cx: &mut Cx| build_list(cx, items, highlight, take.clone()));
+    let content = Rc::new(move |cx: &mut Cx| {
+        let take = take.clone();
+        build_list(cx, items, highlight, Rc::new(move |i| {
+            take(i);
+        }))
+    });
     attach_popup(cx, text, open, spec.align_start().at_text(start), content);
 }
 
@@ -149,8 +176,26 @@ fn build_list(cx: &mut Cx, items: Signal<Vec<Suggestion>>, highlight: Signal<usi
             ..Style::default()
         },
     );
+    let zero = LengthPercentageAuto::length(0.0);
+    let area = cx.ui.borrow_mut().new_scroll(
+        Style { max_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(MOST_HEIGHT) }, min_size: taffy::Size { width: zero, height: zero }, ..Style::default() },
+        crate::ui::Axes::VERTICAL,
+    );
+    cx.ui.borrow_mut().set_children(area, &[list]);
     let owner = Scope::current();
     let mut built: Option<Scope> = None;
+    let rows_now: Rc<RefCell<Vec<NodeId>>> = Rc::default();
+    // The highlight kept in view as Up and Down move it.
+    {
+        let (ui, rows_now) = (cx.ui.clone(), rows_now.clone());
+        reactive::effect(move || {
+            let at = highlight.get();
+            let row = rows_now.borrow().get(at).copied();
+            if let Some(row) = row {
+                ui.borrow_mut().scroll_into_view(area, row);
+            }
+        });
+    }
     let mut cx = cx.fork();
     reactive::effect(move || {
         let items = items.get();
@@ -164,9 +209,10 @@ fn build_list(cx: &mut Cx, items: Signal<Vec<Suggestion>>, highlight: Signal<usi
             ui.remove(old);
         }
         ui.set_children(list, &rows);
+        *rows_now.borrow_mut() = rows;
         built = Some(scope);
     });
-    list
+    area
 }
 
 fn build_row(cx: &mut Cx, i: usize, item: &Suggestion, highlight: Signal<usize>, take: Rc<dyn Fn(usize)>, theme: &crate::Theme) -> NodeId {
@@ -182,6 +228,9 @@ fn build_row(cx: &mut Cx, i: usize, item: &Suggestion, highlight: Signal<usize>,
         },
     );
     let mut parts = vec![text(item.label.clone()).build(cx)];
+    if !item.hint.is_empty() {
+        parts.push(text(item.hint.clone()).size(theme.type_scale.small.size).color(theme.text_faint).build(cx));
+    }
     if !item.detail.is_empty() {
         parts.push(text(item.detail.clone()).size(theme.type_scale.small.size).dim().build(cx));
     }

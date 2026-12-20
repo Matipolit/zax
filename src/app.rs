@@ -23,15 +23,13 @@ use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
 use crate::keys::{Key, KeyEvent, KeyHandler, Mods};
-use crate::ui::{CursorShape, NodeId, Ui};
+use crate::ui::{CursorShape, MouseButton, NodeId, Ui, Wheel};
 use crate::theme::Theme;
 use crate::view::{Cx, View};
 use crate::wayland::{Input, LayerPlacement, LayerSurface, PopupEvent, PopupSurface, Window};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const BTN_LEFT: u32 = 0x110;
-const BTN_MIDDLE: u32 = 0x112;
 const OVERLAY_TIME: Duration = Duration::from_millis(250);
 
 pub struct Options {
@@ -61,6 +59,8 @@ pub struct Driver {
     last_press: Option<(Instant, (f32, f32), u8)>,
     /// The type scale's sizes and line heights, for the design lint.
     type_sizes: Vec<(f32, f32)>,
+    /// How far a wheel notch scrolls, logical pixels (the theme's).
+    wheel_step: f32,
 }
 
 /// Presses this close in time make a double (or triple) click.
@@ -83,11 +83,14 @@ impl Driver {
     /// `new`, not generic: compiled once, not in every app.
     fn new_erased(scale: f32, size: (u32, u32), theme: Theme, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Driver {
         let ts = theme.type_scale;
+        let wheel_step = theme.wheel_step;
         let type_sizes = [ts.caption, ts.small, ts.body, ts.title, ts.heading].iter().map(|t| (t.size, t.line)).collect();
         let ui = Rc::new(RefCell::new(Ui::new(scale, size)));
+        crate::motion::set_reduced(theme.reduced_motion);
         {
             let mut ui = ui.borrow_mut();
             ui.background = theme.canvas;
+            ui.focus_ring = theme.focus_ring;
             let thumb = |a: f32| [theme.text[0], theme.text[1], theme.text[2], a];
             ui.thumb_colors = (thumb(0.28), thumb(0.5));
         }
@@ -98,10 +101,11 @@ impl Driver {
             ui.borrow_mut().set_window_active_signal(reactive::signal(true));
             ui.borrow_mut().set_window_shown_signal(reactive::signal(true));
             ui.borrow_mut().set_window_modes_signals(reactive::signal(false), reactive::signal(false));
+            ui.borrow_mut().set_text_focus_signal(reactive::signal(false));
             let root = build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
-        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None, type_sizes };
+        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None, type_sizes, wheel_step };
         driver.update();
         driver.ui.borrow_mut().damage_all();
         driver
@@ -110,6 +114,17 @@ impl Driver {
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
         self.ui.borrow_mut().pointer_move(x, y);
+        self.run_calls();
+    }
+
+    /// Runs the handlers the input queued (a drag's, another button's), each in its scope.
+    fn run_calls(&mut self) {
+        let calls = self.ui.borrow_mut().take_calls();
+        for (scope, call) in calls {
+            if scope.is_alive() {
+                scope.run(call);
+            }
+        }
     }
 
     /// The pointer is in a popup's surface (`None`: the window's); positions stay the window's.
@@ -140,12 +155,19 @@ impl Driver {
         };
         self.last_press = Some((now, (x, y), clicks));
         self.ui.borrow_mut().press_n(x, y, clicks);
+        self.run_calls();
     }
 
     /// A release; a click runs its handler, in the scope that made it.
     pub fn release(&mut self) {
         let (x, y) = self.pointer;
+        let dragged = self.ui.borrow().dragging();
         let click = self.ui.borrow_mut().release(x, y);
+        if dragged {
+            // The drag had the pointer: what is under it now is hovered again.
+            self.ui.borrow_mut().pointer_move(x, y);
+        }
+        self.run_calls();
         if let Some((handler, scope)) = click
             && scope.is_alive()
         {
@@ -168,7 +190,7 @@ impl Driver {
 
     /// The drag moved to `x`, `y`: whether a view there takes it.
     pub fn drag_motion(&mut self, x: f32, y: f32) -> bool {
-        self.ui.borrow_mut().drag_move(x, y)
+        self.ui.borrow_mut().drop_drag_move(x, y)
     }
 
     pub fn drag_leave(&mut self) {
@@ -188,6 +210,42 @@ impl Driver {
         }
     }
 
+    /// A button pressed: the primary as `press`; the others to the views that take them
+    /// (`on_secondary_click`, `context_menu`, `on_middle_click`).
+    pub fn press_button(&mut self, button: MouseButton) {
+        if button == MouseButton::Primary {
+            return self.press();
+        }
+        let (x, y) = self.pointer;
+        self.ui.borrow_mut().press_other(x, y, button);
+        self.run_calls();
+    }
+
+    /// A button released: the primary as `release`; another clicks what it was pressed on, if
+    /// still over it.
+    pub fn release_button(&mut self, button: MouseButton) {
+        if button == MouseButton::Primary {
+            return self.release();
+        }
+        let (x, y) = self.pointer;
+        self.ui.borrow_mut().release_other(x, y, button);
+        self.run_calls();
+    }
+
+    /// Offers the wheel to the views under the pointer that take it (`ViewExt::on_wheel`),
+    /// nearest first: whether one took it.
+    fn offer_wheel(&mut self, dx: f32, dy: f32, notches: (f32, f32), touchpad: bool) -> bool {
+        let (x, y) = self.pointer;
+        let (hooks, mods) = {
+            let ui = self.ui.borrow();
+            (ui.wheel_hooks(x, y), ui.mods())
+        };
+        hooks.into_iter().any(|(handler, scope, (ox, oy))| {
+            let wheel = Wheel { dx, dy, notches, touchpad, x: x - ox, y: y - oy, mods };
+            scope.is_alive() && scope.run(|| (handler.borrow_mut())(wheel))
+        })
+    }
+
     /// Scrolls the scroll area under the pointer by `dy` logical pixels, at once.
     pub fn scroll(&mut self, dy: f32) -> bool {
         self.scroll_jump(0.0, dy)
@@ -195,6 +253,9 @@ impl Driver {
 
     /// Scrolls the scroll areas under the pointer by `dx`, `dy`, at once.
     pub fn scroll_jump(&mut self, dx: f32, dy: f32) -> bool {
+        if self.offer_wheel(dx, dy, (0.0, 0.0), false) {
+            return true;
+        }
         let (x, y) = self.pointer;
         self.ui.borrow_mut().scroll_at(x, y, dx, dy)
     }
@@ -206,6 +267,9 @@ impl Driver {
 
     /// Touchpad fingers push the content under the pointer by `dx`, `dy` at `time` (ms).
     pub fn scroll_finger_xy(&mut self, dx: f32, dy: f32, time: u32) {
+        if self.offer_wheel(dx, dy, (0.0, 0.0), true) {
+            return;
+        }
         let (x, y) = self.pointer;
         self.ui.borrow_mut().scroll_finger(x, y, dx, dy, time);
     }
@@ -220,10 +284,34 @@ impl Driver {
         self.scroll_wheel_xy(0.0, dy, now)
     }
 
-    /// A wheel's `dx`, `dy` (a tilting wheel scrolls sideways): a glide.
+    /// A wheel's `dx`, `dy` logical pixels (a tilting wheel scrolls sideways), as notches of the
+    /// theme's `wheel_step`: see `wheel`.
     pub fn scroll_wheel_xy(&mut self, dx: f32, dy: f32, now: Instant) -> bool {
+        let step = self.wheel_step;
+        self.wheel_px(dx, dy, (dx / step, dy / step), now)
+    }
+
+    /// A wheel turned by `nx`, `ny` notches (fractions from a high-resolution wheel), each the
+    /// theme's `wheel_step`. Offered first to the views under the pointer that take the wheel;
+    /// else a scroll area glides. Alt swaps the axes (the wheel scrolls sideways); Ctrl or
+    /// Shift scroll a page a notch.
+    pub fn wheel(&mut self, nx: f32, ny: f32, now: Instant) -> bool {
+        let step = self.wheel_step;
+        self.wheel_px(nx * step, ny * step, (nx, ny), now)
+    }
+
+    fn wheel_px(&mut self, dx: f32, dy: f32, notches: (f32, f32), now: Instant) -> bool {
+        if self.offer_wheel(dx, dy, notches, false) {
+            return true;
+        }
         let (x, y) = self.pointer;
-        self.ui.borrow_mut().scroll_wheel(x, y, dx, dy, now)
+        let mods = self.ui.borrow().mods();
+        let ((dx, dy), (nx, ny)) = if mods.alt { ((dy, dx), (notches.1, notches.0)) } else { ((dx, dy), notches) };
+        if mods.ctrl || mods.shift {
+            self.ui.borrow_mut().scroll_wheel_pages(x, y, nx, ny, now)
+        } else {
+            self.ui.borrow_mut().scroll_wheel(x, y, dx, dy, now)
+        }
     }
 
     /// Fingers touch the touchpad: what coasts stops.
@@ -289,15 +377,32 @@ impl Driver {
         if ev.is(Key::Escape, Mods::NONE) && self.ui.borrow_mut().dismiss_grabbing_popup() {
             return true;
         }
-        let (own, up, window) = self.ui.borrow_mut().key_route();
         let run = |list: &[(KeyHandler, Scope)]| list.iter().any(|(h, s)| s.is_alive() && s.run(|| (h.borrow_mut())(ev)));
+        // Its keys, and nothing else's: the focus stays where it was meanwhile.
+        let grab = self.ui.borrow().grab_keys();
+        if let Some(menu) = grab {
+            return run(&menu);
+        }
+        let (own, up, window) = self.ui.borrow_mut().key_route();
         if run(&own) {
             return true;
         }
         // The focused text's own keys (selecting, editing) come after its handlers, which may
         // take a key first (Enter to send).
         let edited = self.ui.borrow_mut().edit_key(ev);
-        edited || run(&up) || run(&window)
+        if edited {
+            return true;
+        }
+        // Tab moves the focus; Space or Enter clicks the button (or row) Tab came to.
+        if self.ui.borrow_mut().tab_key(ev) {
+            return true;
+        }
+        let click = self.ui.borrow().focus_activation(ev);
+        if let Some((h, s)) = click {
+            s.run(|| (h.borrow_mut())());
+            return true;
+        }
+        run(&up) || run(&window)
     }
 
     /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,
@@ -658,16 +763,24 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     driver.pointer_move(x + o.0, y + o.1);
                 }
                 Input::Leave => driver.pointer_leave(),
-                Input::Press(BTN_LEFT) => driver.press(),
-                Input::Release(BTN_LEFT) => driver.release(),
-                // Pastes the primary selection into a field under it.
-                Input::Press(BTN_MIDDLE) => {
-                    driver.middle_press();
+                Input::Press(code) => {
+                    // A middle press on a field pastes the primary selection there; elsewhere it
+                    // goes to the views that take the middle button.
+                    match MouseButton::from_code(code) {
+                        Some(MouseButton::Middle) if driver.middle_press() => {}
+                        Some(b) => driver.press_button(b),
+                        None => {}
+                    }
+                }
+                Input::Release(code) => {
+                    if let Some(b) = MouseButton::from_code(code) {
+                        driver.release_button(b);
+                    }
                 }
                 Input::ScrollFinger { dx, dy, time } => driver.scroll_finger_xy(dx, dy, time),
                 Input::ScrollStop { time } => driver.scroll_stop(time, Instant::now()),
-                Input::ScrollWheel { dx, dy } => {
-                    driver.scroll_wheel_xy(dx, dy, Instant::now());
+                Input::ScrollWheel { nx, ny } => {
+                    driver.wheel(nx, ny, Instant::now());
                 }
                 Input::ScrollJump { dx, dy } => {
                     driver.scroll_jump(dx, dy);
@@ -702,7 +815,6 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     win.take_drop(take);
                 }
                 Input::Dropped(d) => driver.dropped(d),
-                _ => {}
             }
         }
         if let Some(text) = driver.take_copy() {

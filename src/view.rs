@@ -12,7 +12,7 @@ use crate::motion::{self, Animatable, Transition};
 use crate::reactive::{self, Scope, Signal, Timer};
 use crate::theme::{Shadow, Theme};
 use crate::keys::{KeyEvent, KeyHandler};
-use crate::ui::{Color, CursorShape, Handler, NodeId, Ui};
+use crate::ui::{Click, Color, CursorShape, Drag, Handler, MouseButton, NodeId, On, Ui, Wheel};
 
 /// What views build with: the tree, the theme, and the reactive runtime.
 pub struct Cx {
@@ -82,6 +82,13 @@ impl Cx {
         Clipboard(self.ui.clone())
     }
 
+    /// Whether a text the user edits (a field) has the keyboard: an app deciding whether
+    /// something new may take it (a prompt arriving while a rename is being typed).
+    pub fn text_focus(&self) -> Signal<bool> {
+        let focus = self.ui.borrow().text_focus();
+        focus.unwrap_or_else(|| reactive::signal(false))
+    }
+
     /// Whether the window has the keyboard: a caret blinks only while it does.
     pub fn window_active(&self) -> Signal<bool> {
         let active = self.ui.borrow().window_active();
@@ -114,6 +121,12 @@ impl Clipboard {
     /// Pastes the primary selection into the focused field, at its caret, once it is read.
     pub fn paste_primary(&self) {
         self.0.borrow_mut().request_primary_paste();
+    }
+
+    /// Copies what Ctrl+C would: the selection of the focused text, or of its selection group
+    /// (a context menu's Copy). Returns whether anything was selected.
+    pub fn copy_selection(&self) -> bool {
+        self.0.borrow_mut().copy_selection()
     }
 }
 
@@ -336,6 +349,11 @@ pub(crate) enum Modifier {
     SelectionGroup,
     OnDrop(crate::ui::DropHandler),
     DropHover(Signal<bool>),
+    OnButton(MouseButton, On, crate::ui::ClickHandler),
+    OnDrag(crate::ui::DragHandler),
+    OnWheel(crate::ui::WheelHandler),
+    ContextMenu(Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
+    TabStop(bool),
 }
 
 /// A view with one modifier applied after it's built.
@@ -373,6 +391,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
         Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
         Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
+        Modifier::TabStop(on) => ui.borrow_mut().set_tab_stop(id, on),
         Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
         Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
         Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
@@ -389,6 +408,10 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::OnPasteImage(h) => ui.borrow_mut().set_on_paste_image(id, h, Scope::current()),
         Modifier::OnDrop(h) => ui.borrow_mut().set_on_drop(id, h, Scope::current()),
         Modifier::DropHover(s) => ui.borrow_mut().set_drop_hover(id, s),
+        Modifier::OnButton(button, on, h) => ui.borrow_mut().add_button_handler(id, button, on, h, Scope::current()),
+        Modifier::OnDrag(h) => ui.borrow_mut().set_on_drag(id, h, Scope::current()),
+        Modifier::OnWheel(h) => ui.borrow_mut().set_on_wheel(id, h, Scope::current()),
+        Modifier::ContextMenu(items) => crate::components::attach_context_menu(cx, id, items),
     }
 }
 
@@ -541,6 +564,17 @@ pub trait ViewExt: View + Sized {
         self.layout(|s| s.justify_content = JustifyContent::SPACE_BETWEEN)
     }
 
+    /// Its children flow onto more lines when they don't fit (a row of chips), its `.gap()`
+    /// between them and between the lines; its lines keep to the start across. It wraps at its
+    /// own width: let it stretch across its column, or give it one (in an `align_start` column a
+    /// row is as wide as all its children, and never wraps).
+    fn wrap(self) -> Styled<Self> {
+        self.layout(|s| {
+            s.flex_wrap = taffy::FlexWrap::Wrap;
+            s.align_content = taffy::AlignContent::START;
+        })
+    }
+
     fn background(self, color: impl IntoProp<Color>) -> Styled<Self> {
         styled(self, Modifier::Background(color.into_prop()))
     }
@@ -628,6 +662,12 @@ pub trait ViewExt: View + Sized {
         styled(self, Modifier::Cursor(shape))
     }
 
+    /// Whether Tab stops on it (what takes a click does, unless told otherwise): focused by
+    /// Tab, it shows a ring, and Space or Enter clicks it.
+    fn tab_stop(self, on: bool) -> Styled<Self> {
+        styled(self, Modifier::TabStop(on))
+    }
+
     /// Cuts what it holds to its box: it paints and takes the pointer only inside.
     fn clip(self) -> Styled<Self> {
         styled(self, Modifier::Clip)
@@ -644,6 +684,50 @@ pub trait ViewExt: View + Sized {
     /// Runs `f` on a click: pressed and released over it.
     fn on_click(self, f: impl FnMut() + 'static) -> Styled<Self> {
         styled(self, Modifier::OnClick(Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` on a click of the secondary (right) button: pressed and released over it, or
+    /// over what it holds unless that takes the button itself. It moves no focus and leaves any
+    /// selection as it is. `f` gets where, from its top-left: open a popup there with
+    /// `Popup::at`.
+    fn on_secondary_click(self, f: impl FnMut(Click) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnButton(MouseButton::Secondary, On::Click, Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` on a click of the middle button (the wheel's press), as `on_secondary_click`.
+    fn on_middle_click(self, f: impl FnMut(Click) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnButton(MouseButton::Middle, On::Click, Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` when `button` (secondary or middle) goes down over it, or over what it holds
+    /// unless that takes the button itself; the release clicks nothing then.
+    fn on_button_press(self, button: MouseButton, f: impl FnMut(Click) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnButton(button, On::Press, Rc::new(RefCell::new(f))))
+    }
+
+    /// A menu of what `items` makes, at the pointer, when the secondary (right) button goes down
+    /// over it (or over what it holds, unless that has a menu of its own). `items` runs as it
+    /// opens, so it can read what is selected then: the press moves no focus and leaves the
+    /// selection be (`cx.clipboard().copy_selection()` for a Copy item). The menu takes the
+    /// keyboard as `.menu` does; the compositor flips it to stay on screen.
+    fn context_menu(self, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled<Self> {
+        styled(self, Modifier::ContextMenu(Rc::new(items)))
+    }
+
+    /// Makes it draggable with the primary button: `f` is told the drag's start (the press),
+    /// each move while the button is held (the pointer stays with it outside its box and the
+    /// window), and its end (the release). Positions come from its top-left as it was at the
+    /// press, logical pixels. It takes the pointer as a clickable view does; its `cursor` stays
+    /// while it is dragged, `Grab` turning to `Grabbing`.
+    fn on_drag(self, f: impl FnMut(Drag) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnDrag(Rc::new(RefCell::new(f))))
+    }
+
+    /// Offers `f` the wheel (and touchpad scrolling) over it before any scroll area under the
+    /// pointer moves: with its modifiers and where the pointer is. True takes it: nothing
+    /// scrolls (Ctrl+wheel zooming an image). The nearest view's comes first.
+    fn on_wheel(self, f: impl FnMut(Wheel) -> bool + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnWheel(Rc::new(RefCell::new(f))))
     }
 
     /// While `open` holds, shows what `content` builds in a popup beside it: a raised card with
