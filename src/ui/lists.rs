@@ -141,14 +141,76 @@ impl Ui {
         }
     }
 
-    /// Whether list `l` has rows near the view not laid out yet.
+    /// Whether list `l` has rows near the view not laid out yet (and, of those not made yet,
+    /// not already asked for).
     pub(super) fn band_needs_rows(&self, l: NodeId) -> bool {
         let Some(n) = self.get(l) else { return false };
         if n.list.as_deref().is_none_or(|s| s.width.is_none()) {
             return false;
         }
         let range = self.near_rows(l);
-        self.node(l).children[range].iter().any(|&c| !self.node(c).row_laid)
+        self.node(l).children[range].iter().any(|&c| !self.node(c).row_laid && self.deferred.get(&c).is_none_or(|d| !d.1))
+    }
+
+    /// Row `holder` of a list is made when it first comes near the view, by `build` (run with
+    /// nothing borrowed, by `take_wanted_rows`'s caller). Until then it is stacked at its
+    /// list's estimate, as a row not laid out is.
+    pub(crate) fn defer_row(&mut self, holder: NodeId, build: Box<dyn FnOnce()>) {
+        self.deferred.insert(holder, (build, false));
+    }
+
+    /// A deferred row made: `node` takes `placeholder`'s place in its list, and the placeholder
+    /// goes. Not laid out yet, it is stacked at the estimate until the next pass lays it out.
+    pub(crate) fn put_made_row(&mut self, placeholder: NodeId, node: NodeId) {
+        let Some(l) = self.get(placeholder).and_then(|n| n.parent) else {
+            self.remove(node);
+            return;
+        };
+        let i = self.index_in_list(l, placeholder).expect("a deferred row is in its list");
+        self.splice_children(l, i..i + 1, &[node]);
+        // A scroll area aiming at the row aims at what it now is.
+        for area in self.aiming.clone() {
+            if let Some(state) = self.node_mut(area).scroll.as_deref_mut()
+                && let Some((target, _)) = &mut state.aim
+                && *target == placeholder
+            {
+                *target = node;
+            }
+        }
+        self.remove(placeholder);
+    }
+
+    /// Every row not made yet under `root` is asked for (Ctrl+A in a selection group: what it
+    /// copies is all of it). Returns whether there was any.
+    pub(crate) fn want_rows_under(&mut self, root: NodeId) -> bool {
+        let under: Vec<NodeId> = self
+            .deferred
+            .iter()
+            .filter(|(_, d)| !d.1)
+            .map(|(&row, _)| row)
+            .filter(|&row| {
+                let mut at = Some(row);
+                while let Some(n) = at.filter(|&n| self.is_alive(n)) {
+                    if n == root {
+                        return true;
+                    }
+                    at = self.node(n).parent;
+                }
+                false
+            })
+            .collect();
+        for &row in &under {
+            self.deferred.get_mut(&row).unwrap().1 = true;
+        }
+        self.wanted.extend_from_slice(&under);
+        !under.is_empty()
+    }
+
+    /// What makes the deferred rows the last layout found near the view: to run, then lay out
+    /// again.
+    pub(crate) fn take_wanted_rows(&mut self) -> Vec<Box<dyn FnOnce()>> {
+        let wanted = std::mem::take(&mut self.wanted);
+        wanted.into_iter().filter_map(|holder| self.deferred.remove(&holder).map(|d| d.0)).collect()
     }
 
     /// Every child of list `l` is to be laid out again, once its new width is known (a new
@@ -308,9 +370,17 @@ impl Ui {
             }
         }
         let estimate = self.node(l).list.as_deref().unwrap().estimate();
-        // Rows near the view, not laid out yet.
+        // Rows near the view, not laid out yet; those not made yet are asked for, and wait at
+        // the estimate.
         for i in near.clone() {
             let c = children[i];
+            if let Some(deferred) = self.deferred.get_mut(&c) {
+                if !deferred.1 {
+                    deferred.1 = true;
+                    self.wanted.push(c);
+                }
+                continue;
+            }
             if !self.node(c).row_laid {
                 let before = self.node(c).row_h;
                 self.lay_out_row(l, c, width, &mut touched);

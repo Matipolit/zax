@@ -467,6 +467,14 @@ pub struct Ui {
     epoch: u32,
     /// The lists, in no order.
     lists: Vec<NodeId>,
+    /// Rows of lists whose views are made when they first come near the view (`for_rows`), by
+    /// their holder: what makes them, and whether a layout found them near.
+    deferred: std::collections::HashMap<NodeId, (Box<dyn FnOnce()>, bool)>,
+    /// The deferred rows a layout found near the view, to be made (`take_wanted_rows`).
+    wanted: Vec<NodeId>,
+    /// A text whose group was selected whole (Ctrl+A) while rows of its lists weren't made: the
+    /// group is selected whole again once they are.
+    select_all_after: Option<NodeId>,
     /// Scroll areas bringing something into view (`scroll_to_view`).
     aiming: Vec<NodeId>,
     /// Nodes with a `shown_signal`, and whether what is in view may have changed for them.
@@ -585,6 +593,9 @@ impl Ui {
             visits: Cell::new(Visits::default()),
             epoch: 0,
             lists: Vec::new(),
+            deferred: std::collections::HashMap::new(),
+            wanted: Vec::new(),
+            select_all_after: None,
             aiming: Vec::new(),
             watched: Vec::new(),
             views_dirty: false,
@@ -1075,6 +1086,9 @@ impl Ui {
         let children = std::mem::take(&mut self.node_mut(id).children);
         for c in children {
             self.remove_subtree(c);
+        }
+        if self.node(id).wrapper.is_some() {
+            self.deferred.remove(&id);
         }
         self.unwrap_list_child(id);
         if let Kind::Image(i) = &self.node(id).kind {

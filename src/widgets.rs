@@ -1207,8 +1207,8 @@ impl<T: PartialEq + 'static> Rows<T> {
 }
 
 /// An item `for_rows` shows, in order: the item's own scope and signal, its view's scope, and
-/// its view's node.
-type Shown<T> = (Scope, Signal<T>, Scope, NodeId);
+/// its view's node (a placeholder until its view is made).
+type Shown<T> = (Scope, Signal<T>, Scope, Rc<std::cell::Cell<NodeId>>);
 
 pub struct ForRows<T: 'static, VF> {
     rows: Rows<T>,
@@ -1237,8 +1237,8 @@ where
         let id = cx.ui.borrow_mut().new_list(Style::default());
         let owner = Scope::current();
         let shown: Rc<RefCell<Vec<Shown<T>>>> = Rc::new(RefCell::new(Vec::new()));
-        let mut cx = cx.fork();
-        let (view, items) = (self.view, self.rows.items);
+        let cx = Rc::new(cx.fork());
+        let (view, items) = (Rc::new(self.view), self.rows.items);
         reactive::effect(move || {
             items.with(|items| {
                 let mut shown = shown.borrow_mut();
@@ -1256,13 +1256,27 @@ where
                     .iter()
                     .map(|&(row_scope, row)| {
                         old.remove(&row).unwrap_or_else(|| {
+                            // A placeholder now; its view is made when it first comes near the
+                            // view, and takes its place: a long list opens at the cost of what
+                            // shows.
                             let scope = owner.child();
-                            let node = scope.run(|| view(row).build(&mut cx));
+                            let placeholder = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style::default());
+                            let node = Rc::new(std::cell::Cell::new(placeholder));
+                            let (view, cx, made) = (view.clone(), cx.clone(), node.clone());
+                            cx.ui.clone().borrow_mut().defer_row(placeholder, Box::new(move || {
+                                if !scope.is_alive() {
+                                    return;
+                                }
+                                let mut cx = cx.fork();
+                                let built = scope.run(|| reactive::untrack(|| view(row).build(&mut cx)));
+                                cx.ui.borrow_mut().put_made_row(placeholder, built);
+                                made.set(built);
+                            }));
                             (row_scope, row, scope, node)
                         })
                     })
                     .collect();
-                let nodes: Vec<NodeId> = middle.iter().map(|m| m.3).collect();
+                let nodes: Vec<NodeId> = middle.iter().map(|m| m.3.get()).collect();
                 shown.splice(prefix..prefix, middle);
                 cx.ui.borrow_mut().splice_children(id, prefix..old_end, &nodes);
                 // Out of the list first (removing a node takes it out of its parent's children,
@@ -1270,7 +1284,7 @@ where
                 for (_, (row_scope, _, scope, node)) in old {
                     scope.dispose();
                     row_scope.dispose();
-                    cx.ui.borrow_mut().remove(node);
+                    cx.ui.borrow_mut().remove(node.get());
                 }
             });
         });

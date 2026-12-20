@@ -700,6 +700,30 @@ fn a_long_list_lays_out_only_the_rows_near_the_view() {
 }
 
 #[test]
+fn a_long_list_makes_only_the_rows_near_the_view_and_the_others_as_they_come() {
+    let built = std::rc::Rc::new(std::cell::Cell::new(0));
+    let b = built.clone();
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), move |_| {
+        let rows = Rows::new((0..1000).map(row_text));
+        scroll(for_rows(rows, move |r: Signal<String>| {
+            b.set(b.get() + 1);
+            text(move || r.get())
+        }))
+        .grow(1.0)
+    });
+    d.update();
+    assert!(built.get() < 40, "a few viewports' worth, not 1,000: {}", built.get());
+    assert!(d.ui.borrow().find_text(&row_text(999)).is_none());
+    // Far down, rows there are made; those made before stay.
+    d.pointer_move(100.0, 100.0);
+    d.scroll(1e7);
+    d.update();
+    assert!(d.ui.borrow().find_text(&row_text(999)).is_some());
+    assert!(d.ui.borrow().find_text(&row_text(0)).is_some());
+    assert!(built.get() < 80, "{}", built.get());
+}
+
+#[test]
 fn scrolling_through_a_long_list_keeps_what_shows_still() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);
@@ -1246,7 +1270,8 @@ fn a_link_in_a_scrolled_list_is_found_under_the_pointer() {
     for _ in 0..40 {
         d.scroll(20.0);
         d.update();
-        let t = node(&d, "row 30 link");
+        // Made when it comes near the view.
+        let Some(t) = d.ui.borrow().find_text("row 30 link") else { continue };
         let b = d.ui.borrow().bounds(t);
         if b.h > 0.0 && b.y > 50.0 && b.y < 200.0 {
             break;

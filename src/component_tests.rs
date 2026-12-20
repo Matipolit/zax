@@ -1967,7 +1967,8 @@ fn a_selection_held_below_its_scroll_area_scrolls_it_and_reaches_further() {
     let offset = d.ui.borrow().scroll_offset(area);
     // 40 out: 20 px a frame, about 30 frames.
     assert!((560.0..=640.0).contains(&offset), "{offset}");
-    let reached = (0..500).filter(|&i| selection(&d, &row_text(i)).is_some_and(|r| !r.is_empty())).count();
+    // Rows far from the view aren't made: only those made are looked at.
+    let reached = (0..500).filter(|&i| d.ui.borrow().find_text(&row_text(i)).is_some() && selection(&d, &row_text(i)).is_some_and(|r| !r.is_empty())).count();
     assert!(reached > 15, "the selection follows the rows coming up: {reached}");
     // Back inside, it stops.
     d.pointer_move(from.0, 150.0);

@@ -500,13 +500,23 @@ impl Driver {
     pub fn update(&mut self) {
         // What other threads sent, first: its handlers' changes go through this update.
         crate::mail::deliver();
-        for _ in 0..4 {
+        let mut passes = 0;
+        loop {
             reactive::flush();
             self.ui.borrow_mut().layout();
-            if !reactive::pending() {
+            passes += 1;
+            // Rows come near the view are made, then laid out (each pass makes only rows near the
+            // view, so this ends).
+            let wanted = self.ui.borrow_mut().take_wanted_rows();
+            let made = !wanted.is_empty();
+            for build in wanted {
+                build();
+            }
+            if !made && (!reactive::pending() || passes >= 4) {
                 break;
             }
         }
+        self.ui.borrow_mut().finish_select_all();
     }
 
     /// The compositor asks to close the window: whether to (the app's close handler decides;

@@ -370,6 +370,10 @@ impl Ui {
     /// Selects every member of the group `id` is in.
     pub(super) fn group_select_all(&mut self, id: NodeId) -> bool {
         let Some(group) = self.group_of(id) else { return false };
+        // Its rows not made yet are made, and it is selected whole again then (`Driver::update`).
+        if self.want_rows_under(group) {
+            self.select_all_after = Some(id);
+        }
         let members = self.members(group);
         let (Some(&first), Some(&last)) = (members.list.first(), members.list.last()) else { return false };
         let marked = self.group.take().map(|g| g.marked).unwrap_or_default();
@@ -377,6 +381,17 @@ impl Ui {
         self.group = Some(Box::new(GroupSel { group, anchor: first, lo: 0, hi: 0, unit: None, focus: last, at, marked, anchor_i: 0, focus_i: 0 }));
         self.apply_group();
         true
+    }
+
+    /// A group selected whole while rows of it weren't made is selected whole again, now that
+    /// they are (what Ctrl+A copies is all of it).
+    pub(crate) fn finish_select_all(&mut self) {
+        if let Some(id) = self.select_all_after.take()
+            && self.is_alive(id)
+            && self.group.as_deref().is_some_and(|g| Some(g.group) == self.group_of(id))
+        {
+            self.group_select_all(id);
+        }
     }
 
     /// Something changed under a group selection (rows added or removed, text set): it is drawn
