@@ -954,6 +954,27 @@ fn a_view_growing_in_a_row_keeps_its_height() {
 }
 
 #[test]
+fn a_view_laid_over_a_scroll_area_hides_its_scrollbar() {
+    use crate::ViewExt;
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let d = Driver::new(1.0, (300, 200), Theme::default(), move |_| {
+        let rows = Rows::new((0..100).map(row_text));
+        let area = scroll(for_rows(rows, |r: Signal<String>| text(move || r.get()))).grow(1.0);
+        let cover = column(()).background(red).layout(|s| {
+            s.position = taffy::Position::Absolute;
+            s.inset = taffy::Rect { left: taffy::LengthPercentageAuto::length(0.0), right: taffy::LengthPercentageAuto::length(0.0), top: taffy::LengthPercentageAuto::length(0.0), bottom: taffy::LengthPercentageAuto::length(0.0) };
+        });
+        column((area, cover)).grow(1.0)
+    });
+    let mut ui = d.ui.borrow_mut();
+    let damage = ui.take_damage();
+    let batches = ui.batches(&damage);
+    let all: Vec<_> = batches.iter().flat_map(|b| &b.instances).collect();
+    let cover = all.iter().position(|i| i.color == red).expect("the cover is painted");
+    assert_eq!(cover, all.len() - 1, "nothing is painted above the cover, the scrollbar neither");
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);

@@ -2239,7 +2239,7 @@ impl Ui {
     }
 
     /// Makes its instances, placed as `p` says, that touch `scissor`: its decor, its spinner
-    /// dots or glyphs, and its scrollbars (into `thumbs`, drawn above everything).
+    /// dots or glyphs, and its scrollbars (into `thumbs`, drawn above what it holds).
     fn emit(&self, id: NodeId, p: &Placed, scissor: &Rect, out: &mut Vec<Instance>, thumbs: &mut Vec<Instance>) {
         let n = self.node(id);
         let scale = self.scale;
@@ -2888,18 +2888,15 @@ impl Ui {
             .iter()
             .map(|&scissor| {
                 let mut instances = Vec::new();
-                let mut thumbs: Vec<Instance> = Vec::new();
                 if let Some((id, p)) = &start {
-                    self.paint_walk(*id, p, &scissor, &mut instances, &mut thumbs);
+                    self.paint_walk(*id, p, &scissor, &mut instances);
                 }
-                // Scrollbars go above what they scroll.
-                instances.extend(thumbs);
                 Batch { scissor, instances }
             })
             .collect()
     }
 
-    fn paint_walk(&self, id: NodeId, p: &Placed, scissor: &Rect, out: &mut Vec<Instance>, thumbs: &mut Vec<Instance>) {
+    fn paint_walk(&self, id: NodeId, p: &Placed, scissor: &Rect, out: &mut Vec<Instance>) {
         let n = self.node(id);
         if !n.visible || p.alpha <= INVISIBLE {
             return;
@@ -2912,7 +2909,10 @@ impl Ui {
             return;
         }
         self.count(|v| v.painted += 1);
-        self.emit(id, p, scissor, out, thumbs);
+        // A scroll area's scrollbars go above what it holds, and under what comes after it (a
+        // page laid over it hides them).
+        let mut thumbs = Vec::new();
+        self.emit(id, p, scissor, out, &mut thumbs);
         let ctx = self.child_ctx(id, p);
         let range = match n.list {
             Some(_) => {
@@ -2928,8 +2928,9 @@ impl Ui {
                 continue;
             }
             let cp = self.placed(c, &ctx);
-            self.paint_walk(c, &cp, scissor, out, thumbs);
+            self.paint_walk(c, &cp, scissor, out);
         }
+        out.extend(thumbs);
     }
 
     // For tests and tools.
