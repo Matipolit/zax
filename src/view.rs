@@ -63,10 +63,12 @@ impl Cx {
         crate::mail::channel(handler)
     }
 
-    /// The window: show it (raising it, with an activation token if one came), hide it, quit.
+    /// The window: show it (raising it, with an activation token if one came), hide it, quit;
+    /// its title, full screen, a screenshot.
     pub fn window(&self) -> WindowControl {
         let shown = self.ui.borrow().window_shown().unwrap_or_else(|| reactive::signal(true));
-        WindowControl { ui: self.ui.clone(), shown }
+        let (fullscreen, maximized) = self.ui.borrow().window_modes().unwrap_or_else(|| (reactive::signal(false), reactive::signal(false)));
+        WindowControl { ui: self.ui.clone(), shown, fullscreen, maximized }
     }
 
     /// Asks `f` what a request to close the window does: true closes it and ends the run loop;
@@ -101,6 +103,17 @@ impl Clipboard {
     /// Puts `text` on the clipboard, as a copy.
     pub fn copy(&self, text: impl Into<String>) {
         self.0.borrow_mut().request_copy(text.into());
+    }
+
+    /// Puts `text` in the primary selection, what a middle click pastes: for a selection a view
+    /// makes on its own (selectable texts and fields put theirs there already).
+    pub fn set_primary(&self, text: impl Into<String>) {
+        self.0.borrow_mut().request_primary(text.into());
+    }
+
+    /// Pastes the primary selection into the focused field, at its caret, once it is read.
+    pub fn paste_primary(&self) {
+        self.0.borrow_mut().request_primary_paste();
     }
 }
 
@@ -321,6 +334,8 @@ pub(crate) enum Modifier {
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
     OnPasteImage(crate::ui::ImageHandler),
     SelectionGroup,
+    OnDrop(crate::ui::DropHandler),
+    DropHover(Signal<bool>),
 }
 
 /// A view with one modifier applied after it's built.
@@ -372,6 +387,8 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
         Modifier::SelectionGroup => ui.borrow_mut().set_selection_group(id, true),
         Modifier::OnPasteImage(h) => ui.borrow_mut().set_on_paste_image(id, h, Scope::current()),
+        Modifier::OnDrop(h) => ui.borrow_mut().set_on_drop(id, h, Scope::current()),
+        Modifier::DropHover(s) => ui.borrow_mut().set_drop_hover(id, s),
     }
 }
 
@@ -388,6 +405,8 @@ fn styled<V>(inner: V, modifier: Modifier) -> Styled<V> {
 pub struct WindowControl {
     ui: Rc<RefCell<Ui>>,
     shown: Signal<bool>,
+    fullscreen: Signal<bool>,
+    maximized: Signal<bool>,
 }
 
 impl WindowControl {
@@ -412,6 +431,44 @@ impl WindowControl {
     /// Whether it is shown.
     pub fn shown(&self) -> Signal<bool> {
         self.shown
+    }
+
+    /// Its title, in the title bar and the task manager (`Options::title` until then).
+    pub fn set_title(&self, title: impl Into<String>) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Title(title.into()));
+    }
+
+    /// Asks the compositor for it full screen, or back; `fullscreen()` follows what it did.
+    pub fn set_fullscreen(&self, on: bool) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Fullscreen(on));
+    }
+
+    /// Full screen if it isn't, back if it is.
+    pub fn toggle_fullscreen(&self) {
+        self.set_fullscreen(!self.fullscreen.get_untracked());
+    }
+
+    /// Whether it is full screen, as the compositor last said.
+    pub fn fullscreen(&self) -> Signal<bool> {
+        self.fullscreen
+    }
+
+    /// Asks for it maximized, or back; `maximized()` follows what the compositor did.
+    pub fn set_maximized(&self, on: bool) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Maximized(on));
+    }
+
+    /// Whether it is maximized, as the compositor last said.
+    pub fn maximized(&self) -> Signal<bool> {
+        self.maximized
+    }
+
+    /// Writes a picture of the window to `path`, a PNG at its buffer's size: what it shows once
+    /// this update is laid out, its layers and open popups included, drawn apart from the screen
+    /// (hidden, it is still drawn). `done` is told how that went, on this thread; quit from there,
+    /// not right after asking.
+    pub fn screenshot(&self, path: impl Into<std::path::PathBuf>, done: impl FnOnce(std::io::Result<()>) + 'static) {
+        self.ui.borrow_mut().request_screenshot(path.into(), Box::new(done), Scope::current());
     }
 }
 
@@ -624,6 +681,20 @@ pub trait ViewExt: View + Sized {
     /// pasted as its text (spreadsheet cells come with a picture of them).
     fn on_paste_image(self, f: impl FnMut(&str, Vec<u8>) + 'static) -> Styled<Self> {
         styled(self, Modifier::OnPasteImage(Rc::new(RefCell::new(f))))
+    }
+
+    /// Takes files, links or text dragged onto it from another window (a file manager, a
+    /// browser): `f` gets what was dropped once it is read. A list of links (`text/uri-list`) is
+    /// taken first, as local paths and other links; else text. The innermost view under the drag
+    /// that takes drops gets it; a drop elsewhere is refused (the source shows that).
+    fn on_drop(self, f: impl FnMut(crate::ui::Dropped) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnDrop(Rc::new(RefCell::new(f))))
+    }
+
+    /// Sets `into` while a drag that a view's `.on_drop` would take is over it or over a view
+    /// inside it ("Drop to attach"); it clears when the drag leaves or is let go.
+    fn drop_hover(self, into: Signal<bool>) -> Styled<Self> {
+        styled(self, Modifier::DropHover(into))
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's

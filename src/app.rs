@@ -31,6 +31,7 @@ use crate::wayland::{Input, LayerPlacement, LayerSurface, PopupEvent, PopupSurfa
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_MIDDLE: u32 = 0x112;
 const OVERLAY_TIME: Duration = Duration::from_millis(250);
 
 pub struct Options {
@@ -96,6 +97,7 @@ impl Driver {
             // Until told otherwise, the window has the keyboard.
             ui.borrow_mut().set_window_active_signal(reactive::signal(true));
             ui.borrow_mut().set_window_shown_signal(reactive::signal(true));
+            ui.borrow_mut().set_window_modes_signals(reactive::signal(false), reactive::signal(false));
             let root = build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
@@ -148,6 +150,41 @@ impl Driver {
             && scope.is_alive()
         {
             scope.run(|| (handler.borrow_mut())());
+        }
+    }
+
+    /// A middle press where the pointer is: on a field, the primary selection is pasted at that
+    /// point (`wants_primary_paste`, then `paste`). Returns whether it was on one.
+    pub fn middle_press(&mut self) -> bool {
+        let (x, y) = self.pointer;
+        self.ui.borrow_mut().middle_press(x, y)
+    }
+
+    /// A drag from another window came over this one at `x`, `y`, holding `kind` (`None`: nothing
+    /// a view takes). Returns whether a view there takes it.
+    pub fn drag_enter(&mut self, x: f32, y: f32, kind: Option<crate::ui::DropKind>) -> bool {
+        self.ui.borrow_mut().drag_enter(x, y, kind)
+    }
+
+    /// The drag moved to `x`, `y`: whether a view there takes it.
+    pub fn drag_motion(&mut self, x: f32, y: f32) -> bool {
+        self.ui.borrow_mut().drag_move(x, y)
+    }
+
+    pub fn drag_leave(&mut self) {
+        self.ui.borrow_mut().drag_leave();
+    }
+
+    /// The drag was let go: whether a view takes it. What it held, once read, goes to `dropped`.
+    pub fn drag_drop(&mut self) -> bool {
+        self.ui.borrow_mut().drag_drop()
+    }
+
+    /// What the last drop held, to the view it was let go on.
+    pub fn dropped(&mut self, d: crate::ui::Dropped) {
+        let target = self.ui.borrow_mut().take_drop_handler();
+        if let Some((handler, scope)) = target {
+            scope.run(|| (handler.borrow_mut())(d));
         }
     }
 
@@ -322,6 +359,17 @@ impl Driver {
         self.ui.borrow_mut().paste(text);
     }
 
+    /// Text selected since the last call, for the primary selection.
+    pub fn take_primary(&mut self) -> Option<String> {
+        self.ui.borrow_mut().take_primary()
+    }
+
+    /// Whether a paste of the primary selection was asked for since the last call: its text then
+    /// goes to `paste`.
+    pub fn wants_primary_paste(&mut self) -> bool {
+        self.ui.borrow_mut().take_primary_paste_request()
+    }
+
     /// Whether what has the focus takes an image pasted (`ViewExt::on_paste_image`): then an
     /// image on the clipboard is asked for before its text.
     pub fn paste_takes_images(&self) -> bool {
@@ -369,6 +417,25 @@ impl Driver {
     /// What the app asked of the window since the last call.
     pub fn take_window_requests(&mut self) -> Vec<crate::ui::WindowRequest> {
         self.ui.borrow_mut().take_window_requests()
+    }
+
+    /// The oldest screenshot asked for was written (or not): its asker is told.
+    pub fn screenshot_taken(&mut self, result: std::io::Result<()>) {
+        let done = self.ui.borrow_mut().take_shot_done();
+        if let Some((f, scope)) = done
+            && scope.is_alive()
+        {
+            scope.run(|| f(result));
+        }
+    }
+
+    /// The compositor says whether the window is full screen, and maximized.
+    pub fn window_modes(&mut self, fullscreen: bool, maximized: bool) {
+        let modes = self.ui.borrow().window_modes();
+        if let Some((f, m)) = modes {
+            f.set(fullscreen);
+            m.set(maximized);
+        }
     }
 
     pub fn resize(&mut self, scale: f32, size: (u32, u32)) {
@@ -593,6 +660,10 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 Input::Leave => driver.pointer_leave(),
                 Input::Press(BTN_LEFT) => driver.press(),
                 Input::Release(BTN_LEFT) => driver.release(),
+                // Pastes the primary selection into a field under it.
+                Input::Press(BTN_MIDDLE) => {
+                    driver.middle_press();
+                }
                 Input::ScrollFinger { dx, dy, time } => driver.scroll_finger_xy(dx, dy, time),
                 Input::ScrollStop { time } => driver.scroll_stop(time, Instant::now()),
                 Input::ScrollWheel { dx, dy } => {
@@ -614,6 +685,23 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 Input::RepeatInfo { rate, delay } => driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
                 Input::Paste(text) => driver.paste(&text),
                 Input::PasteImage(mime, bytes) => driver.paste_image(&mime, bytes),
+                // A drag from another window: taken by the view under it that takes drops, over
+                // the window's own surface only.
+                Input::DragEnter { surface, x, y, kind } => {
+                    let kind = kind.filter(|_| surface == wayland_client::Proxy::id(&win.surface));
+                    let take = driver.drag_enter(x, y, kind);
+                    win.drag_accept(take);
+                }
+                Input::DragMotion(x, y) => {
+                    let take = driver.drag_motion(x, y);
+                    win.drag_accept(take);
+                }
+                Input::DragLeave => driver.drag_leave(),
+                Input::Drop => {
+                    let take = driver.drag_drop();
+                    win.take_drop(take);
+                }
+                Input::Dropped(d) => driver.dropped(d),
                 _ => {}
             }
         }
@@ -622,6 +710,12 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         }
         if driver.wants_paste() {
             win.request_paste(driver.paste_takes_images());
+        }
+        if let Some(text) = driver.take_primary() {
+            win.set_primary(text);
+        }
+        if driver.wants_primary_paste() {
+            win.request_primary_paste();
         }
         for (id, event) in std::mem::take(&mut win.state.popup_events) {
             match event {
@@ -654,6 +748,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         if win.state.reconfigured || win.state.rescaled {
             win.state.reconfigured = false;
             win.state.rescaled = false;
+            driver.window_modes(win.state.fullscreen, win.state.maximized);
             let new_logical = choose_size(win.state.configured_size, logical);
             let new_scale = win.scale();
             if new_logical != logical || new_scale != scale {
@@ -716,6 +811,13 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     window_shown = false;
                 }
                 crate::ui::WindowRequest::Hide => {}
+                crate::ui::WindowRequest::Title(title) => win.set_title(&title),
+                crate::ui::WindowRequest::Fullscreen(on) => win.set_fullscreen(on),
+                crate::ui::WindowRequest::Maximized(on) => win.set_maximized(on),
+                crate::ui::WindowRequest::Screenshot(path) => {
+                    let result = screenshot(&mut gpu, &mut driver.ui.borrow_mut(), &path);
+                    driver.screenshot_taken(result);
+                }
                 crate::ui::WindowRequest::Show(token) => {
                     if !mapped {
                         win.remap()?;
@@ -961,6 +1063,16 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         );
     }
     Ok(())
+}
+
+/// Draws the window as it is now, with its layers and popups, apart from the screen, and writes
+/// it to `path` as a PNG.
+fn screenshot(gpu: &mut Gpu, ui: &mut Ui, path: &std::path::Path) -> std::io::Result<()> {
+    gpu.upload_atlas(&mut ui.text.atlas).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let (w, h) = ui.physical_size();
+    let batches = crate::shot::batches(ui);
+    let rgba = gpu.capture(w, h, ui.background, &batches).map_err(|e| std::io::Error::other(e.to_string()))?;
+    crate::shot::write_png(path, w, h, &rgba)
 }
 
 fn add_overlays(batches: &mut [Batch], overlays: &[(Rect, Instant)]) {

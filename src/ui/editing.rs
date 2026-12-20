@@ -235,10 +235,40 @@ impl Ui {
         true
     }
 
+    /// The press on it let go: what it selected goes to the primary selection (as Qt does on
+    /// release); a click that selected nothing leaves that as it was.
     pub(super) fn edit_release(&mut self, id: NodeId) {
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = false;
         }
+        self.select_primary(id);
+    }
+
+    /// What `id` (or its group) has selected, if anything, to the primary selection.
+    fn select_primary(&mut self, id: NodeId) {
+        let text = if self.group_spans(id) { self.group_text() } else { self.selected_text(id) };
+        if text.is_some() {
+            self.primary_request = text;
+        }
+    }
+
+    /// A middle press at `x`, `y`: on a field that edits, the caret goes there and the primary
+    /// selection is asked for, to be pasted there. Returns whether it was on one.
+    pub fn middle_press(&mut self, x: f32, y: f32) -> bool {
+        let hits = self.hits(x, y);
+        let Some(node) = self.takes_pointer(&hits).filter(|&n| self.is_enabled(n)) else { return false };
+        let id = self.node(node).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(node);
+        if !self.edit_state(id).is_some_and(|e| matches!(e.mode, EditMode::Edit { .. })) {
+            return false;
+        }
+        self.set_focus(Some(id));
+        let Some((lx, ly)) = self.layout_point(id, x, y) else { return false };
+        let Some(b) = self.block_of(id) else { return false };
+        let at = caret::from_point(b, lx, ly);
+        self.select(id, Sel::caret(at));
+        self.edit_activity(id);
+        self.primary_paste_request = true;
+        true
     }
 
     /// A key, for the focused text if it is selectable or editable. Returns whether it used it.
@@ -251,6 +281,7 @@ impl Ui {
         let sel = self.edit_state(id).unwrap().selection;
         // In a selection group: all of it, its text, or none of it.
         if ev.is(Key::Char('a'), Mods::CTRL) && self.group_select_all(id) {
+            self.select_primary(id);
             return true;
         }
         if ev.is(Key::Escape, Mods::NONE) && self.group_of(id).is_some() && (self.group_spans(id) || !sel.is_collapsed()) {
@@ -267,6 +298,7 @@ impl Ui {
         let shift = m.shift;
         if ev.is(Key::Char('a'), Mods::CTRL) {
             self.select(id, Sel { anchor: Pos { at: 0, aff: parley::Affinity::Downstream }, focus: Pos::at(len), h: None });
+            self.select_primary(id);
             return true;
         }
         let editable = matches!(mode, EditMode::Edit { .. });
@@ -311,6 +343,9 @@ impl Ui {
         if let Some(s) = moved {
             self.select(id, s);
             self.edit_activity(id);
+            if shift {
+                self.select_primary(id);
+            }
             return true;
         }
         let text = match &self.node(id).kind {
@@ -521,6 +556,26 @@ impl Ui {
     /// Whether a paste was asked for since the last call.
     pub fn take_paste_request(&mut self) -> bool {
         std::mem::take(&mut self.paste_request)
+    }
+
+    /// Text selected since the last call, for the primary selection.
+    pub fn take_primary(&mut self) -> Option<String> {
+        self.primary_request.take()
+    }
+
+    /// Puts `text` in the primary selection, as from a view's handler (a selection of its own).
+    pub fn request_primary(&mut self, text: String) {
+        self.primary_request = Some(text);
+    }
+
+    /// Whether a paste of the primary selection was asked for since the last call.
+    pub fn take_primary_paste_request(&mut self) -> bool {
+        std::mem::take(&mut self.primary_paste_request)
+    }
+
+    /// Asks for the primary selection, to paste into the focused editor at its caret.
+    pub fn request_primary_paste(&mut self) {
+        self.primary_paste_request = true;
     }
 
     /// What takes an image pasted now: the nearest handler on the focused view or around it.

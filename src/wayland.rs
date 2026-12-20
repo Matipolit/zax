@@ -3,7 +3,7 @@
 //! The run loop sleeps in `poll` on the connection until an event or its next deadline.
 
 use std::io::Write;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,13 +15,14 @@ use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1,
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{zwp_pointer_gesture_hold_v1, zwp_pointer_gestures_v1};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::wp::primary_selection::zv1::client::{zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1, zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::keys::{KeyEvent, Mods};
-use crate::ui::{Align, NodeId, PopupInfo, Side};
+use crate::ui::{Align, DropKind, Dropped, NodeId, PopupInfo, Side};
 use crate::xkb::Keyboard;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -60,6 +61,16 @@ pub enum Input {
     Paste(String),
     /// An image off the clipboard, asked for by `request_paste`: its type and bytes.
     PasteImage(String, Vec<u8>),
+    /// A drag came over one of our surfaces, at a position in it: what it holds that views
+    /// take (`None`: nothing they take).
+    DragEnter { surface: wayland_client::backend::ObjectId, x: f32, y: f32, kind: Option<DropKind> },
+    /// Where in the surface the drag is now.
+    DragMotion(f32, f32),
+    DragLeave,
+    /// The drag was let go where it last was.
+    Drop,
+    /// What a drop held, read once `take_drop` took it.
+    Dropped(Dropped),
 }
 
 /// How far one wheel notch scrolls: three lines.
@@ -113,6 +124,16 @@ pub struct State {
     selection_offer: Option<wl_data_offer::WlDataOffer>,
     /// What we put on the clipboard, until another client replaces it.
     copy_source: Option<wl_data_source::WlDataSource>,
+    /// The primary selection (what was selected last, pasted with the middle button): what it
+    /// holds now, and what we put there.
+    primary_offer: Option<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1>,
+    primary_source: Option<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1>,
+    /// A drag over the window; and one let go, until the loop takes or refuses it.
+    drag: Option<Drag>,
+    dropped: Option<Drag>,
+    /// The window's state, as the compositor's last configure said.
+    pub fullscreen: bool,
+    pub maximized: bool,
     /// What the compositor said of popups since the loop last looked.
     pub popup_events: Vec<(NodeId, PopupEvent)>,
 }
@@ -126,6 +147,32 @@ pub enum PopupEvent {
     Ready,
     /// Dismissed: a click outside it, while it held the grab.
     Done,
+}
+
+/// A drag's offer, the serial of its entering, what of it views would take (its type, and what
+/// that is), and whether we last said we'd take it.
+struct Drag {
+    offer: wl_data_offer::WlDataOffer,
+    serial: u32,
+    kind: Option<(&'static str, DropKind)>,
+    accepted: Option<bool>,
+}
+
+/// A transfer from another client being read: the pipe's read end, what came so far, and what it
+/// is for.
+struct Reading {
+    fd: OwnedFd,
+    buf: Vec<u8>,
+    what: ReadFor,
+}
+
+enum ReadFor {
+    /// Text to paste (from the clipboard or the primary selection).
+    Text,
+    /// An image to paste, of this type.
+    Image(String),
+    /// A drop: its offer, finished once read.
+    Drop(wl_data_offer::WlDataOffer, DropKind),
 }
 
 /// The types of text we offer and take, best first.
@@ -148,12 +195,13 @@ pub struct Window {
     xdg_surface: xdg_surface::XdgSurface,
     data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
-    /// A paste being read: the pipe's read end, what came so far, and the image's type if it is
-    /// one.
-    paste: Option<(OwnedFd, Vec<u8>, Option<String>)>,
+    primary_manager: Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+    primary_device: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    /// Pastes and drops being read, never waited for.
+    reads: Vec<Reading>,
     wm_base: xdg_wm_base::XdgWmBase,
     seat: Option<wl_seat::WlSeat>,
-    _toplevel: xdg_toplevel::XdgToplevel,
+    toplevel: xdg_toplevel::XdgToplevel,
     /// For taking the focus with a token another client gave (a tray's click, a launcher).
     activation: Option<xdg_activation_v1::XdgActivationV1>,
     _fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
@@ -199,6 +247,12 @@ impl Window {
             (Some(m), Some(seat)) => Some(m.get_data_device(seat, &qh, ())),
             _ => None,
         };
+        // The primary selection: what was selected last, pasted with the middle button.
+        let primary_manager = globals.bind::<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1, _, _>(&qh, 1..=1, ()).ok();
+        let primary_device = match (&primary_manager, &seat) {
+            (Some(m), Some(seat)) => Some(m.get_device(seat, &qh, ())),
+            _ => None,
+        };
         let seat_for_grab = seat.clone();
         let cursor_shape = globals.bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ()).ok();
         // Version 3 for the hold gesture: fingers resting on the touchpad, which stop a fling.
@@ -235,13 +289,19 @@ impl Window {
             keyboard: None,
             selection_offer: None,
             copy_source: None,
+            primary_offer: None,
+            primary_source: None,
+            drag: None,
+            dropped: None,
+            fullscreen: false,
+            maximized: false,
             popup_events: Vec::new(),
         };
         surface.commit();
         while !state.configured {
             queue.blocking_dispatch(&mut state)?;
         }
-        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, paste: None, wm_base: wm, seat: seat_for_grab, _toplevel: toplevel, activation, _fractional: fractional, _decoration: decoration })
+        Ok(Window { conn, queue, qh, state, surface, viewport, presentation, compositor, subcompositor, viewporter, alpha_modifier, xdg_surface, data_manager, data_device, primary_manager, primary_device, reads: Vec::new(), wm_base: wm, seat: seat_for_grab, toplevel, activation, _fractional: fractional, _decoration: decoration })
     }
 
     /// Unmaps the window: no buffer, so the compositor shows nothing of it (its layers go with
@@ -273,6 +333,21 @@ impl Window {
         if let Some(a) = &self.activation {
             a.activate(token.to_owned(), &self.surface);
         }
+    }
+
+    /// Its title, as the window list and the title bar show it.
+    pub fn set_title(&self, title: &str) {
+        self.toplevel.set_title(title.to_owned());
+    }
+
+    /// Asks for it full screen, or back; the compositor's configure says what it became.
+    pub fn set_fullscreen(&self, on: bool) {
+        if on { self.toplevel.set_fullscreen(None) } else { self.toplevel.unset_fullscreen() }
+    }
+
+    /// Asks for it maximized, or back.
+    pub fn set_maximized(&self, on: bool) {
+        if on { self.toplevel.set_maximized() } else { self.toplevel.unset_maximized() }
     }
 
     pub fn display_ptr(&self) -> *mut std::ffi::c_void {
@@ -407,11 +482,25 @@ impl Window {
         }
     }
 
+    /// Puts `text` in the primary selection (what a middle click pastes), as of the latest key or
+    /// button press.
+    pub fn set_primary(&mut self, text: String) {
+        let (Some(manager), Some(device)) = (&self.primary_manager, &self.primary_device) else { return };
+        let source = manager.create_source(&self.qh, Arc::<str>::from(text));
+        for t in TEXT_TYPES {
+            source.offer(t.to_owned());
+        }
+        device.set_selection(Some(&source), self.state.serial);
+        if let Some(old) = self.state.primary_source.replace(source) {
+            old.destroy();
+        }
+    }
+
     /// Asks for the clipboard's text, or with `images` its image when it has no text: it comes as
     /// `Input::Paste` or `Input::PasteImage` once read, without the loop ever waiting for it. A
     /// paste asked for while one is read replaces it.
     pub fn request_paste(&mut self, images: bool) {
-        let Some(offer) = &self.state.selection_offer else { return };
+        let Some(offer) = self.state.selection_offer.clone() else { return };
         let types = offer.data::<Mutex<Vec<String>>>().map(|t| t.lock().unwrap().clone()).unwrap_or_default();
         let has = |t: &&&str| types.iter().any(|x| x == **t);
         // What is copied with words (spreadsheet cells come with a picture of them) is pasted as
@@ -419,38 +508,94 @@ impl Window {
         let text = TEXT_TYPES.iter().find(has);
         let image = images.then(|| IMAGE_TYPES.iter().find(has)).flatten().filter(|_| text.is_none());
         let Some(mime) = image.or(text) else { return };
+        let what = match image {
+            Some(t) => ReadFor::Image((*t).to_owned()),
+            None => ReadFor::Text,
+        };
+        self.read_from(|fd| offer.receive((*mime).to_owned(), fd), what);
+    }
+
+    /// Asks for the primary selection's text: it comes as `Input::Paste` once read. It replaces
+    /// a paste being read, as `request_paste` does.
+    pub fn request_primary_paste(&mut self) {
+        let Some(offer) = self.state.primary_offer.clone() else { return };
+        let types = offer.data::<Mutex<Vec<String>>>().map(|t| t.lock().unwrap().clone()).unwrap_or_default();
+        let Some(mime) = TEXT_TYPES.iter().find(|t| types.iter().any(|x| x == **t)) else { return };
+        self.read_from(|fd| offer.receive((*mime).to_owned(), fd), ReadFor::Text);
+    }
+
+    /// Whether the drag over the window would be taken where it is: told to its source (which
+    /// shows it), when that changes.
+    pub fn drag_accept(&mut self, take: bool) {
+        let Some(d) = self.state.drag.as_mut() else { return };
+        let take = take && d.kind.is_some();
+        if d.accepted == Some(take) {
+            return;
+        }
+        d.accepted = Some(take);
+        d.offer.accept(d.serial, d.kind.filter(|_| take).map(|(mime, _)| mime.to_owned()));
+    }
+
+    /// The drag let go: with `take`, what it holds is read (`Input::Dropped` once read); else it
+    /// is refused.
+    pub fn take_drop(&mut self, take: bool) {
+        let Some(d) = self.state.dropped.take() else { return };
+        match d.kind.filter(|_| take && d.accepted == Some(true)) {
+            Some((mime, kind)) => {
+                let offer = d.offer.clone();
+                self.read_from(|fd| offer.receive(mime.to_owned(), fd), ReadFor::Drop(d.offer, kind));
+            }
+            None => d.offer.destroy(),
+        }
+    }
+
+    /// Starts reading what `receive` asks another client to write into a pipe: the loop polls it
+    /// and reads what has come, never waiting. A paste replaces a paste being read.
+    fn read_from(&mut self, receive: impl FnOnce(BorrowedFd), what: ReadFor) {
         let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
         // Only our end is non-blocking: the other client writes as it likes.
         if rustix::io::ioctl_fionbio(&read, true).is_err() {
             return;
         }
-        offer.receive((*mime).to_owned(), write.as_fd());
+        receive(write.as_fd());
         // The request holds its own copy of the write end, sent at the next flush.
         let _ = self.conn.flush();
         drop(write);
-        self.paste = Some((read, Vec::new(), image.map(|t| (*t).to_owned())));
+        if !matches!(what, ReadFor::Drop(..)) {
+            self.reads.retain(|r| matches!(r.what, ReadFor::Drop(..)));
+        }
+        self.reads.push(Reading { fd: read, buf: Vec::new(), what });
     }
 
-    /// Reads what the paste pipe has; at its end, the text as input.
-    fn read_paste(&mut self) {
-        let Some((fd, buf, image)) = self.paste.as_mut() else { return };
+    /// Reads what the `i`th transfer's pipe has; at its end, what it held as input.
+    fn read_pipe(&mut self, i: usize) {
         let mut chunk = [0u8; 16384];
         loop {
-            match rustix::io::read(&*fd, &mut chunk) {
+            let r = &mut self.reads[i];
+            match rustix::io::read(&r.fd, &mut chunk) {
                 Ok(0) => {
-                    let input = match image.take() {
-                        Some(mime) => Input::PasteImage(mime, std::mem::take(buf)),
-                        None => Input::Paste(String::from_utf8_lossy(buf).into_owned()),
+                    let r = self.reads.remove(i);
+                    let input = match r.what {
+                        ReadFor::Text => Input::Paste(String::from_utf8_lossy(&r.buf).into_owned()),
+                        ReadFor::Image(mime) => Input::PasteImage(mime, r.buf),
+                        ReadFor::Drop(offer, kind) => {
+                            if offer.version() >= 3 {
+                                offer.finish();
+                            }
+                            offer.destroy();
+                            Input::Dropped(Dropped::read(kind, &r.buf))
+                        }
                     };
                     self.state.input.push(input);
-                    self.paste = None;
                     return;
                 }
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => r.buf.extend_from_slice(&chunk[..n]),
                 Err(rustix::io::Errno::AGAIN) => return,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => {
-                    self.paste = None;
+                    if let ReadFor::Drop(offer, _) = self.reads.remove(i).what {
+                        offer.destroy();
+                    }
                     return;
                 }
             }
@@ -493,11 +638,9 @@ impl Window {
             let ts = timeout.map(|t| rustix::time::Timespec { tv_sec: t.as_secs() as i64, tv_nsec: t.subsec_nanos() as i64 });
             let fd = guard.connection_fd();
             // Woken by another thread's message too (`mail.rs`): its handlers run in the update.
-            let (ready, wayland, paste) = crate::mail::with_wake_fd(|wake| {
+            let (ready, wayland, reads) = crate::mail::with_wake_fd(|wake| {
                 let mut fds = vec![rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN), rustix::event::PollFd::new(&wake, rustix::event::PollFlags::IN)];
-                if let Some((p, ..)) = &self.paste {
-                    fds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
-                }
+                fds.extend(self.reads.iter().map(|r| rustix::event::PollFd::new(&r.fd, rustix::event::PollFlags::IN)));
                 // Something already sent: no sleeping.
                 let ts = if crate::mail::woken() { Some(rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 }) } else { ts };
                 let ready = match rustix::event::poll(&mut fds, ts.as_ref()) {
@@ -508,15 +651,18 @@ impl Window {
                 if !fds[1].revents().is_empty() {
                     crate::mail::clear_wake();
                 }
-                Ok((ready, fds[0].revents(), fds.get(2).map(|f| f.revents())))
+                Ok((ready, fds[0].revents(), fds[2..].iter().map(|f| !f.revents().is_empty()).collect::<Vec<bool>>()))
             })?;
             if ready > 0 && !wayland.is_empty() {
                 guard.read()?;
             } else {
                 drop(guard);
             }
-            if paste.is_some_and(|r| !r.is_empty()) {
-                self.read_paste();
+            // From the last: reading one to its end removes it.
+            for i in (0..reads.len()).rev() {
+                if reads[i] {
+                    self.read_pipe(i);
+                }
             }
         }
         self.queue.dispatch_pending(&mut self.state)?;
@@ -727,8 +873,11 @@ impl Dispatch<xdg_popup::XdgPopup, NodeId> for State {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(state: &mut Self, _: &xdg_toplevel::XdgToplevel, event: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure { width, height, states } => {
                 state.configured_size = Some((width.max(0) as u32, height.max(0) as u32));
+                let has = |s: xdg_toplevel::State| states.chunks_exact(4).any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == s as u32);
+                state.fullscreen = has(xdg_toplevel::State::Fullscreen);
+                state.maximized = has(xdg_toplevel::State::Maximized);
             }
             xdg_toplevel::Event::Close => state.close = true,
             _ => {}
@@ -904,8 +1053,34 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                     old.destroy();
                 }
             }
-            // Dragging and dropping isn't taken.
-            wl_data_device::Event::Enter { id: Some(offer), .. } => offer.destroy(),
+            wl_data_device::Event::Enter { serial, surface, x, y, id } => {
+                if let Some(old) = state.drag.take() {
+                    old.offer.destroy();
+                }
+                let kind = id.as_ref().and_then(drop_type);
+                if let Some(offer) = id {
+                    // Copied, never moved: the file manager keeps its files.
+                    if offer.version() >= 3 {
+                        offer.set_actions(wl_data_device_manager::DndAction::Copy, wl_data_device_manager::DndAction::Copy);
+                    }
+                    state.drag = Some(Drag { offer, serial, kind, accepted: None });
+                }
+                state.input.push(Input::DragEnter { surface: surface.id(), x: x as f32, y: y as f32, kind: kind.map(|k| k.1) });
+            }
+            wl_data_device::Event::Motion { x, y, .. } => state.input.push(Input::DragMotion(x as f32, y as f32)),
+            wl_data_device::Event::Leave => {
+                if let Some(old) = state.drag.take() {
+                    old.offer.destroy();
+                }
+                state.input.push(Input::DragLeave);
+            }
+            // The offer stays until the loop takes or refuses the drop (a leave follows).
+            wl_data_device::Event::Drop => {
+                if let Some(old) = std::mem::replace(&mut state.dropped, state.drag.take()) {
+                    old.offer.destroy();
+                }
+                state.input.push(Input::Drop);
+            }
             _ => {}
         }
     }
@@ -919,6 +1094,59 @@ impl Dispatch<wl_data_offer::WlDataOffer, Mutex<Vec<String>>> for State {
     fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, event: wl_data_offer::Event, types: &Mutex<Vec<String>>, _: &Connection, _: &QueueHandle<Self>) {
         if let wl_data_offer::Event::Offer { mime_type } = event {
             types.lock().unwrap().push(mime_type);
+        }
+    }
+}
+
+/// What views would take of what a drag offers: a list of files or links first, else text.
+fn drop_type(offer: &wl_data_offer::WlDataOffer) -> Option<(&'static str, DropKind)> {
+    let types = offer.data::<Mutex<Vec<String>>>()?.lock().unwrap();
+    let has = |t: &str| types.iter().any(|x| x == t);
+    if has("text/uri-list") {
+        return Some(("text/uri-list", DropKind::Uris));
+    }
+    TEXT_TYPES.into_iter().find(|t| has(t)).map(|t| (t, DropKind::Text))
+}
+
+impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()> for State {
+    fn event(state: &mut Self, _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, event: zwp_primary_selection_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_primary_selection_device_v1::Event::Selection { id } = event
+            && let Some(old) = std::mem::replace(&mut state.primary_offer, id)
+        {
+            old.destroy();
+        }
+    }
+
+    wayland_client::event_created_child!(State, zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, Mutex::new(Vec::new())),
+    ]);
+}
+
+impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, Mutex<Vec<String>>> for State {
+    fn event(_: &mut Self, _: &zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, event: zwp_primary_selection_offer_v1::Event, types: &Mutex<Vec<String>>, _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            types.lock().unwrap().push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, Arc<str>> for State {
+    fn event(state: &mut Self, source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, event: zwp_primary_selection_source_v1::Event, text: &Arc<str>, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            // As the clipboard's: from a thread of its own.
+            zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
+                let text = text.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                });
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                if state.primary_source.as_ref() == Some(source) {
+                    state.primary_source = None;
+                }
+                source.destroy();
+            }
+            _ => {}
         }
     }
 }
@@ -947,6 +1175,7 @@ impl Dispatch<wl_data_source::WlDataSource, Arc<str>> for State {
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(State: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);

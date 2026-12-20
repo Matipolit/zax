@@ -25,6 +25,7 @@ use crate::reactive::{Scope, Signal};
 use crate::render::{Batch, Instance};
 
 mod caret;
+mod drops;
 mod editing;
 mod groups;
 mod layers;
@@ -36,6 +37,8 @@ mod scrolling;
 pub use popups::{Align, PopupInfo, PopupSpec, Side};
 
 pub use editing::EditMode;
+pub use drops::{DropKind, Dropped};
+pub(crate) use drops::DropHandler;
 use editing::EditState;
 
 use layers::LayerState;
@@ -412,6 +415,11 @@ pub struct Ui {
     /// Text copied, for the clipboard; and a paste asked for (into the focused editor).
     copy_request: Option<String>,
     paste_request: bool,
+    /// Text selected, for the primary selection; and a paste of it asked for.
+    primary_request: Option<String>,
+    primary_paste_request: bool,
+    /// The views that take drops, and the drag over the window.
+    drops: drops::Drops,
     /// Scroll areas moving on their own.
     animating: Vec<NodeId>,
     /// The scroll areas a touchpad gesture is attached to.
@@ -453,6 +461,11 @@ pub struct Ui {
     on_close: Option<(CloseHandler, Scope)>,
     /// The window was asked to hide: nothing in it is in view (a spinner stops, a clock waits).
     window_hidden: bool,
+    /// Whether the window is full screen, and maximized, as the compositor says (made by the
+    /// driver).
+    window_modes: Option<(Signal<bool>, Signal<bool>)>,
+    /// What to tell when each screenshot asked for is written, in order.
+    shots_done: std::collections::VecDeque<(ShotDone, Scope)>,
 }
 
 /// What the app asks of its window (`Cx::window`): the run loop does it.
@@ -465,10 +478,21 @@ pub enum WindowRequest {
     Hide,
     /// End the run loop.
     Quit,
+    /// Set its title.
+    Title(String),
+    /// Ask for it full screen, or back.
+    Fullscreen(bool),
+    /// Ask for it maximized, or back.
+    Maximized(bool),
+    /// Write a picture of it, as it is now, to a PNG file.
+    Screenshot(std::path::PathBuf),
 }
 
 /// Asked when the compositor asks to close the window: true closes it (the loop ends).
 pub type CloseHandler = Rc<RefCell<dyn FnMut() -> bool>>;
+
+/// Told whether a screenshot was written.
+pub(crate) type ShotDone = Box<dyn FnOnce(std::io::Result<()>)>;
 
 impl Ui {
     pub fn new(scale: f32, size: (u32, u32)) -> Ui {
@@ -507,6 +531,9 @@ impl Ui {
             pointer_surface: None,
             copy_request: None,
             paste_request: false,
+            primary_request: None,
+            primary_paste_request: false,
+            drops: drops::Drops::default(),
             animating: Vec::new(),
             gesture: Gesture::default(),
             held: Vec::new(),
@@ -530,6 +557,8 @@ impl Ui {
             window_requests: Vec::new(),
             on_close: None,
             window_hidden: false,
+            window_modes: None,
+            shots_done: std::collections::VecDeque::new(),
         };
         ui.size_window();
         ui
@@ -2799,7 +2828,7 @@ impl Ui {
         let hidden = match r {
             WindowRequest::Hide => true,
             WindowRequest::Show(_) => false,
-            WindowRequest::Quit => self.window_hidden,
+            _ => self.window_hidden,
         };
         if hidden != self.window_hidden {
             self.window_hidden = hidden;
@@ -2811,6 +2840,26 @@ impl Ui {
     /// What was asked of the window since the last call.
     pub fn take_window_requests(&mut self) -> Vec<WindowRequest> {
         std::mem::take(&mut self.window_requests)
+    }
+
+    /// Asks for a screenshot written to `path`; `done` is told how that went.
+    pub(crate) fn request_screenshot(&mut self, path: std::path::PathBuf, done: ShotDone, scope: Scope) {
+        self.shots_done.push_back((done, scope));
+        self.request_window(WindowRequest::Screenshot(path));
+    }
+
+    /// The oldest screenshot asked for was written, or not: what to tell.
+    pub(crate) fn take_shot_done(&mut self) -> Option<(ShotDone, Scope)> {
+        self.shots_done.pop_front()
+    }
+
+    /// Whether the window is full screen, and maximized, as signals (none outside a driver).
+    pub fn window_modes(&self) -> Option<(Signal<bool>, Signal<bool>)> {
+        self.window_modes
+    }
+
+    pub(crate) fn set_window_modes_signals(&mut self, fullscreen: Signal<bool>, maximized: Signal<bool>) {
+        self.window_modes = Some((fullscreen, maximized));
     }
 
     /// Asks `handler` what a close request does.
