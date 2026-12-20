@@ -176,11 +176,12 @@ pub struct Text {
     dim: bool,
     selectable: bool,
     elide: bool,
+    elide_middle: bool,
 }
 
 /// Text: a string, or a signal or closure that gives one.
 pub fn text(content: impl IntoProp<String>) -> Text {
-    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false, elide: false }
+    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false, elide: false, elide_middle: false }
 }
 
 impl Text {
@@ -199,6 +200,14 @@ impl Text {
     /// what is beside it. Not with `.selectable()`.
     pub fn elide(mut self) -> Text {
         self.elide = true;
+        self
+    }
+
+    /// As `elide`, but cut in the middle: it keeps its start and its end, and a path keeps its
+    /// whole file name while that fits (`~/src/…/widgets.rs`).
+    pub fn elide_middle(mut self) -> Text {
+        self.elide = true;
+        self.elide_middle = true;
         self
     }
 
@@ -244,6 +253,7 @@ impl View for Text {
         }
         if self.elide {
             cx.ui.borrow_mut().set_elide(id, true);
+            cx.ui.borrow_mut().set_elide_middle(id, self.elide_middle);
         } else if self.selectable {
             make_selectable(cx, id);
         }
@@ -260,13 +270,14 @@ pub struct Rich {
     on_link: Option<LinkHandler>,
     selectable: bool,
     elide: bool,
+    elide_middle: bool,
 }
 
 /// Text made of spans, each with its own weight, style, size, colour, code background or link:
 /// `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`. A link shows in
 /// the theme's link colour, underlines while hovered, and hands its target to `.on_link`.
 pub fn rich(spans: impl IntoProp<Vec<Span>>) -> Rich {
-    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false, elide: false }
+    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false, elide: false, elide_middle: false }
 }
 
 impl Rich {
@@ -290,6 +301,13 @@ impl Rich {
     /// One line, cut short with an ellipsis when its box is narrower (see `Text::elide`).
     pub fn elide(mut self) -> Rich {
         self.elide = true;
+        self
+    }
+
+    /// One line, cut in the middle when its box is narrower (see `Text::elide_middle`).
+    pub fn elide_middle(mut self) -> Rich {
+        self.elide = true;
+        self.elide_middle = true;
         self
     }
 
@@ -333,6 +351,7 @@ impl View for Rich {
         }
         if self.elide {
             cx.ui.borrow_mut().set_elide(id, true);
+            cx.ui.borrow_mut().set_elide_middle(id, self.elide_middle);
         } else if self.selectable {
             make_selectable(cx, id);
         }
@@ -465,16 +484,26 @@ impl View for Strokes {
     }
 }
 
-/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing. 22 px
+/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing. Every
+/// spinner steps on one clock (`reactive::interval_aligned`): several show the same step and
+/// wake the loop together. With reduced motion (`Theme::reduced_motion`) it stands still. 22 px
 /// unless given a `.size(w, h)`.
 pub fn spinner() -> Spinner {
     Spinner
+}
+
+/// The shared clock's spinner step at `now`.
+fn spin_step(now: std::time::Instant) -> u32 {
+    (now.saturating_duration_since(reactive::clock_epoch()).as_nanos() / SPIN_STEP.as_nanos()) as u32
 }
 
 impl View for Spinner {
     fn build(self, cx: &mut Cx) -> NodeId {
         let style = Style { size: taffy::Size { width: Dimension::length(22.0), height: Dimension::length(22.0) }, ..Style::default() };
         let id = cx.ui.borrow_mut().new_spinner(cx.theme.accent, style);
+        if cx.theme.reduced_motion || motion::reduced() {
+            return id;
+        }
         let shown = cx.ui.borrow_mut().shown_signal(id);
         let ui = cx.ui.clone();
         // The timer lives in the effect's run: when the spinner is hidden, the rerun stops it.
@@ -482,11 +511,11 @@ impl View for Spinner {
             if !shown.get() {
                 return;
             }
-            let start = reactive::now();
+            // Shown, it takes the step the others show now.
+            ui.borrow_mut().set_spinner_step(id, spin_step(reactive::now()));
             let ui = ui.clone();
-            reactive::interval(SPIN_STEP, move || {
-                let step = ((reactive::now() - start).as_nanos() / SPIN_STEP.as_nanos()) as u32;
-                ui.borrow_mut().set_spinner_step(id, step);
+            reactive::interval_aligned(SPIN_STEP, move || {
+                ui.borrow_mut().set_spinner_step(id, spin_step(reactive::now()));
             });
         });
         id
@@ -653,7 +682,7 @@ impl Editor {
             let holder = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
             (id, holder)
         };
-        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false, elide: false }.build(cx);
+        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false, elide: false, elide_middle: false }.build(cx);
         {
             let mut ui = cx.ui.borrow_mut();
             ui.update_style(placeholder, |s| {

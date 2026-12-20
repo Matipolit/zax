@@ -566,6 +566,29 @@ pub fn interval(period: Duration, f: impl FnMut() + 'static) -> Timer {
     add_timer(Rc::new(RefCell::new(f)), start + period, Some((start, period)))
 }
 
+/// Calls `f` every `period` on the shared clock (see `clock_epoch`): every timer made this way
+/// with the same period is due at the same instants, so several of them (spinners) wake the loop
+/// once together, not each on its own. The first call is at the clock's next step.
+pub fn interval_aligned(period: Duration, f: impl FnMut() + 'static) -> Timer {
+    let start = clock_epoch();
+    let now = Instant::now();
+    let steps = (now.saturating_duration_since(start).as_nanos() / period.as_nanos().max(1)) as u32 + 1;
+    add_timer(Rc::new(RefCell::new(f)), start + period * steps, Some((start, period)))
+}
+
+/// The shared clock's start: an instant on a whole second of wall time, so steps of a second's
+/// fractions fall on the same instants in every timer, and in every window (each process works
+/// it out from the wall clock).
+pub fn clock_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(|| {
+        let now = Instant::now();
+        let into_second = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(Duration::ZERO, |d| Duration::from_nanos(d.subsec_nanos() as u64));
+        // A second back, so that it is never after an instant taken before it was asked.
+        now.checked_sub(into_second + Duration::from_secs(1)).unwrap_or(now)
+    })
+}
+
 /// Calls `f` once, `delay` from now.
 pub fn timeout(delay: Duration, f: impl FnMut() + 'static) -> Timer {
     add_timer(Rc::new(RefCell::new(f)), Instant::now() + delay, None)

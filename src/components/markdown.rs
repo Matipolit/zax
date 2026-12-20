@@ -14,7 +14,7 @@ use crate::icons::Icon;
 use crate::reactive::{self, Scope, Signal};
 use crate::text::{Span, span};
 use crate::theme::{Theme, TypeSize, radius, space};
-use crate::ui::{BoxStyle, NodeId};
+use crate::ui::{BoxStyle, Color, NodeId};
 use crate::view::{Cx, IntoProp, Prop, View};
 use crate::widgets::{icon, rich, scroll};
 
@@ -373,8 +373,8 @@ struct Built {
 }
 
 enum BuiltKind {
-    /// A paragraph (`None`) or a heading of that level.
-    Text(Option<u8>, Signal<Vec<Span>>),
+    /// A paragraph (`None`) or a heading of that level; and whether the end mark is after it.
+    Text(Option<u8>, Signal<Vec<Span>>, Signal<bool>),
     Code(String, Signal<String>),
     /// Its shape (columns and rows); its cells' texts.
     Table((usize, usize), Vec<Signal<Vec<Span>>>),
@@ -430,8 +430,8 @@ fn reconcile(cx: &mut Cx, built: &mut Vec<Built>, new: &[Md], parent: NodeId, ow
 /// Sets what `md` says in `b`, if it is a block of the same kind; returns whether it was.
 fn update(cx: &mut Cx, b: &mut Built, md: &Md, look: &Look) -> bool {
     match (&mut b.kind, md) {
-        (BuiltKind::Text(None, s), Md::Para(spans)) => s.set(spans.clone()),
-        (BuiltKind::Text(Some(l), s), Md::Heading(level, spans)) if *l == *level => s.set(spans.clone()),
+        (BuiltKind::Text(None, s, _), Md::Para(spans)) => s.set(spans.clone()),
+        (BuiltKind::Text(Some(l), s, _), Md::Heading(level, spans)) if *l == *level => s.set(spans.clone()),
         (BuiltKind::Code(l, s), Md::Code { lang, text }) if l == lang => s.set(text.clone()),
         (BuiltKind::Table(shape, cells), Md::Table(t)) if *shape == table_shape(t) => {
             for (s, spans) in cells.iter().zip(table_cells(t)) {
@@ -498,6 +498,10 @@ pub struct Markdown {
     on_link: Option<LinkFn>,
     code_link: Option<CodeLink>,
     highlight: Option<Highlight>,
+    italic: bool,
+    color: Option<Prop<Color>>,
+    dim: bool,
+    end_mark: Option<Prop<bool>>,
 }
 
 /// What colours a code block: its code and language in, its spans out (none: plain).
@@ -511,7 +515,7 @@ type CodeLink = Rc<dyn Fn(&str) -> Option<String>>;
 /// One text per paragraph or list item, selectable within it. A new source changes only the
 /// blocks that changed: text streaming in sets their texts, and a new item builds that item.
 pub fn markdown(source: impl IntoProp<String>) -> Markdown {
-    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None, highlight: None }
+    Markdown { source: source.into_prop(), size: None, on_link: None, code_link: None, highlight: None, italic: false, color: None, dim: false, end_mark: None }
 }
 
 impl Markdown {
@@ -537,6 +541,33 @@ impl Markdown {
     /// Makes inline code a link to what `hook` gives (a file path's target), if anything.
     pub fn link_for_code(mut self, hook: impl Fn(&str) -> Option<String> + 'static) -> Markdown {
         self.code_link = Some(Rc::new(hook));
+        self
+    }
+
+    /// All of its text in italic (a thought, a note); code blocks stay upright.
+    pub fn italic(mut self) -> Markdown {
+        self.italic = true;
+        self
+    }
+
+    /// Its text in `color` (a value, a signal or a closure) where a span says no other (links
+    /// keep theirs); code blocks keep theirs.
+    pub fn color(mut self, color: impl IntoProp<Color>) -> Markdown {
+        self.color = Some(color.into_prop());
+        self
+    }
+
+    /// Its text in the theme's dim colour (see `color`).
+    pub fn dim(mut self) -> Markdown {
+        self.dim = true;
+        self
+    }
+
+    /// While `on` holds (a reply still streaming), an accent bar `▍` stands after its last text:
+    /// the last paragraph, heading, list item or quote's text (after a code block, a table or a
+    /// rule at the end, none). It moves as the text grows and goes when `on` turns false.
+    pub fn end_mark(mut self, on: impl IntoProp<bool>) -> Markdown {
+        self.end_mark = Some(on.into_prop());
         self
     }
 }

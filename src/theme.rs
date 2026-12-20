@@ -134,6 +134,9 @@ pub struct Theme {
     pub shadow_rest: Shadow,
     pub shadow_float: Shadow,
     pub motion: Motion,
+    /// Animations off (Plasma's `AnimationDurationFactor=0`): animated values go to their targets
+    /// at once and spinners stand still. Set it to override what Plasma says.
+    pub reduced_motion: bool,
     /// The accent as given, before it was fitted to the mode.
     given_accent: Color,
 }
@@ -204,6 +207,7 @@ impl Theme {
                 standard: Transition::Spring { response: 0.3, damping: 1.0 },
                 gentle: Transition::Spring { response: 0.45, damping: 0.8 },
             },
+            reduced_motion: false,
             given_accent: accent,
         }
     }
@@ -222,17 +226,23 @@ impl Theme {
     pub(crate) fn from_plasma_text(text: &str) -> Theme {
         let p = parse_kdeglobals(text);
         let dark = p.window.is_none_or(|w| luminance(w) < 0.5);
-        Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or(""))
+        Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or("")).reduced_motion(p.reduced_motion)
     }
 
     /// The same accent and fonts, light.
     pub fn light(self) -> Theme {
-        Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font)
+        Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion)
     }
 
     /// The same accent and fonts, dark.
     pub fn dark(self) -> Theme {
-        Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font)
+        Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion)
+    }
+
+    /// With animations off, or on, whatever Plasma says (an app's own setting).
+    pub fn reduced_motion(mut self, on: bool) -> Theme {
+        self.reduced_motion = on;
+        self
     }
 }
 
@@ -243,6 +253,8 @@ pub(crate) struct Plasma {
     pub window: Option<Color>,
     pub font: Option<String>,
     pub fixed: Option<String>,
+    /// `[KDE] AnimationDurationFactor=0`: animations off.
+    pub reduced_motion: bool,
 }
 
 pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
@@ -263,6 +275,7 @@ pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
             ("Colors:Window", "BackgroundNormal") => p.window = parse_color(value),
             ("General", "font") => p.font = family(value),
             ("General", "fixed") => p.fixed = family(value),
+            ("KDE", "AnimationDurationFactor") => p.reduced_motion = value.parse::<f32>().is_ok_and(|f| f <= 0.0),
             _ => {}
         }
     }
