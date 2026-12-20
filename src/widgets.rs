@@ -1178,6 +1178,17 @@ impl<T: PartialEq + 'static> Rows<T> {
         self.insert(n, value);
     }
 
+    /// Moves item `from` to `to` (an index once it is out): its view, kept, moves with it.
+    pub fn move_row(&self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        self.items.update(|v| {
+            let item = v.remove(from);
+            v.insert(to, item);
+        });
+    }
+
     /// Removes item `i`.
     pub fn remove(&self, i: usize) {
         self.items.update(|v| {

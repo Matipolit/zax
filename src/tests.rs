@@ -265,6 +265,25 @@ fn reordering_a_list_moves_its_items_without_rebuilding_them() {
 }
 
 #[test]
+fn a_row_moved_keeps_its_view_and_the_others_theirs() {
+    let mut rows = None;
+    let mut d = Driver::new(1.0, (300, 300), Theme::default(), |_| {
+        let r = Rows::new(["one", "two", "three", "four"].map(String::from));
+        rows = Some(r);
+        for_rows(r, |s: Signal<String>| text(move || s.get()))
+    });
+    d.update();
+    let rows = rows.unwrap();
+    let before: Vec<NodeId> = ["one", "two", "three", "four"].iter().map(|t| node(&d, t)).collect();
+    rows.move_row(2, 0);
+    d.update();
+    let after: Vec<NodeId> = ["one", "two", "three", "four"].iter().map(|t| node(&d, t)).collect();
+    assert_eq!(before, after, "no view made again");
+    let y = |t: &str| d.ui.borrow().bounds(node(&d, t)).y;
+    assert!(y("three") < y("one") && y("one") < y("two") && y("two") < y("four"));
+}
+
+#[test]
 fn a_changed_item_updates_in_place_and_alone() {
     let (mut d, list) = list_driver(rows(&[(1, "one"), (2, "two")]));
     let one = node(&d, "one");
