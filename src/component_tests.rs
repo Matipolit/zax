@@ -3313,3 +3313,22 @@ fn a_gradient_fills_its_box_from_top_to_bottom() {
     drop(ui);
     d.update();
 }
+
+#[test]
+fn what_is_selected_says_where_in_its_text() {
+    let mut clipboard = None;
+    let mut d = Driver::new(1.0, (400, 200), Theme::default(), |cx| {
+        clipboard = Some(cx.clipboard());
+        column((crate::selectable("first line\nsecond line"),)).padding(20.0).align_start()
+    });
+    d.update();
+    let id = node(&d, "first line\nsecond line");
+    d.ui.borrow_mut().set_focus(Some(id));
+    d.ui.borrow_mut().set_selection(id, 11..17);
+    let c = clipboard.unwrap();
+    let s = c.selected().expect("a selection");
+    assert_eq!((s.text.as_str(), s.range), ("second", Some(11..17)));
+    assert_eq!(s.whole.as_deref(), Some("first line\nsecond line"));
+    c.clear_selection();
+    assert!(c.selected().is_none(), "cleared");
+}

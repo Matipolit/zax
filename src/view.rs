@@ -77,6 +77,11 @@ impl Cx {
         self.ui.borrow_mut().set_on_close(Rc::new(RefCell::new(f)), Scope::current());
     }
 
+    /// The window's scale: device pixels a logical pixel (1.25 on a screen scaled so), as of now.
+    pub fn scale(&self) -> f32 {
+        self.ui.borrow().scale()
+    }
+
     /// The clipboard, for handlers: `clipboard.copy(text)` puts text on it.
     pub fn clipboard(&self) -> Clipboard {
         Clipboard(self.ui.clone())
@@ -123,11 +128,30 @@ impl Clipboard {
         self.0.borrow_mut().request_primary_paste();
     }
 
+    /// What is selected now (see `Selected`), if anything.
+    pub fn selected(&self) -> Option<Selected> {
+        self.0.borrow_mut().selection_now()
+    }
+
+    /// Clears the selection, as Escape does.
+    pub fn clear_selection(&self) {
+        self.0.borrow_mut().clear_selection();
+    }
+
     /// Copies what Ctrl+C would: the selection of the focused text, or of its selection group
     /// (a context menu's Copy). Returns whether anything was selected.
     pub fn copy_selection(&self) -> bool {
         self.0.borrow_mut().copy_selection()
     }
+}
+
+/// What is selected (`Clipboard::selected`): its text as Ctrl+C copies it; for a selection
+/// within one text, its bytes there and that text whole (a reader quoting the lines selected).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selected {
+    pub text: String,
+    pub range: Option<std::ops::Range<usize>>,
+    pub whole: Option<String>,
 }
 
 /// Any view, its type erased: for choosing between views of different types.

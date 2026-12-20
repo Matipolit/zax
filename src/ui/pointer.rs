@@ -263,6 +263,27 @@ impl Ui {
             .collect()
     }
 
+    /// What is selected now: the text Ctrl+C would copy, and, for a selection within the one text
+    /// that has the focus, where it is in that text (bytes) and the text whole.
+    pub fn selection_now(&mut self) -> Option<crate::view::Selected> {
+        let id = self.focused.filter(|&f| self.is_alive(f) && self.is_editing(f))?;
+        if self.group_spans(id) {
+            return Some(crate::view::Selected { text: self.group_text()?, range: None, whole: None });
+        }
+        let text = self.selected_text(id)?;
+        let whole = self.text_of(id).map(str::to_owned);
+        Some(crate::view::Selected { text, range: self.selection(id), whole })
+    }
+
+    /// Clears the selection (Escape's), wherever it is.
+    pub fn clear_selection(&mut self) {
+        let Some(id) = self.focused.filter(|&f| self.is_alive(f) && self.is_editing(f)) else { return };
+        self.clear_group(true);
+        if let Some(r) = self.selection(id) {
+            self.set_selection(id, r.end..r.end);
+        }
+    }
+
     /// Asks for what Ctrl+C would copy now (a selection group's selection, or the focused
     /// text's) to be put on the clipboard. Returns whether anything was selected.
     pub fn copy_selection(&mut self) -> bool {

@@ -79,7 +79,7 @@ pub use reactive::Signal;
 pub use mail::Sender;
 pub use ui::{Align, Click, Color, CursorShape, Drag, DragPhase, DropKind, Dropped, EditMode, LineTint, MouseButton, NodeId, PopupInfo, PopupSpec, Side, Stroke, Wheel, WindowRequest, rgb};
 pub use theme::{Motion, Shadow, Theme, TypeScale, TypeSize, oklch, radius, space};
-pub use view::{AnyView, Clipboard, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq, WindowControl};
+pub use view::{AnyView, Clipboard, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq, WindowControl, Selected};
 pub use motion::{Ease, Transition};
 pub use text::{Span, SpanStyle, span};
 pub use components::{FieldControl, MenuItem, PanelPart, PickList, pick_list, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};

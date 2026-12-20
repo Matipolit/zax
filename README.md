@@ -123,7 +123,8 @@ fn main() {
   - `disclosure(header, body)` (`.open()`): its body built on first open, growing to its height.
   - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;
     `.corners([…])`, a radius per corner; `.stripe(color)`, a bar down a view's side.
-  - `cx.clipboard().copy(text)` from a handler; `LineTint`s behind a text's lines.
+  - `cx.clipboard().copy(text)` from a handler; `selected()` says what is selected (its text, and
+    for one text where in it), `clear_selection()` clears it; `cx.scale()`, the window's scale; `LineTint`s behind a text's lines.
 - **App plumbing** (first used by qtforti, a tray app):
   - `cx.channel(handler)`: a `Sender` for other threads; what they send reaches `handler` on the
     UI thread at the loop's next update, waking it through an eventfd (nothing polls).
