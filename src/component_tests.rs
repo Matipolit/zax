@@ -3392,3 +3392,22 @@ fn a_log_that_drops_its_first_lines_keeps_the_selection_and_the_lines_in_view() 
     let after = ui.position_of(id, r.start).unwrap().y;
     assert!((after - before).abs() < 0.5, "the same place on screen: {before} then {after}");
 }
+
+#[test]
+fn a_row_in_a_list_that_takes_a_click_opens_its_menu_on_a_right_press() {
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |_| {
+        let rows = crate::Rows::new(vec!["first".to_string(), "second".to_string()]);
+        crate::scroll(crate::for_rows(rows, |r: Signal<String>| {
+            crate::row((text(move || r.get()),)).padding(8.0).on_click(|| {}).context_menu(|| vec![item("Rename"), item("Delete")])
+        }))
+        .grow(1.0)
+    });
+    d.update();
+    let b = d.ui.borrow().bounds(node(&d, "second"));
+    d.pointer_move(b.x + 5.0, b.y + 5.0);
+    d.press_button(crate::MouseButton::Secondary);
+    d.release_button(crate::MouseButton::Secondary);
+    d.update();
+    assert_eq!(d.ui.borrow().popups().len(), 1, "its menu");
+    assert!(d.ui.borrow().find_text("Rename").is_some());
+}
