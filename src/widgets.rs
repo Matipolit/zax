@@ -1263,10 +1263,19 @@ where
                     return;
                 }
                 let mut old: HashMap<Signal<T>, Shown<T>> = shown.drain(prefix..old_end).map(|s| (s.1, s)).collect();
+                // A few rows put where rows are near the view (a reply added at the end) are made
+                // at once, as they'd be in the next pass anyway; many (a list filled) wait.
+                let at_once = new_end - prefix <= 16 && cx.ui.borrow().near_insert(id, prefix);
                 let middle: Vec<_> = items[prefix..new_end]
                     .iter()
                     .map(|&(row_scope, row)| {
                         old.remove(&row).unwrap_or_else(|| {
+                            if at_once {
+                                let scope = owner.child();
+                                let mut cx = cx.fork();
+                                let node = scope.run(|| reactive::untrack(|| view(row).build(&mut cx)));
+                                return (row_scope, row, scope, Rc::new(std::cell::Cell::new(node)));
+                            }
                             // A placeholder now; its view is made when it first comes near the
                             // view, and takes its place: a long list opens at the cost of what
                             // shows.

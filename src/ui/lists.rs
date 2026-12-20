@@ -159,6 +159,16 @@ impl Ui {
         self.deferred.insert(holder, (build, false));
     }
 
+    /// Whether rows put into list `l` before its child `at` (its end, at its length) would be near
+    /// the view: it was laid out, and a row next to that place is near.
+    pub(crate) fn near_insert(&self, l: NodeId, at: usize) -> bool {
+        if self.get(l).is_none_or(|n| n.list.as_deref().is_none_or(|s| s.width.is_none())) {
+            return false;
+        }
+        let near = self.near_rows(l);
+        near.contains(&at) || (at > 0 && near.contains(&(at - 1))) || self.node(l).children.is_empty()
+    }
+
     /// A deferred row made: `node` takes `placeholder`'s place in its list, and the placeholder
     /// goes. Not laid out yet, it is stacked at the estimate until the next pass lays it out.
     pub(crate) fn put_made_row(&mut self, placeholder: NodeId, node: NodeId) {
