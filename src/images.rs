@@ -180,7 +180,7 @@ pub(crate) fn place(fit: Fit, natural: (u32, u32), b: [f32; 4], zoom: f32) -> ([
 /// The point of a picture of `natural` pixels that can be at the centre of a box `size` (device
 /// pixels) at `k` device pixels per image pixel, nearest `center`: along an axis where the
 /// picture is larger than the box, it shows nothing past its edges; where smaller, it is centred.
-pub(crate) fn clamp_center(natural: (u32, u32), size: (f32, f32), k: f32, center: (f32, f32)) -> (f32, f32) {
+pub fn clamp_center(natural: (u32, u32), size: (f32, f32), k: f32, center: (f32, f32)) -> (f32, f32) {
     let axis = |n: u32, b: f32, c: f32| {
         let n = n as f32;
         let half = b / (2.0 * k);
@@ -191,7 +191,7 @@ pub(crate) fn clamp_center(natural: (u32, u32), size: (f32, f32), k: f32, center
 
 /// The zoom (device pixels per image pixel) that shows a picture of `natural` pixels whole in a
 /// box `size` (device pixels), never above 1.
-pub(crate) fn fit_zoom(natural: (u32, u32), size: (f32, f32)) -> f32 {
+pub fn fit_zoom(natural: (u32, u32), size: (f32, f32)) -> f32 {
     1.0f32.min(size.0 / natural.0.max(1) as f32).min(size.1 / natural.1.max(1) as f32)
 }
 

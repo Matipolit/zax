@@ -32,7 +32,8 @@ pub enum Align {
 
 /// Where and how a popup opens: the side and alignment, the gap from the anchor (logical), whether
 /// it takes the keyboard and closes on a click outside (`grab`: a menu), whether it takes the
-/// pointer at all (a tooltip doesn't), and the margin around its card for the card's shadow.
+/// pointer at all (a tooltip doesn't), the margin around its card for the card's shadow, and
+/// whether its anchor is a point (a context menu's: flipped either way to stay on screen).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupSpec {
     pub side: Side,
@@ -41,6 +42,7 @@ pub struct PopupSpec {
     pub grab: bool,
     pub input: bool,
     pub margin: f32,
+    pub point: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +60,8 @@ pub(super) struct PopupState {
     anchor_rect: [i32; 4],
     /// Placed beside this byte of its anchor's text instead of its box.
     at: Option<Signal<usize>>,
+    /// Placed at this point of its anchor (logical, from its top-left) instead.
+    point: Option<Signal<(f32, f32)>>,
 }
 
 /// What the run loop needs to make a popup's surface and place it.
@@ -77,7 +81,7 @@ impl Ui {
     /// Shows `root` (a node of no parent) as a popup beside `anchor`; `open` is told false when
     /// it is dismissed.
     pub fn open_popup(&mut self, root: NodeId, anchor: NodeId, spec: PopupSpec, open: Option<Signal<bool>>) {
-        let popup = PopupState { anchor, spec, asked: (0, 0), configured: None, open, dismissed: false, anchor_rect: [0; 4], at: None };
+        let popup = PopupState { anchor, spec, asked: (0, 0), configured: None, open, dismissed: false, anchor_rect: [0; 4], at: None, point: None };
         let n = self.node_mut(root);
         n.layer = Some(Box::new(LayerState { popup: Some(Box::new(popup)), ..LayerState::default() }));
         n.placed = false;
@@ -96,11 +100,26 @@ impl Ui {
         }
     }
 
-    /// What a popup is placed beside: its anchor's box, or a place in its text; `None` if that
-    /// doesn't show.
+    /// Places a popup at a point of its anchor (logical, from its top-left: where it was
+    /// right-clicked), its card's corner there, not beside its box.
+    pub fn set_popup_point(&mut self, root: NodeId, point: Option<Signal<(f32, f32)>>) {
+        if let Some(p) = self.popup_mut(root) {
+            p.point = point;
+        }
+    }
+
+    /// What a popup is placed beside: its anchor's box, a place in its text, or a point of it;
+    /// `None` if that doesn't show.
     fn anchor_place(&self, id: NodeId) -> Option<LRect> {
         let p = self.popup(id).unwrap();
         let shows = self.anchor_shown(p.anchor)?;
+        if let Some(point) = p.point.filter(|s| s.is_alive()) {
+            let (x, y) = point.get_untracked();
+            let b = self.placed_of(p.anchor)?.bounds;
+            let r = LRect::new(b.x + x, b.y + y, 1.0, 1.0);
+            let inside = r.x >= shows.x && r.x < shows.x + shows.w && r.y >= shows.y && r.y < shows.y + shows.h;
+            return inside.then_some(r);
+        }
         let Some(at) = p.at.filter(|s| s.is_alive()) else { return Some(shows) };
         let Some(r) = self.position_of(p.anchor, at.get_untracked()) else { return Some(shows) };
         let r = LRect::new(r.x, r.y, r.w.max(1.0), r.h);
@@ -271,10 +290,22 @@ impl Ui {
         self.popup(id).is_none_or(|p| p.dismissed)
     }
 
-    /// Whether the pointer is in a popup that doesn't take the keyboard (a field's suggestions):
-    /// a press there on what takes no focus leaves the focus where it is.
-    pub(super) fn pointer_in_keyless_popup(&self) -> bool {
-        self.pointer_popup().and_then(|p| self.popup(p)).is_some_and(|p| !p.spec.grab)
+    /// While a popup that takes the keyboard (a menu) is open, and the focus isn't in it, keys
+    /// go to it alone: the key handlers of what it holds. The focus stays where it was, and so
+    /// does a selection there (a context menu's Copy copies it).
+    pub(crate) fn grab_keys(&self) -> Option<super::KeyHandlers> {
+        let id = self.popup_ids.iter().rev().copied().find(|&id| self.popup(id).is_some_and(|p| p.spec.grab && !p.dismissed))?;
+        if self.focused.is_some_and(|f| self.is_alive(f) && self.is_within(f, id)) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            let node = self.node(n);
+            out.extend(node.on_key.iter().filter(|(_, s)| s.is_alive()).cloned());
+            stack.extend(node.children.iter().rev());
+        }
+        Some(out)
     }
 
     /// A press outside the menus open (in the window, or in another popup): they close, and the

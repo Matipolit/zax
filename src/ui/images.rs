@@ -22,7 +22,7 @@ impl Ui {
     pub fn new_image(&mut self, data: ImageData) -> NodeId {
         self.images.get_mut().hold(&data);
         // Kept at the start across its row or column, not stretched: its box is the picture's.
-        let style = taffy::Style { align_self: Some(taffy::AlignSelf::Start), ..taffy::Style::default() };
+        let style = taffy::Style { align_self: Some(taffy::AlignSelf::START), ..taffy::Style::default() };
         self.insert(Kind::Image(ImageNode { data, fit: Fit::Contain }), style)
     }
 
@@ -33,9 +33,10 @@ impl Ui {
             return;
         }
         let resized = i.data.size() != data.size();
+        let old = i.data.clone();
         let images = self.images.get_mut();
         images.hold(&data);
-        images.unhold(&i.data);
+        images.unhold(&old);
         if resized {
             let before = self.own_damage(id);
             self.damage_own(before);
@@ -106,7 +107,7 @@ pub(super) fn measure_image(i: &ImageNode, scale: f32, style: &taffy::Style, kno
     if let (Some(width), Some(height)) = (known.width, known.height) {
         return taffy::Size { width, height };
     }
-    let length = |d: taffy::Dimension| (d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG).then(|| d.into_raw().value());
+    let length = |d: taffy::LengthPercentageAuto| (d.into_raw().tag() == taffy::CompactLength::LENGTH_TAG).then(|| d.into_raw().value());
     let given = match available.width {
         taffy::AvailableSpace::Definite(w) => Some(w),
         // At its narrowest it gives way to what is beside it.

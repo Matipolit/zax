@@ -52,7 +52,39 @@ pub(super) struct EditState {
     /// A password's text: the node shows a dot per character (each `DOT.len()` bytes, so a
     /// place in the dots is a character of this), and nothing of it is copied.
     secret: Option<String>,
+    /// What Ctrl+Z takes back, the last last; what Ctrl+Shift+Z (Ctrl+Y) does again.
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The last step may take the next edit of its kind (typing on, deleting on).
+    open: bool,
+    /// Taking the focus selects all of it.
+    pub(super) select_on_focus: bool,
 }
+
+/// One edit, to take back or do again: at byte `at`, `removed` became `inserted`; the selection
+/// before and after it.
+#[derive(Clone, Debug)]
+struct Step {
+    at: usize,
+    removed: String,
+    inserted: String,
+    before: Sel,
+    after: Sel,
+    kind: EditKind,
+}
+
+/// What made an edit: runs of typing, of Backspace or of Delete are each one step, as Qt's text
+/// edits take them back; anything else (a paste, a cut, a suggestion taken) is a step alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    Back,
+    Forward,
+    Other,
+}
+
+/// The most steps kept: older ones are dropped.
+const HISTORY: usize = 1000;
 
 /// What a password shows for each character.
 const DOT: &str = "•";
@@ -89,9 +121,12 @@ impl Ui {
     /// Lets the user select a text node's text (and edit it, in `Edit` mode): it takes the pointer
     /// and the focus, and shows the text cursor.
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
+        let Kind::Text(t) = &mut self.node_mut(id).kind else { return };
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false, caret: None, secret: None, undo: Vec::new(), redo: Vec::new(), open: false, select_on_focus: false }));
+        if matches!(mode, EditMode::Edit { .. }) {
+            self.default_tab_stop(id, true);
+        }
         let n = self.node_mut(id);
-        let Kind::Text(t) = &mut n.kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false, caret: None, secret: None }));
         if n.cursor.is_none() {
             n.cursor = Some(CursorShape::Text);
         }
@@ -235,10 +270,40 @@ impl Ui {
         true
     }
 
+    /// The press on it let go: what it selected goes to the primary selection (as Qt does on
+    /// release); a click that selected nothing leaves that as it was.
     pub(super) fn edit_release(&mut self, id: NodeId) {
         if let Some(e) = self.edit_state_mut(id) {
             e.dragging = false;
         }
+        self.select_primary(id);
+    }
+
+    /// What `id` (or its group) has selected, if anything, to the primary selection.
+    fn select_primary(&mut self, id: NodeId) {
+        let text = if self.group_spans(id) { self.group_text() } else { self.selected_text(id) };
+        if text.is_some() {
+            self.primary_request = text;
+        }
+    }
+
+    /// A middle press at `x`, `y`: on a field that edits, the caret goes there and the primary
+    /// selection is asked for, to be pasted there. Returns whether it was on one.
+    pub fn middle_press(&mut self, x: f32, y: f32) -> bool {
+        let hits = self.hits(x, y);
+        let Some(node) = self.takes_pointer(&hits).filter(|&n| self.is_enabled(n)) else { return false };
+        let id = self.node(node).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(node);
+        if !self.edit_state(id).is_some_and(|e| matches!(e.mode, EditMode::Edit { .. })) {
+            return false;
+        }
+        self.set_focus(Some(id));
+        let Some((lx, ly)) = self.layout_point(id, x, y) else { return false };
+        let Some(b) = self.block_of(id) else { return false };
+        let at = caret::from_point(b, lx, ly);
+        self.select(id, Sel::caret(at));
+        self.edit_activity(id);
+        self.primary_paste_request = true;
+        true
     }
 
     /// A key, for the focused text if it is selectable or editable. Returns whether it used it.
@@ -251,6 +316,7 @@ impl Ui {
         let sel = self.edit_state(id).unwrap().selection;
         // In a selection group: all of it, its text, or none of it.
         if ev.is(Key::Char('a'), Mods::CTRL) && self.group_select_all(id) {
+            self.select_primary(id);
             return true;
         }
         if ev.is(Key::Escape, Mods::NONE) && self.group_of(id).is_some() && (self.group_spans(id) || !sel.is_collapsed()) {
@@ -258,7 +324,8 @@ impl Ui {
             self.select(id, Sel::caret(sel.focus));
             return true;
         }
-        if ev.is(Key::Char('c'), Mods::CTRL) && self.group_spans(id) {
+        let copy = ev.is(Key::Char('c'), Mods::CTRL) || ev.is(Key::Insert, Mods::CTRL);
+        if copy && self.group_spans(id) {
             self.copy_request = self.group_text();
             return true;
         }
@@ -267,21 +334,31 @@ impl Ui {
         let shift = m.shift;
         if ev.is(Key::Char('a'), Mods::CTRL) {
             self.select(id, Sel { anchor: Pos { at: 0, aff: parley::Affinity::Downstream }, focus: Pos::at(len), h: None });
+            self.select_primary(id);
             return true;
         }
         let editable = matches!(mode, EditMode::Edit { .. });
-        let cut = ev.is(Key::Char('x'), Mods::CTRL) && editable;
-        if ev.is(Key::Char('c'), Mods::CTRL) || cut {
+        let cut = (ev.is(Key::Char('x'), Mods::CTRL) || ev.is(Key::Delete, Mods::SHIFT)) && editable;
+        if copy || cut {
             // Nothing selected: the key goes on (a window's own Ctrl+C).
             let Some(text) = self.selected_text(id) else { return false };
             self.copy_request = Some(text);
             if cut {
-                self.apply_edit(id, sel.range(), "");
+                self.apply_edit(id, sel.range(), "", EditKind::Other);
             }
             return true;
         }
-        if ev.is(Key::Char('v'), Mods::CTRL) && editable {
+        if (ev.is(Key::Char('v'), Mods::CTRL) || ev.is(Key::Insert, Mods::SHIFT)) && editable {
             self.paste_request = true;
+            return true;
+        }
+        let z = matches!(ev.key, Key::Char('z' | 'Z'));
+        if editable && ((z && m == Mods::CTRL_SHIFT) || ev.is(Key::Char('y'), Mods::CTRL)) {
+            self.undo(id, true);
+            return true;
+        }
+        if editable && z && m == Mods::CTRL {
+            self.undo(id, false);
             return true;
         }
         let EditMode::Edit { multiline } = mode else { return false };
@@ -311,23 +388,28 @@ impl Ui {
         if let Some(s) = moved {
             self.select(id, s);
             self.edit_activity(id);
+            if shift {
+                self.select_primary(id);
+            }
             return true;
         }
         let text = match &self.node(id).kind {
             Kind::Text(t) => t.text.as_str(),
             _ => return false,
         };
-        let change: Option<(Range<usize>, String)> = match ev.key {
-            Key::Backspace | Key::Delete if !range.is_empty() => Some((range, String::new())),
-            Key::Backspace => caret::back_range(b, text, focus, m.ctrl).map(|r| (r, String::new())),
-            Key::Delete => caret::forward_range(b, focus, m.ctrl).map(|r| (r, String::new())),
-            Key::Enter if multiline && !m.ctrl => Some((range, "\n".to_owned())),
-            _ if !m.ctrl => ev.text.as_ref().map(|t| (range, if multiline { t.clone() } else { t.replace(['\n', '\r'], " ") })),
+        let change: Option<(Range<usize>, String, EditKind)> = match ev.key {
+            Key::Backspace | Key::Delete if !range.is_empty() => Some((range, String::new(), EditKind::Other)),
+            Key::Backspace => caret::back_range(b, text, focus, m.ctrl).map(|r| (r, String::new(), EditKind::Back)),
+            Key::Delete => caret::forward_range(b, focus, m.ctrl).map(|r| (r, String::new(), EditKind::Forward)),
+            Key::Enter if multiline && !m.ctrl => Some((range, "\n".to_owned(), EditKind::Typing)),
+            // One line: Tab moves the focus on.
+            Key::Tab if !multiline => None,
+            _ if !m.ctrl => ev.text.as_ref().map(|t| (range, if multiline { t.clone() } else { t.replace(['\n', '\r'], " ") }, EditKind::Typing)),
             _ => None,
         };
         match change {
-            Some((r, insert)) => {
-                self.apply_edit(id, r, &insert);
+            Some((r, insert, kind)) => {
+                self.apply_edit(id, r, &insert, kind);
                 true
             }
             // Backspace at the start, Delete at the end: used, though nothing changes.
@@ -337,8 +419,8 @@ impl Ui {
 
     /// Replaces `range` of its text with `insert`, the caret after it: the text is shaped at once
     /// (so a next key in the same batch moves through it), laid out at the next pass, and told to
-    /// its value.
-    fn apply_edit(&mut self, id: NodeId, range: Range<usize>, insert: &str) {
+    /// its value. Ctrl+Z takes it back (with the run of its `kind` it ends).
+    fn apply_edit(&mut self, id: NodeId, range: Range<usize>, insert: &str, kind: EditKind) {
         if let Some(secret) = self.secret_of(id) {
             // The edit goes into the password; the node shows its dots, the caret after the
             // characters put in.
@@ -354,6 +436,19 @@ impl Ui {
             self.edit_activity(id);
             return;
         }
+        let (removed, before) = match &self.node(id).kind {
+            Kind::Text(t) => (t.text[range.clone()].to_owned(), t.edit.as_deref().unwrap().selection),
+            _ => return,
+        };
+        let caret = range.start + insert.len();
+        self.replace(id, range.clone(), insert, Sel::caret(Pos::at(caret)));
+        let after = self.edit_state(id).unwrap().selection;
+        self.record(id, Step { at: range.start, removed, inserted: insert.to_owned(), before, after, kind });
+    }
+
+    /// Replaces `range` of its text with `insert` and selects `selection` (on the new text):
+    /// shaped at once, its value told, its caret shown.
+    fn replace(&mut self, id: NodeId, range: Range<usize>, insert: &str, selection: Sel) {
         let text = match &self.node(id).kind {
             Kind::Text(t) => {
                 let mut s = String::with_capacity(t.text.len() + insert.len());
@@ -364,9 +459,16 @@ impl Ui {
             }
             _ => return,
         };
-        let caret = range.start + insert.len();
-        let spans = self.spans_for(id, &text, caret);
-        self.change_text(id, text, spans, Some(caret));
+        let spans = self.spans_for(id, &text, selection.focus.at);
+        self.change_text(id, text, spans, Some(selection.focus.at));
+        if !selection.is_collapsed()
+            && let Some(b) = self.block_of(id)
+        {
+            let len = b.paras.last().map_or(0, |p| p.range.end);
+            let anchor = caret::snap(b, Pos { at: selection.anchor.at.min(len), ..selection.anchor });
+            let e = self.edit_state_mut(id).unwrap();
+            e.selection.anchor = anchor;
+        }
         let value = self.edit_state(id).and_then(|e| e.value);
         let now = match &self.node(id).kind {
             Kind::Text(t) => t.text.clone(),
@@ -376,6 +478,113 @@ impl Ui {
             v.set(now);
         }
         self.edit_activity(id);
+    }
+
+    /// Keeps `step` for Ctrl+Z: with the last one, if it goes on that one's run (more typing
+    /// where the typing stopped, more Backspace where it stopped), else on its own. Typing after
+    /// a space starts a new step: a word at a time.
+    fn record(&mut self, id: NodeId, step: Step) {
+        let Some(e) = self.edit_state_mut(id) else { return };
+        e.redo.clear();
+        let kind = step.kind;
+        let open = e.open && kind != EditKind::Other && step.before.is_collapsed();
+        let merged = match e.undo.last_mut().filter(|l| open && l.kind == kind && l.after.focus.at == step.before.focus.at) {
+            Some(last) if kind == EditKind::Typing && step.removed.is_empty() && last.at + last.inserted.len() == step.at => {
+                let word = last.inserted.ends_with(char::is_whitespace) && !step.inserted.starts_with(char::is_whitespace);
+                if !word {
+                    last.inserted.push_str(&step.inserted);
+                    last.after = step.after;
+                }
+                !word
+            }
+            Some(last) if kind == EditKind::Back && step.inserted.is_empty() && last.inserted.is_empty() && step.at + step.removed.len() == last.at => {
+                last.removed.insert_str(0, &step.removed);
+                last.at = step.at;
+                last.after = step.after;
+                true
+            }
+            Some(last) if kind == EditKind::Forward && step.inserted.is_empty() && last.inserted.is_empty() && step.at == last.at => {
+                last.removed.push_str(&step.removed);
+                last.after = step.after;
+                true
+            }
+            _ => false,
+        };
+        if !merged {
+            e.undo.push(step);
+            if e.undo.len() > HISTORY {
+                e.undo.remove(0);
+            }
+        }
+        e.open = kind != EditKind::Other;
+    }
+
+    /// Takes the last step back (or, `redo`, does again the last taken back), its selection as it
+    /// was then. Returns whether there was one.
+    pub fn undo(&mut self, id: NodeId, redo: bool) -> bool {
+        let Some(e) = self.edit_state_mut(id) else { return false };
+        e.open = false;
+        let Some(step) = (if redo { e.redo.pop() } else { e.undo.pop() }) else { return false };
+        let (range, insert, selection) = if redo { (step.at..step.at + step.removed.len(), &step.inserted, step.after) } else { (step.at..step.at + step.inserted.len(), &step.removed, step.before) };
+        let fits = match &self.node(id).kind {
+            Kind::Text(t) => t.text.get(range.clone()).is_some(),
+            _ => false,
+        };
+        if !fits {
+            // Out of step with its text (never, while every change is recorded): forgotten.
+            let e = self.edit_state_mut(id).unwrap();
+            e.undo.clear();
+            e.redo.clear();
+            return false;
+        }
+        self.replace(id, range, insert, selection);
+        let e = self.edit_state_mut(id).unwrap();
+        if redo { e.undo.push(step) } else { e.redo.push(step) }
+        true
+    }
+
+    /// Whether Ctrl+Z (or, `redo`, Ctrl+Shift+Z) would do anything.
+    pub fn can_undo(&self, id: NodeId, redo: bool) -> bool {
+        self.edit_state(id).is_some_and(|e| if redo { !e.redo.is_empty() } else { !e.undo.is_empty() })
+    }
+
+    /// Taking the focus selects all of its text (a rename field).
+    pub fn set_select_on_focus(&mut self, id: NodeId, on: bool) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.select_on_focus = on;
+        }
+    }
+
+    /// Selects `range` of its text (bytes, kept within it and on characters), the caret at its
+    /// end, shown and brought into view: an app moving the caret.
+    pub fn edit_select(&mut self, id: NodeId, range: Range<usize>) {
+        let (start, end) = match &self.node(id).kind {
+            Kind::Text(t) if t.edit.is_some() => (t.text.floor_char_boundary(range.start), t.text.floor_char_boundary(range.end)),
+            _ => return,
+        };
+        self.set_selection(id, start..end);
+        if let Some(e) = self.edit_state_mut(id) {
+            e.open = false;
+        }
+        self.edit_activity(id);
+    }
+
+    /// Selects all of its text.
+    pub fn edit_select_all(&mut self, id: NodeId) {
+        let len = match &self.node(id).kind {
+            Kind::Text(t) => t.text.len(),
+            _ => return,
+        };
+        self.edit_select(id, 0..len);
+    }
+
+    /// Puts `text` in place of its selection, as a paste (one line in a single-line editor), the
+    /// caret after it.
+    pub fn edit_insert(&mut self, id: NodeId, text: &str) {
+        let Some(EditMode::Edit { multiline }) = self.edit_state(id).map(|e| e.mode) else { return };
+        let text = if multiline { text.replace("\r\n", "\n") } else { text.replace("\r\n", " ").replace(['\n', '\r'], " ") };
+        let range = self.edit_state(id).unwrap().selection.range();
+        self.apply_edit(id, range, &text, EditKind::Other);
     }
 
     /// Its text replaced: shaped at once at the width it was broken at, its selection kept
@@ -419,14 +628,20 @@ impl Ui {
         }
     }
 
-    /// After a layout: if a focused editing text's caret moved or its text changed, the nearest
-    /// scroll area it is in jumps the least that shows the caret's line.
+    /// After a layout: if a focused editing text's caret moved or its text changed (or the focus
+    /// came to a view by Tab), the nearest scroll area it is in jumps the least that shows the
+    /// caret's line (the view).
     pub(super) fn reveal_caret(&mut self) {
         let Some(id) = self.reveal.take() else { return };
         if self.focused != Some(id) || !self.is_alive(id) || !self.node(id).placed {
             return;
         }
-        let Some(caret) = self.edit_state(id).and_then(|e| self.place_of(id, e.selection.focus)) else { return };
+        // A text's caret; a view Tab came to, whole.
+        let caret = match self.edit_state(id) {
+            Some(e) => self.place_of(id, e.selection.focus),
+            None => Some(self.bounds(id)),
+        };
+        let Some(caret) = caret else { return };
         let mut at = self.node(id).parent;
         while let Some(a) = at {
             if self.node(a).scroll.as_deref().is_some_and(|s| s.axes.has(super::scrolling::Axis::Y)) {
@@ -492,7 +707,7 @@ impl Ui {
             _ => return,
         };
         if range.start <= range.end {
-            self.apply_edit(id, range, insert);
+            self.apply_edit(id, range, insert, EditKind::Other);
         }
     }
 
@@ -523,6 +738,26 @@ impl Ui {
         std::mem::take(&mut self.paste_request)
     }
 
+    /// Text selected since the last call, for the primary selection.
+    pub fn take_primary(&mut self) -> Option<String> {
+        self.primary_request.take()
+    }
+
+    /// Puts `text` in the primary selection, as from a view's handler (a selection of its own).
+    pub fn request_primary(&mut self, text: String) {
+        self.primary_request = Some(text);
+    }
+
+    /// Whether a paste of the primary selection was asked for since the last call.
+    pub fn take_primary_paste_request(&mut self) -> bool {
+        std::mem::take(&mut self.primary_paste_request)
+    }
+
+    /// Asks for the primary selection, to paste into the focused editor at its caret.
+    pub fn request_primary_paste(&mut self) {
+        self.primary_paste_request = true;
+    }
+
     /// What takes an image pasted now: the nearest handler on the focused view or around it.
     pub(crate) fn image_paste_target(&self) -> Option<(super::ImageHandler, crate::reactive::Scope)> {
         let mut at = self.focused.filter(|&f| self.is_alive(f));
@@ -545,11 +780,9 @@ impl Ui {
     /// Pastes `text` into the focused editor, over its selection, as if typed (one line in a
     /// single-line editor).
     pub fn paste(&mut self, text: &str) {
-        let Some(id) = self.focused.filter(|&f| self.edit_state(f).is_some_and(|e| matches!(e.mode, EditMode::Edit { .. }))) else { return };
-        let EditMode::Edit { multiline } = self.edit_state(id).unwrap().mode else { return };
-        let text = if multiline { text.replace("\r\n", "\n") } else { text.replace("\r\n", " ").replace(['\n', '\r'], " ") };
-        let range = self.edit_state(id).unwrap().selection.range();
-        self.apply_edit(id, range, &text);
+        if let Some(id) = self.focused {
+            self.edit_insert(id, text);
+        }
     }
 
     /// Where its caret is: logical, in the window.
@@ -562,6 +795,8 @@ impl Ui {
     /// restyles the text.
     fn select(&mut self, id: NodeId, selection: Sel) {
         if let Some(e) = self.edit_state_mut(id) {
+            // The caret went elsewhere: what is typed next is a step of its own.
+            e.open = false;
             e.selection = selection;
             if let Some(c) = e.caret {
                 c.set(selection.focus.at);
@@ -605,8 +840,14 @@ impl Ui {
         }
     }
 
-    /// Its text replaced from outside: styled, shaped once, its selection kept within it.
+    /// Its text replaced from outside: styled, shaped once, its selection kept within it; its
+    /// history starts again (as Qt's `setPlainText`).
     pub(super) fn set_edit_text(&mut self, id: NodeId, text: &str) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.undo.clear();
+            e.redo.clear();
+            e.open = false;
+        }
         if self.secret_of(id).is_some() {
             self.edit_state_mut(id).unwrap().secret = Some(text.to_owned());
             let shown = dots(text);

@@ -12,7 +12,7 @@ use crate::motion::{self, Animatable, Transition};
 use crate::reactive::{self, Scope, Signal, Timer};
 use crate::theme::{Shadow, Theme};
 use crate::keys::{KeyEvent, KeyHandler};
-use crate::ui::{Color, CursorShape, Handler, NodeId, Ui};
+use crate::ui::{Click, Color, CursorShape, Drag, Handler, MouseButton, NodeId, On, Ui, Wheel};
 
 /// What views build with: the tree, the theme, and the reactive runtime.
 pub struct Cx {
@@ -63,10 +63,12 @@ impl Cx {
         crate::mail::channel(handler)
     }
 
-    /// The window: show it (raising it, with an activation token if one came), hide it, quit.
+    /// The window: show it (raising it, with an activation token if one came), hide it, quit;
+    /// its title, full screen, a screenshot.
     pub fn window(&self) -> WindowControl {
         let shown = self.ui.borrow().window_shown().unwrap_or_else(|| reactive::signal(true));
-        WindowControl { ui: self.ui.clone(), shown }
+        let (fullscreen, maximized) = self.ui.borrow().window_modes().unwrap_or_else(|| (reactive::signal(false), reactive::signal(false)));
+        WindowControl { ui: self.ui.clone(), shown, fullscreen, maximized }
     }
 
     /// Asks `f` what a request to close the window does: true closes it and ends the run loop;
@@ -78,6 +80,13 @@ impl Cx {
     /// The clipboard, for handlers: `clipboard.copy(text)` puts text on it.
     pub fn clipboard(&self) -> Clipboard {
         Clipboard(self.ui.clone())
+    }
+
+    /// Whether a text the user edits (a field) has the keyboard: an app deciding whether
+    /// something new may take it (a prompt arriving while a rename is being typed).
+    pub fn text_focus(&self) -> Signal<bool> {
+        let focus = self.ui.borrow().text_focus();
+        focus.unwrap_or_else(|| reactive::signal(false))
     }
 
     /// Whether the window has the keyboard: a caret blinks only while it does.
@@ -101,6 +110,23 @@ impl Clipboard {
     /// Puts `text` on the clipboard, as a copy.
     pub fn copy(&self, text: impl Into<String>) {
         self.0.borrow_mut().request_copy(text.into());
+    }
+
+    /// Puts `text` in the primary selection, what a middle click pastes: for a selection a view
+    /// makes on its own (selectable texts and fields put theirs there already).
+    pub fn set_primary(&self, text: impl Into<String>) {
+        self.0.borrow_mut().request_primary(text.into());
+    }
+
+    /// Pastes the primary selection into the focused field, at its caret, once it is read.
+    pub fn paste_primary(&self) {
+        self.0.borrow_mut().request_primary_paste();
+    }
+
+    /// Copies what Ctrl+C would: the selection of the focused text, or of its selection group
+    /// (a context menu's Copy). Returns whether anything was selected.
+    pub fn copy_selection(&self) -> bool {
+        self.0.borrow_mut().copy_selection()
     }
 }
 
@@ -277,6 +303,24 @@ impl IntoProp<Vec<crate::ui::LineTint>> for Vec<crate::ui::LineTint> {
     }
 }
 
+impl IntoProp<crate::images::ImageData> for crate::images::ImageData {
+    fn into_prop(self) -> Prop<crate::images::ImageData> {
+        Prop::Const(self)
+    }
+}
+
+impl IntoProp<crate::images::Fit> for crate::images::Fit {
+    fn into_prop(self) -> Prop<crate::images::Fit> {
+        Prop::Const(self)
+    }
+}
+
+impl IntoProp<(Color, Color)> for (Color, Color) {
+    fn into_prop(self) -> Prop<(Color, Color)> {
+        Prop::Const(self)
+    }
+}
+
 impl IntoProp<Vec<crate::ui::Stroke>> for Vec<crate::ui::Stroke> {
     fn into_prop(self) -> Prop<Vec<crate::ui::Stroke>> {
         Prop::Const(self)
@@ -295,6 +339,7 @@ pub(crate) enum Modifier {
     /// Changes the node's Taffy style: layout class.
     Layout(Box<dyn FnOnce(&mut Style)>),
     Background(Prop<Color>),
+    Gradient(Prop<(Color, Color)>),
     Border(f32, Prop<Color>),
     Radius(f32),
     Shadow(Prop<Option<Shadow>>),
@@ -321,6 +366,13 @@ pub(crate) enum Modifier {
     Menu(Signal<bool>, Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
     OnPasteImage(crate::ui::ImageHandler),
     SelectionGroup,
+    OnDrop(crate::ui::DropHandler),
+    DropHover(Signal<bool>),
+    OnButton(MouseButton, On, crate::ui::ClickHandler),
+    OnDrag(crate::ui::DragHandler),
+    OnWheel(crate::ui::WheelHandler),
+    ContextMenu(Rc<dyn Fn() -> Vec<crate::components::MenuItem>>),
+    TabStop(bool),
 }
 
 /// A view with one modifier applied after it's built.
@@ -344,6 +396,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
     match modifier {
         Modifier::Layout(f) => ui.borrow_mut().update_style(id, f),
         Modifier::Background(p) => p.bind(move |c| ui.borrow_mut().set_background(id, Some(c))),
+        Modifier::Gradient(p) => p.bind(move |g| ui.borrow_mut().set_gradient(id, Some(g))),
         Modifier::Border(width, p) => p.bind(move |c| ui.borrow_mut().set_border(id, width, c)),
         Modifier::Radius(r) => ui.borrow_mut().set_radius(id, r),
         Modifier::Shadow(p) => p.bind(move |s| ui.borrow_mut().set_shadow(id, s)),
@@ -358,6 +411,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
         Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
         Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
+        Modifier::TabStop(on) => ui.borrow_mut().set_tab_stop(id, on),
         Modifier::Measure(s) => ui.borrow_mut().set_measure(id, s),
         Modifier::Popup(content, open, spec) => crate::widgets::attach_popup(cx, id, open, spec, content),
         Modifier::Width(p) => p.bind(move |w| ui.borrow_mut().update_style(id, |s| s.size.width = Dimension::length(w))),
@@ -372,6 +426,12 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::Menu(open, items) => crate::components::attach_menu(cx, id, open, items),
         Modifier::SelectionGroup => ui.borrow_mut().set_selection_group(id, true),
         Modifier::OnPasteImage(h) => ui.borrow_mut().set_on_paste_image(id, h, Scope::current()),
+        Modifier::OnDrop(h) => ui.borrow_mut().set_on_drop(id, h, Scope::current()),
+        Modifier::DropHover(s) => ui.borrow_mut().set_drop_hover(id, s),
+        Modifier::OnButton(button, on, h) => ui.borrow_mut().add_button_handler(id, button, on, h, Scope::current()),
+        Modifier::OnDrag(h) => ui.borrow_mut().set_on_drag(id, h, Scope::current()),
+        Modifier::OnWheel(h) => ui.borrow_mut().set_on_wheel(id, h, Scope::current()),
+        Modifier::ContextMenu(items) => crate::components::attach_context_menu(cx, id, items),
     }
 }
 
@@ -388,6 +448,8 @@ fn styled<V>(inner: V, modifier: Modifier) -> Styled<V> {
 pub struct WindowControl {
     ui: Rc<RefCell<Ui>>,
     shown: Signal<bool>,
+    fullscreen: Signal<bool>,
+    maximized: Signal<bool>,
 }
 
 impl WindowControl {
@@ -412,6 +474,44 @@ impl WindowControl {
     /// Whether it is shown.
     pub fn shown(&self) -> Signal<bool> {
         self.shown
+    }
+
+    /// Its title, in the title bar and the task manager (`Options::title` until then).
+    pub fn set_title(&self, title: impl Into<String>) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Title(title.into()));
+    }
+
+    /// Asks the compositor for it full screen, or back; `fullscreen()` follows what it did.
+    pub fn set_fullscreen(&self, on: bool) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Fullscreen(on));
+    }
+
+    /// Full screen if it isn't, back if it is.
+    pub fn toggle_fullscreen(&self) {
+        self.set_fullscreen(!self.fullscreen.get_untracked());
+    }
+
+    /// Whether it is full screen, as the compositor last said.
+    pub fn fullscreen(&self) -> Signal<bool> {
+        self.fullscreen
+    }
+
+    /// Asks for it maximized, or back; `maximized()` follows what the compositor did.
+    pub fn set_maximized(&self, on: bool) {
+        self.ui.borrow_mut().request_window(crate::ui::WindowRequest::Maximized(on));
+    }
+
+    /// Whether it is maximized, as the compositor last said.
+    pub fn maximized(&self) -> Signal<bool> {
+        self.maximized
+    }
+
+    /// Writes a picture of the window to `path`, a PNG at its buffer's size: what it shows once
+    /// this update is laid out, its layers and open popups included, drawn apart from the screen
+    /// (hidden, it is still drawn). `done` is told how that went, on this thread; quit from there,
+    /// not right after asking.
+    pub fn screenshot(&self, path: impl Into<std::path::PathBuf>, done: impl FnOnce(std::io::Result<()>) + 'static) {
+        self.ui.borrow_mut().request_screenshot(path.into(), Box::new(done), Scope::current());
     }
 }
 
@@ -459,6 +559,10 @@ pub trait ViewExt: View + Sized {
         self.layout(move |s| s.max_size.width = taffy::LengthPercentageAuto::length(w))
     }
 
+    fn max_height(self, h: f32) -> Styled<Self> {
+        self.layout(move |s| s.max_size.height = taffy::LengthPercentageAuto::length(h))
+    }
+
     /// Takes this share of the space left in its row or column, and may be smaller than what it
     /// holds that way when there is less (a scroll area inside it then scrolls). Without it, a box
     /// is at least as large as what it holds, as in CSS.
@@ -484,8 +588,25 @@ pub trait ViewExt: View + Sized {
         self.layout(|s| s.justify_content = JustifyContent::SPACE_BETWEEN)
     }
 
+    /// Its children flow onto more lines when they don't fit (a row of chips), its `.gap()`
+    /// between them and between the lines; its lines keep to the start across. It wraps at its
+    /// own width: let it stretch across its column, or give it one (in an `align_start` column a
+    /// row is as wide as all its children, and never wraps).
+    fn wrap(self) -> Styled<Self> {
+        self.layout(|s| {
+            s.flex_wrap = taffy::FlexWrap::Wrap;
+            s.align_content = taffy::AlignContent::START;
+        })
+    }
+
     fn background(self, color: impl IntoProp<Color>) -> Styled<Self> {
         styled(self, Modifier::Background(color.into_prop()))
+    }
+
+    /// A fill from the first colour at its top to the second at its bottom, over its background
+    /// and within its radius (a fade under a button floating over text).
+    fn background_gradient(self, colors: impl IntoProp<(Color, Color)>) -> Styled<Self> {
+        styled(self, Modifier::Gradient(colors.into_prop()))
     }
 
     /// A border drawn inside the box; it takes no space.
@@ -571,6 +692,12 @@ pub trait ViewExt: View + Sized {
         styled(self, Modifier::Cursor(shape))
     }
 
+    /// Whether Tab stops on it (what takes a click does, unless told otherwise): focused by
+    /// Tab, it shows a ring, and Space or Enter clicks it.
+    fn tab_stop(self, on: bool) -> Styled<Self> {
+        styled(self, Modifier::TabStop(on))
+    }
+
     /// Cuts what it holds to its box: it paints and takes the pointer only inside.
     fn clip(self) -> Styled<Self> {
         styled(self, Modifier::Clip)
@@ -587,6 +714,50 @@ pub trait ViewExt: View + Sized {
     /// Runs `f` on a click: pressed and released over it.
     fn on_click(self, f: impl FnMut() + 'static) -> Styled<Self> {
         styled(self, Modifier::OnClick(Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` on a click of the secondary (right) button: pressed and released over it, or
+    /// over what it holds unless that takes the button itself. It moves no focus and leaves any
+    /// selection as it is. `f` gets where, from its top-left: open a popup there with
+    /// `Popup::at`.
+    fn on_secondary_click(self, f: impl FnMut(Click) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnButton(MouseButton::Secondary, On::Click, Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` on a click of the middle button (the wheel's press), as `on_secondary_click`.
+    fn on_middle_click(self, f: impl FnMut(Click) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnButton(MouseButton::Middle, On::Click, Rc::new(RefCell::new(f))))
+    }
+
+    /// Runs `f` when `button` (secondary or middle) goes down over it, or over what it holds
+    /// unless that takes the button itself; the release clicks nothing then.
+    fn on_button_press(self, button: MouseButton, f: impl FnMut(Click) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnButton(button, On::Press, Rc::new(RefCell::new(f))))
+    }
+
+    /// A menu of what `items` makes, at the pointer, when the secondary (right) button goes down
+    /// over it (or over what it holds, unless that has a menu of its own). `items` runs as it
+    /// opens, so it can read what is selected then: the press moves no focus and leaves the
+    /// selection be (`cx.clipboard().copy_selection()` for a Copy item). The menu takes the
+    /// keyboard as `.menu` does; the compositor flips it to stay on screen.
+    fn context_menu(self, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled<Self> {
+        styled(self, Modifier::ContextMenu(Rc::new(items)))
+    }
+
+    /// Makes it draggable with the primary button: `f` is told the drag's start (the press),
+    /// each move while the button is held (the pointer stays with it outside its box and the
+    /// window), and its end (the release). Positions come from its top-left as it was at the
+    /// press, logical pixels. It takes the pointer as a clickable view does; its `cursor` stays
+    /// while it is dragged, `Grab` turning to `Grabbing`.
+    fn on_drag(self, f: impl FnMut(Drag) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnDrag(Rc::new(RefCell::new(f))))
+    }
+
+    /// Offers `f` the wheel (and touchpad scrolling) over it before any scroll area under the
+    /// pointer moves: with its modifiers and where the pointer is. True takes it: nothing
+    /// scrolls (Ctrl+wheel zooming an image). The nearest view's comes first.
+    fn on_wheel(self, f: impl FnMut(Wheel) -> bool + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnWheel(Rc::new(RefCell::new(f))))
     }
 
     /// While `open` holds, shows what `content` builds in a popup beside it: a raised card with
@@ -624,6 +795,20 @@ pub trait ViewExt: View + Sized {
     /// pasted as its text (spreadsheet cells come with a picture of them).
     fn on_paste_image(self, f: impl FnMut(&str, Vec<u8>) + 'static) -> Styled<Self> {
         styled(self, Modifier::OnPasteImage(Rc::new(RefCell::new(f))))
+    }
+
+    /// Takes files, links or text dragged onto it from another window (a file manager, a
+    /// browser): `f` gets what was dropped once it is read. A list of links (`text/uri-list`) is
+    /// taken first, as local paths and other links; else text. The innermost view under the drag
+    /// that takes drops gets it; a drop elsewhere is refused (the source shows that).
+    fn on_drop(self, f: impl FnMut(crate::ui::Dropped) + 'static) -> Styled<Self> {
+        styled(self, Modifier::OnDrop(Rc::new(RefCell::new(f))))
+    }
+
+    /// Sets `into` while a drag that a view's `.on_drop` would take is over it or over a view
+    /// inside it ("Drop to attach"); it clears when the drag leaves or is let go.
+    fn drop_hover(self, into: Signal<bool>) -> Styled<Self> {
+        styled(self, Modifier::DropHover(into))
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's

@@ -169,13 +169,15 @@ pub struct CodeBlock {
     spans: Option<Prop<Vec<Span>>>,
     tints: Prop<Vec<LineTint>>,
     wrap: bool,
+    size: Option<f32>,
+    bare: bool,
 }
 
 /// Code on `sunken`: a header with its language and a copy button (a check shows for 1.5 s after
 /// copying), then the code in monospace, selectable, scrolling sideways when wider than the
 /// block. Its last line break isn't a line.
 pub fn code_block(code: impl IntoProp<String>) -> CodeBlock {
-    CodeBlock { code: code.into_prop(), lang: Prop::Const(String::new()), spans: None, tints: Prop::Const(Vec::new()), wrap: false }
+    CodeBlock { code: code.into_prop(), lang: Prop::Const(String::new()), spans: None, tints: Prop::Const(Vec::new()), wrap: false, size: None, bare: false }
 }
 
 impl CodeBlock {
@@ -201,6 +203,22 @@ impl CodeBlock {
     /// Long lines wrap instead of scrolling sideways (a diff).
     pub fn wrap(mut self) -> CodeBlock {
         self.wrap = true;
+        self
+    }
+
+    /// Its code's font size, logical pixels (the theme's small size otherwise), on the type
+    /// scale's line height for it (a size off the scale: a line of 1.5 times it, on the 4 px
+    /// grid).
+    pub fn size(mut self, size: f32) -> CodeBlock {
+        self.size = Some(size);
+        self
+    }
+
+    /// The code alone: no header, copy button, frame or padding, only its monospace text,
+    /// selectable, with its spans and line tints, scrolling sideways unless wrapped (a tool's
+    /// detail, a diff, inside something that frames it).
+    pub fn bare(mut self) -> CodeBlock {
+        self.bare = true;
         self
     }
 }
@@ -258,12 +276,20 @@ impl View for CodeBlock {
             }
             None => Rc::new(move || vec![set(span(shown(code())))]),
         };
-        let tinted = Tinted { spans, tints: self.tints, size: theme.type_scale.small };
-        let body: AnyView = if self.wrap {
-            AnyView::new(column((tinted,)).padding(space::M))
-        } else {
-            AnyView::new(scroll(column((tinted,)).padding(space::M)).horizontal())
+        let size = match self.size {
+            Some(size) => crate::theme::TypeSize { size, line: theme.type_scale.line_for(size).unwrap_or_else(|| (size * 1.5 / 4.0).round() * 4.0) },
+            None => theme.type_scale.small,
         };
+        let tinted = Tinted { spans, tints: self.tints, size };
+        let pad = if self.bare { 0.0 } else { space::M };
+        let body: AnyView = if self.wrap {
+            AnyView::new(column((tinted,)).padding(pad))
+        } else {
+            AnyView::new(scroll(column((tinted,)).padding(pad)).horizontal())
+        };
+        if self.bare {
+            return body.build(cx);
+        }
         column((header, separator(), body)).background(theme.sunken).border(1.0, theme.border).radius(radius::MEDIUM).build(cx)
     }
 }

@@ -45,6 +45,33 @@ impl Instance {
         Instance { rect: rect_f(rect), color, uv: radii, params: [0.0, border, 0.0, 1.0], clip: UNCLIPPED }
     }
 
+    /// A picture: `rect` (device pixels, fractions allowed) shows the part `uv` (0 to 1) of the
+    /// texture in `slot`, its corners rounded by `radius`.
+    pub fn image(rect: [f32; 4], uv: [f32; 4], slot: u32, radius: f32) -> Instance {
+        Instance { rect, color: [1.0, 1.0, 1.0, 1.0], uv, params: [radius, slot as f32, 4.0, 0.0], clip: UNCLIPPED }
+    }
+
+    /// A rounded rectangle filled from `top` at its top to `bottom` at its bottom.
+    pub fn gradient(rect: Rect, top: [f32; 4], bottom: [f32; 4], radius: f32) -> Instance {
+        Instance { rect: rect_f(rect), color: top, uv: bottom, params: [radius, 0.0, 5.0, 0.0], clip: UNCLIPPED }
+    }
+
+    /// Its kind, as the shader reads it (0 rect, 1 glyph, 2 shadow, 3 segment, 4 image, 5
+    /// gradient).
+    fn kind(&self) -> u32 {
+        self.params[2].round() as u32
+    }
+
+    /// A gradient: its bottom colour is in `uv`, faded with it.
+    pub fn is_gradient(&self) -> bool {
+        self.kind() == 5
+    }
+
+    /// The texture a picture samples.
+    pub fn image_slot(&self) -> Option<u32> {
+        (self.kind() == 4).then(|| self.params[1] as u32)
+    }
+
     pub fn glyph(rect: Rect, uv: Rect, color: [f32; 4]) -> Instance {
         Instance { rect: rect_f(rect), color, uv: rect_f(uv), params: [0.0, 0.0, 1.0, 0.0], clip: UNCLIPPED }
     }
@@ -86,7 +113,7 @@ impl Instance {
         self.rect[2] += dx;
         self.rect[3] += dy;
         // A shadow's shape and a segment's ends are places too.
-        if self.params[2] > 1.5 {
+        if matches!(self.kind(), 2 | 3) {
             self.uv[0] += dx;
             self.uv[1] += dy;
             self.uv[2] += dx;
@@ -101,14 +128,21 @@ impl Instance {
         for v in &mut self.rect {
             *v *= k;
         }
-        if self.params[2] > 1.5 {
-            for v in &mut self.uv {
-                *v *= k;
+        match self.kind() {
+            2 | 3 => {
+                for v in &mut self.uv {
+                    *v *= k;
+                }
+                self.params[0] *= k;
+                self.params[1] *= k;
             }
-        }
-        if self.params[2] < 0.5 || self.params[2] > 1.5 {
-            self.params[0] *= k;
-            self.params[1] *= k;
+            0 => {
+                self.params[0] *= k;
+                self.params[1] *= k;
+            }
+            // A picture's and a gradient's radius; a picture's slot stays.
+            4 | 5 => self.params[0] *= k,
+            _ => {}
         }
         self
     }
@@ -144,6 +178,8 @@ pub struct FrameDraw<'a> {
     pub background: [f32; 4],
     /// What changed since the frame presented before, for the compositor; `None`: everything.
     pub present_damage: Option<&'a [Rect]>,
+    /// Pictures' textures to free and to make before drawing.
+    pub textures: &'a crate::images::TextureWork,
 }
 
 struct Buffer {
@@ -159,7 +195,23 @@ struct FrameRes {
     fence: vk::Fence,
     acquired: vk::Semaphore,
     instances: Option<Buffer>,
+    /// The pictures' pixels this frame uploaded: freed once it is done.
+    staging: Vec<Buffer>,
 }
+
+/// A picture's texture: its image with its smaller copies, and the descriptor set that samples
+/// it (with the glyph atlas, so glyphs draw in the same run).
+struct Texture {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    set: vk::DescriptorSet,
+}
+
+/// The largest side a picture's texture has: larger ones are halved until they fit.
+const MAX_TEXTURE: u32 = 8192;
+/// How many pictures can have a texture at once.
+const MAX_TEXTURES: u32 = 1024;
 
 /// What every surface shares.
 pub struct Gpu {
@@ -193,6 +245,11 @@ pub struct Gpu {
     upload_cmd: vk::CommandBuffer,
     upload_fence: vk::Fence,
     staging: Option<Buffer>,
+    /// The pictures' textures, by slot (`images::ImageCache` hands the slots out).
+    textures: std::cell::RefCell<Vec<Option<Texture>>>,
+    texture_pool: vk::DescriptorPool,
+    /// Trilinear, for pictures drawn at any size.
+    image_sampler: vk::Sampler,
 }
 
 /// One surface's swapchain.
@@ -300,6 +357,9 @@ impl Gpu {
                 upload_cmd,
                 upload_fence,
                 staging: None,
+                textures: std::cell::RefCell::new(Vec::new()),
+                texture_pool: vk::DescriptorPool::null(),
+                image_sampler: vk::Sampler::null(),
             };
             gpu.create_pipeline()?;
             gpu.create_atlas()?;
@@ -331,7 +391,7 @@ impl Gpu {
                 let cmd = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
                 let fence = self.device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
                 let acquired = self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-                frames.push(FrameRes { pool, cmd, fence, acquired, instances: None });
+                frames.push(FrameRes { pool, cmd, fence, acquired, instances: None, staging: Vec::new() });
             }
             Ok(Target {
                 surface,
@@ -424,6 +484,265 @@ impl Gpu {
         }
     }
 
+    /// Draws `batches` whole into an image of its own, `w`×`h`, on `background`, and reads it
+    /// back: its pixels as RGBA, rows top down (a screenshot). Waits for the GPU.
+    pub fn capture(&mut self, w: u32, h: u32, background: [f32; 4], batches: &[Batch], textures: &crate::images::TextureWork) -> Result<Vec<u8>> {
+        unsafe {
+            let device = self.device.clone();
+            let format = self.format;
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+            let image = device.create_image(&info, None)?;
+            let req = device.get_image_memory_requirements(image);
+            let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+            device.bind_image_memory(image, memory, 0)?;
+            let view = device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range()), None)?;
+            let total: usize = batches.iter().map(|b| b.instances.len()).sum();
+            let ibuf = self.host_buffer((total.max(1) * size_of::<Instance>()) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            let mut at = 0usize;
+            for b in batches {
+                std::ptr::copy_nonoverlapping(b.instances.as_ptr(), (ibuf.ptr as *mut Instance).add(at), b.instances.len());
+                at += b.instances.len();
+            }
+            let out = self.host_buffer(w as u64 * h as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+            // The upload's command buffer, once the last upload is done.
+            device.wait_for_fences(&[self.upload_fence], true, u64::MAX)?;
+            device.reset_fences(&[self.upload_fence])?;
+            let cmd = self.upload_cmd;
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            self.release_textures(&textures.released)?;
+            device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let mut staging = Vec::new();
+            self.record_uploads(cmd, &textures.uploads, &mut staging)?;
+            let barrier = |old, new, src_stage, src_access, dst_stage, dst_access| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .image(image)
+                    .subresource_range(color_range())
+            };
+            let to_draw = barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE);
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_draw)));
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: background } });
+            let extent = vk::Extent2D { width: w, height: h };
+            let whole = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
+            device.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(whole).layer_count(1).color_attachments(std::slice::from_ref(&attachment)));
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[self.set], &[]);
+            let push = [w as f32, h as f32, ATLAS_SIZE as f32, ATLAS_SIZE as f32];
+            device.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, std::slice::from_raw_parts(push.as_ptr().cast(), 16));
+            device.cmd_bind_vertex_buffers(cmd, 0, &[ibuf.buffer], &[0]);
+            let bounds = Rect::new(0, 0, w as i32, h as i32);
+            self.record_batches(cmd, batches, bounds, None);
+            device.cmd_end_rendering(cmd);
+            let to_copy = barrier(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE, vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ);
+            device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_copy)));
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, out.buffer, &[region]);
+            device.end_command_buffer(cmd)?;
+            let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            device.queue_submit2(self.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)], self.upload_fence)?;
+            device.wait_for_fences(&[self.upload_fence], true, u64::MAX)?;
+            let mut rgba = std::slice::from_raw_parts(out.ptr as *const u8, (w * h * 4) as usize).to_vec();
+            if format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB {
+                for p in rgba.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
+            }
+            self.free_buffer(out);
+            self.free_buffer(ibuf);
+            for b in staging {
+                self.free_buffer(b);
+            }
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+            Ok(rgba)
+        }
+    }
+
+    /// Frees the textures of `slots` (pictures no longer shown): the GPU first finishes what it
+    /// draws with them.
+    fn release_textures(&self, slots: &[u32]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            self.device.device_wait_idle()?;
+            let mut textures = self.textures.borrow_mut();
+            for &slot in slots {
+                if let Some(t) = textures.get_mut(slot as usize).and_then(Option::take) {
+                    self.device.free_descriptor_sets(self.texture_pool, &[t.set])?;
+                    self.device.destroy_image_view(t.view, None);
+                    self.device.destroy_image(t.image, None);
+                    self.device.free_memory(t.memory, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records into `cmd` the making of each texture `uploads` asks for: its pixels copied in,
+    /// its smaller copies made from them, all ready to sample by the drawing after. The staging
+    /// buffers go into `keep`, to free once `cmd` is done.
+    fn record_uploads(&self, cmd: vk::CommandBuffer, uploads: &[(u32, crate::images::ImageData)], keep: &mut Vec<Buffer>) -> Result<()> {
+        unsafe {
+            let d = &self.device;
+            for (slot, data) in uploads {
+                let (mut w, mut h) = data.size();
+                let mut halved: Option<Vec<u8>> = None;
+                while w.max(h) > MAX_TEXTURE {
+                    let (nw, nh, px) = crate::images::halve(w, h, halved.as_deref().unwrap_or(data.pixels()));
+                    (w, h, halved) = (nw, nh, Some(px));
+                }
+                let (w, h) = (w.max(1), h.max(1));
+                let pixels = halved.as_deref().unwrap_or(data.pixels());
+                let staging = self.host_buffer((w as u64 * h as u64 * 4).max(4), vk::BufferUsageFlags::TRANSFER_SRC)?;
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), staging.ptr as *mut u8, pixels.len().min((w * h * 4) as usize));
+                let levels = crate::images::mip_levels(w, h);
+                let format = vk::Format::R8G8B8A8_UNORM;
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                    .mip_levels(levels)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+                let image = d.create_image(&info, None)?;
+                let req = d.get_image_memory_requirements(image);
+                let ty = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+                let memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+                d.bind_image_memory(image, memory, 0)?;
+                let range = |base: u32, count: u32| vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: base, level_count: count, base_array_layer: 0, layer_count: 1 };
+                let barrier = |r: vk::ImageSubresourceRange, old, new, src_stage, src_access, dst_stage, dst_access| {
+                    vk::ImageMemoryBarrier2::default().src_stage_mask(src_stage).src_access_mask(src_access).dst_stage_mask(dst_stage).dst_access_mask(dst_access).old_layout(old).new_layout(new).image(image).subresource_range(r)
+                };
+                use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+                let b = barrier(range(0, levels), L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, S::NONE, A::NONE, S::COPY | S::BLIT, A::TRANSFER_WRITE);
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b)));
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                d.cmd_copy_buffer_to_image(cmd, staging.buffer, image, L::TRANSFER_DST_OPTIMAL, &[region]);
+                // Each smaller copy blitted from the one before.
+                let (mut lw, mut lh) = (w as i32, h as i32);
+                for level in 1..levels {
+                    let b = barrier(range(level - 1, 1), L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, S::COPY | S::BLIT, A::TRANSFER_WRITE, S::BLIT, A::TRANSFER_READ);
+                    d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b)));
+                    let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+                    let layers = |m: u32| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: m, base_array_layer: 0, layer_count: 1 };
+                    let blit = vk::ImageBlit::default()
+                        .src_subresource(layers(level - 1))
+                        .src_offsets([vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: lw, y: lh, z: 1 }])
+                        .dst_subresource(layers(level))
+                        .dst_offsets([vk::Offset3D { x: 0, y: 0, z: 0 }, vk::Offset3D { x: nw, y: nh, z: 1 }]);
+                    d.cmd_blit_image(cmd, image, L::TRANSFER_SRC_OPTIMAL, image, L::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+                    (lw, lh) = (nw, nh);
+                }
+                let mut to_read = vec![barrier(range(levels - 1, 1), L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, S::COPY | S::BLIT, A::TRANSFER_WRITE, S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ)];
+                if levels > 1 {
+                    to_read.push(barrier(range(0, levels - 1), L::TRANSFER_SRC_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, S::BLIT, A::TRANSFER_READ, S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ));
+                }
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_read));
+                let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range(0, levels)), None)?;
+                let layouts = [self.set_layout];
+                let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.texture_pool).set_layouts(&layouts))?[0];
+                let atlas = [vk::DescriptorImageInfo::default().image_view(self.atlas_view).image_layout(L::SHADER_READ_ONLY_OPTIMAL)];
+                let atlas_sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
+                let picture = [vk::DescriptorImageInfo::default().image_view(view).image_layout(L::SHADER_READ_ONLY_OPTIMAL)];
+                let picture_sampler = [vk::DescriptorImageInfo::default().sampler(self.image_sampler)];
+                let writes = [
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&atlas),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&atlas_sampler),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&picture),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&picture_sampler),
+                ];
+                d.update_descriptor_sets(&writes, &[]);
+                let mut textures = self.textures.borrow_mut();
+                if textures.len() <= *slot as usize {
+                    textures.resize_with(*slot as usize + 1, || None);
+                }
+                textures[*slot as usize] = Some(Texture { image, memory, view, set });
+                keep.push(staging);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the draws of `batches`' instances (from instance `first` in the bound buffer),
+    /// each batch under its scissor within `bounds`, binding a picture's texture where its
+    /// instances need it; `clear`, the clear colour to wipe each scissor with first.
+    unsafe fn record_batches(&self, cmd: vk::CommandBuffer, batches: &[Batch], bounds: Rect, clear: Option<vk::ClearValue>) {
+        unsafe {
+            let d = &self.device;
+            let textures = self.textures.borrow();
+            let mut bound: Option<u32> = None;
+            let mut first = 0u32;
+            for b in batches {
+                let s = b.scissor.intersect(&bounds);
+                let n = b.instances.len() as u32;
+                if !s.is_empty() {
+                    let rect = vk::Rect2D { offset: vk::Offset2D { x: s.x0, y: s.y0 }, extent: vk::Extent2D { width: s.width() as u32, height: s.height() as u32 } };
+                    if let Some(clear) = clear {
+                        let att = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: clear };
+                        d.cmd_clear_attachments(cmd, &[att], &[vk::ClearRect { rect, base_array_layer: 0, layer_count: 1 }]);
+                    }
+                    if n > 0 {
+                        d.cmd_set_scissor(cmd, 0, &[rect]);
+                        // Runs of instances that one descriptor set draws: a picture changes it.
+                        let mut start = 0usize;
+                        while start < b.instances.len() {
+                            let mut end = start;
+                            let mut want: Option<u32> = None;
+                            while end < b.instances.len() {
+                                if let Some(slot) = b.instances[end].image_slot() {
+                                    if want.is_some_and(|w| w != slot) {
+                                        break;
+                                    }
+                                    want = Some(slot);
+                                }
+                                end += 1;
+                            }
+                            if let Some(slot) = want
+                                && bound != Some(slot)
+                            {
+                                // A picture whose texture is missing draws with the atlas: no crash.
+                                let set = textures.get(slot as usize).and_then(Option::as_ref).map_or(self.set, |t| t.set);
+                                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[set], &[]);
+                                bound = Some(slot);
+                            }
+                            d.cmd_draw(cmd, 4, (end - start) as u32, 0, first + start as u32);
+                            start = end;
+                        }
+                    }
+                }
+                first += n;
+            }
+        }
+    }
+
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.mem_props.memory_type_count)
             .find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(flags))
@@ -471,9 +790,12 @@ impl Gpu {
             )?;
             let image_info = [vk::DescriptorImageInfo::default().image_view(self.atlas_view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sampler_info = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
+            let image_sampler_info = [vk::DescriptorImageInfo::default().sampler(self.image_sampler)];
             let writes = [
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image_info),
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler_info),
+                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image_info),
+                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&image_sampler_info),
             ];
             self.device.update_descriptor_sets(&writes, &[]);
             Ok(())
@@ -485,16 +807,31 @@ impl Gpu {
             let d = &self.device;
             // Glyph quads sit on whole pixels, so their texels map one to one: nearest is exact.
             self.sampler = d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR), None)?;
-            let bindings = [
-                vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            ];
+            self.image_sampler = d.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .max_lod(vk::LOD_CLAMP_NONE),
+                None,
+            )?;
+            let binding = |i: u32, ty: vk::DescriptorType| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT);
+            // The glyph atlas and its sampler; a picture and its sampler (the atlas again where
+            // no picture is drawn).
+            let bindings = [binding(0, vk::DescriptorType::SAMPLED_IMAGE), binding(1, vk::DescriptorType::SAMPLER), binding(2, vk::DescriptorType::SAMPLED_IMAGE), binding(3, vk::DescriptorType::SAMPLER)];
             self.set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)?;
             let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 2 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 2 },
             ];
             self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)?;
+            let texture_sizes = [
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 2 * MAX_TEXTURES },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 2 * MAX_TEXTURES },
+            ];
+            self.texture_pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(MAX_TEXTURES).pool_sizes(&texture_sizes), None)?;
             let layouts = [self.set_layout];
             self.set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&layouts))?[0];
             let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX, offset: 0, size: 16 }];
@@ -552,6 +889,13 @@ impl Drop for Gpu {
             if let Some(b) = self.staging.take() {
                 self.free_buffer(b);
             }
+            for t in self.textures.get_mut().drain(..).flatten() {
+                self.device.destroy_image_view(t.view, None);
+                self.device.destroy_image(t.image, None);
+                self.device.free_memory(t.memory, None);
+            }
+            self.device.destroy_descriptor_pool(self.texture_pool, None);
+            self.device.destroy_sampler(self.image_sampler, None);
             self.device.destroy_fence(self.upload_fence, None);
             self.device.destroy_command_pool(self.upload_pool, None);
             self.device.destroy_pipeline(self.pipeline, None);
@@ -671,7 +1015,14 @@ impl Target {
             device.reset_fences(&[self.frames[fi].fence])?;
             device.reset_command_pool(self.frames[fi].pool, vk::CommandPoolResetFlags::empty())?;
             let cmd = self.frames[fi].cmd;
+            for b in std::mem::take(&mut self.frames[fi].staging) {
+                gpu.free_buffer(b);
+            }
+            gpu.release_textures(&draw.textures.released)?;
             device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let mut staging = Vec::new();
+            gpu.record_uploads(cmd, &draw.textures.uploads, &mut staging)?;
+            self.frames[fi].staging = staging;
 
             // The instances, all batches one after the other.
             let total: usize = draw.batches.iter().map(|b| b.instances.len()).sum();
@@ -720,23 +1071,7 @@ impl Target {
             device.cmd_bind_vertex_buffers(cmd, 0, &[ibuf.buffer], &[0]);
 
             let bounds = Rect::new(0, 0, self.extent.width as i32, self.extent.height as i32);
-            let mut first = 0u32;
-            for b in draw.batches {
-                let s = b.scissor.intersect(&bounds);
-                let n = b.instances.len() as u32;
-                if !s.is_empty() {
-                    let rect = vk::Rect2D { offset: vk::Offset2D { x: s.x0, y: s.y0 }, extent: vk::Extent2D { width: s.width() as u32, height: s.height() as u32 } };
-                    if !draw.full {
-                        let att = vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: clear };
-                        device.cmd_clear_attachments(cmd, &[att], &[vk::ClearRect { rect, base_array_layer: 0, layer_count: 1 }]);
-                    }
-                    if n > 0 {
-                        device.cmd_set_scissor(cmd, 0, &[rect]);
-                        device.cmd_draw(cmd, 4, n, 0, first);
-                    }
-                }
-                first += n;
-            }
+            gpu.record_batches(cmd, draw.batches, bounds, (!draw.full).then_some(clear));
             device.cmd_end_rendering(cmd);
 
             let to_present = vk::ImageMemoryBarrier2::default()
@@ -789,6 +1124,9 @@ impl Target {
             let _ = gpu.device.device_wait_idle();
             for f in std::mem::take(&mut self.frames) {
                 if let Some(b) = f.instances {
+                    gpu.free_buffer(b);
+                }
+                for b in f.staging {
                     gpu.free_buffer(b);
                 }
                 gpu.device.destroy_fence(f.fence, None);

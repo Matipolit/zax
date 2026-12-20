@@ -13,12 +13,12 @@ use crate::text::{Span, SpanStyle, TextStyle};
 use crate::theme::{Theme, TypeSize};
 use crate::reactive::{self, Scope, Signal};
 use crate::motion;
+use crate::images::{Fit, ImageData};
 use crate::ui::{Align, Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId, PopupSpec, Side, Stroke};
 use crate::theme::radius;
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
 const SPIN_STEP: Duration = Duration::from_nanos(1_000_000_000 / 12);
-const BLINK: Duration = Duration::from_millis(500);
 
 // Rows and columns.
 
@@ -57,6 +57,7 @@ pub struct Scroll<V> {
     axes: Axes,
     follow_end: bool,
     control: Option<ScrollControl>,
+    tracked: bool,
 }
 
 /// Drives a scroll area from outside, and says where it is: made with `ScrollControl::new()`,
@@ -67,12 +68,14 @@ pub struct ScrollControl {
     near_end: Signal<bool>,
     /// Where to show from, asked before the area was built.
     pending_y: Rc<std::cell::Cell<Option<f32>>>,
+    /// A row to bring into view, asked before the area was built.
+    pending_row: Rc<std::cell::Cell<Option<(usize, f32)>>>,
 }
 
 impl ScrollControl {
     /// One for a scroll area not built yet; its signal is owned by the current scope.
     pub fn new() -> ScrollControl {
-        ScrollControl { area: Rc::default(), near_end: reactive::signal(true), pending_y: Rc::default() }
+        ScrollControl { area: Rc::default(), near_end: reactive::signal(true), pending_y: Rc::default(), pending_row: Rc::default() }
     }
 
     fn with(&self, f: impl FnOnce(&mut crate::ui::Ui, NodeId) -> bool) -> bool {
@@ -104,6 +107,23 @@ impl ScrollControl {
         }
         self.with(|ui, id| ui.scroll_to_y(id, y))
     }
+
+    /// Brings row `i` of the list it shows (the first `for_rows` or list inside it) into view,
+    /// `align` saying where: 0 its top at the top of what shows, 0.5 centred, 1 its bottom at the
+    /// bottom. It lands there exactly, even when the rows between had only estimated heights.
+    /// Asked before the area is built, it goes there once it is.
+    pub fn to_row(&self, i: usize, align: f32) -> bool {
+        if self.area.borrow().is_none() {
+            self.pending_row.set(Some((i, align)));
+            return false;
+        }
+        self.with(|ui, id| ui.list_row_in(id, i).is_some_and(|row| ui.scroll_to_view(id, row, align)))
+    }
+
+    /// Brings `view` (a node inside the area) into view, `align` as for `to_row`.
+    pub fn to_view(&self, view: NodeId, align: f32) -> bool {
+        self.with(|ui, id| ui.scroll_to_view(id, view, align))
+    }
 }
 
 impl Default for ScrollControl {
@@ -117,7 +137,7 @@ impl Default for ScrollControl {
 /// and has nothing to scroll. Scrolling moves the content without laying anything out again, and
 /// damages only this box. Scroll areas nest: see `ui::scrolling` for which one a gesture moves.
 pub fn scroll<V: View>(content: V) -> Scroll<V> {
-    Scroll { content, axes: Axes::VERTICAL, follow_end: false, control: None }
+    Scroll { content, axes: Axes::VERTICAL, follow_end: false, control: None, tracked: false }
 }
 
 impl<V> Scroll<V> {
@@ -140,6 +160,13 @@ impl<V> Scroll<V> {
         self
     }
 
+    /// Its scrollbars always 8 px wide over a faint track, the thumb as short as a twentieth of
+    /// it (a long chat or file, where the bar says where you are), instead of thin until hovered.
+    pub fn tracked(mut self) -> Scroll<V> {
+        self.tracked = true;
+        self
+    }
+
     /// Lets `control` drive it and say where it is.
     pub fn control(mut self, control: ScrollControl) -> Scroll<V> {
         self.control = Some(control);
@@ -156,11 +183,20 @@ impl<V: View> View for Scroll<V> {
         if self.follow_end {
             cx.ui.borrow_mut().set_follow_end(id, true);
         }
+        if self.tracked {
+            cx.ui.borrow_mut().set_scroll_tracked(id, true);
+        }
         if let Some(control) = self.control {
             *control.area.borrow_mut() = Some((id, Rc::downgrade(&cx.ui)));
             cx.ui.borrow_mut().set_near_end_signal(id, control.near_end);
             if let Some(y) = control.pending_y.take() {
                 cx.ui.borrow_mut().scroll_to_y(id, y);
+            }
+            if let Some((i, align)) = control.pending_row.take() {
+                let mut ui = cx.ui.borrow_mut();
+                if let Some(row) = ui.list_row_in(id, i) {
+                    ui.scroll_to_view(id, row, align);
+                }
             }
         }
         id
@@ -176,11 +212,12 @@ pub struct Text {
     dim: bool,
     selectable: bool,
     elide: bool,
+    elide_middle: bool,
 }
 
 /// Text: a string, or a signal or closure that gives one.
 pub fn text(content: impl IntoProp<String>) -> Text {
-    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false, elide: false }
+    Text { content: content.into_prop(), size: None, color: None, dim: false, selectable: false, elide: false, elide_middle: false }
 }
 
 impl Text {
@@ -199,6 +236,14 @@ impl Text {
     /// what is beside it. Not with `.selectable()`.
     pub fn elide(mut self) -> Text {
         self.elide = true;
+        self
+    }
+
+    /// As `elide`, but cut in the middle: it keeps its start and its end, and a path keeps its
+    /// whole file name while that fits (`~/src/…/widgets.rs`).
+    pub fn elide_middle(mut self) -> Text {
+        self.elide = true;
+        self.elide_middle = true;
         self
     }
 
@@ -244,6 +289,7 @@ impl View for Text {
         }
         if self.elide {
             cx.ui.borrow_mut().set_elide(id, true);
+            cx.ui.borrow_mut().set_elide_middle(id, self.elide_middle);
         } else if self.selectable {
             make_selectable(cx, id);
         }
@@ -260,13 +306,14 @@ pub struct Rich {
     on_link: Option<LinkHandler>,
     selectable: bool,
     elide: bool,
+    elide_middle: bool,
 }
 
 /// Text made of spans, each with its own weight, style, size, colour, code background or link:
 /// `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`. A link shows in
 /// the theme's link colour, underlines while hovered, and hands its target to `.on_link`.
 pub fn rich(spans: impl IntoProp<Vec<Span>>) -> Rich {
-    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false, elide: false }
+    Rich { spans: spans.into_prop(), size: None, color: None, on_link: None, selectable: false, elide: false, elide_middle: false }
 }
 
 impl Rich {
@@ -290,6 +337,13 @@ impl Rich {
     /// One line, cut short with an ellipsis when its box is narrower (see `Text::elide`).
     pub fn elide(mut self) -> Rich {
         self.elide = true;
+        self
+    }
+
+    /// One line, cut in the middle when its box is narrower (see `Text::elide_middle`).
+    pub fn elide_middle(mut self) -> Rich {
+        self.elide = true;
+        self.elide_middle = true;
         self
     }
 
@@ -333,6 +387,7 @@ impl View for Rich {
         }
         if self.elide {
             cx.ui.borrow_mut().set_elide(id, true);
+            cx.ui.borrow_mut().set_elide_middle(id, self.elide_middle);
         } else if self.selectable {
             make_selectable(cx, id);
         }
@@ -341,6 +396,42 @@ impl View for Rich {
 }
 
 // Icons.
+
+/// A picture (`image`): its pixels and how it fills its box.
+pub struct ImageView {
+    data: Prop<ImageData>,
+    fit: Prop<Fit>,
+}
+
+/// A picture of the pixels `data` gives (a value, a signal or a closure): as large as its pixels
+/// (a device pixel each), shrunk to the width it is given and to its `max_width` and
+/// `max_height`, keeping its shape, unless given a size. Its corners follow its `radius`. A new
+/// picture repaints it, or lays it out again if its size differs.
+pub fn image(data: impl IntoProp<ImageData>) -> ImageView {
+    ImageView { data: data.into_prop(), fit: Prop::Const(Fit::Contain) }
+}
+
+impl ImageView {
+    /// How it fills its box (`Fit::Contain` unless told): a viewer's `Fit::Zoom` changing with
+    /// its zoom and centre repaints its box and nothing else.
+    pub fn fit(mut self, fit: impl IntoProp<Fit>) -> ImageView {
+        self.fit = fit.into_prop();
+        self
+    }
+}
+
+impl View for ImageView {
+    fn build(self, cx: &mut Cx) -> NodeId {
+        let id = cx.ui.borrow_mut().new_image(self.data.get_untracked());
+        let ui = cx.ui.clone();
+        if let Prop::Dyn(_) = &self.data {
+            self.data.bind(move |d| ui.borrow_mut().set_image(id, d));
+        }
+        let ui = cx.ui.clone();
+        self.fit.bind(move |f| ui.borrow_mut().set_fit(id, f));
+        id
+    }
+}
 
 pub struct IconView {
     icon: crate::icons::Glyph,
@@ -465,16 +556,26 @@ impl View for Strokes {
     }
 }
 
-/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing. 22 px
+/// Eight dots turning, 12 steps a second, while it's shown; hidden, it costs nothing. Every
+/// spinner steps on one clock (`reactive::interval_aligned`): several show the same step and
+/// wake the loop together. With reduced motion (`Theme::reduced_motion`) it stands still. 22 px
 /// unless given a `.size(w, h)`.
 pub fn spinner() -> Spinner {
     Spinner
+}
+
+/// The shared clock's spinner step at `now`.
+fn spin_step(now: std::time::Instant) -> u32 {
+    (now.saturating_duration_since(reactive::clock_epoch()).as_nanos() / SPIN_STEP.as_nanos()) as u32
 }
 
 impl View for Spinner {
     fn build(self, cx: &mut Cx) -> NodeId {
         let style = Style { size: taffy::Size { width: Dimension::length(22.0), height: Dimension::length(22.0) }, ..Style::default() };
         let id = cx.ui.borrow_mut().new_spinner(cx.theme.accent, style);
+        if cx.theme.reduced_motion || motion::reduced() {
+            return id;
+        }
         let shown = cx.ui.borrow_mut().shown_signal(id);
         let ui = cx.ui.clone();
         // The timer lives in the effect's run: when the spinner is hidden, the rerun stops it.
@@ -482,11 +583,11 @@ impl View for Spinner {
             if !shown.get() {
                 return;
             }
-            let start = reactive::now();
+            // Shown, it takes the step the others show now.
+            ui.borrow_mut().set_spinner_step(id, spin_step(reactive::now()));
             let ui = ui.clone();
-            reactive::interval(SPIN_STEP, move || {
-                let step = ((reactive::now() - start).as_nanos() / SPIN_STEP.as_nanos()) as u32;
-                ui.borrow_mut().set_spinner_step(id, step);
+            reactive::interval_aligned(SPIN_STEP, move || {
+                ui.borrow_mut().set_spinner_step(id, spin_step(reactive::now()));
             });
         });
         id
@@ -653,7 +754,7 @@ impl Editor {
             let holder = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
             (id, holder)
         };
-        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false, elide: false }.build(cx);
+        let placeholder = Text { content: self.placeholder, size: Some(size.size), color: None, dim: true, selectable: false, elide: false, elide_middle: false }.build(cx);
         {
             let mut ui = cx.ui.borrow_mut();
             ui.update_style(placeholder, |s| {
@@ -678,19 +779,30 @@ impl Editor {
             ui.set_edit_activity(id, activity);
         }
         // The blink lives in the effect's run: losing the focus or the keyboard stops it, and
-        // each edit or move starts it again from shown.
+        // each edit or move starts it again from shown. After `caret_rest` without either, it
+        // stays lit (and wakes nothing), as Qt's does.
         let active = cx.window_active();
+        let (blink, rest) = (theme.caret_blink, theme.caret_rest);
+        let resting = reactive::signal(false);
+        reactive::effect(move || {
+            activity.get();
+            let on = focus.get() && active.get();
+            reactive::untrack(|| resting.set(false));
+            if on && !rest.is_zero() && !blink.is_zero() {
+                reactive::timeout(rest, move || resting.set(true));
+            }
+        });
         let ui = cx.ui.clone();
         reactive::effect(move || {
             activity.get();
             let on = focus.get() && active.get();
             ui.borrow_mut().set_caret_on(id, on);
-            if !on {
+            if !on || blink.is_zero() || resting.get() {
                 return;
             }
             let ui = ui.clone();
             let mut shown = true;
-            reactive::interval(BLINK, move || {
+            reactive::interval(blink, move || {
                 shown = !shown;
                 ui.borrow_mut().set_caret_on(id, shown);
             });
@@ -712,11 +824,19 @@ pub struct Popup {
     input: bool,
     radius: Option<f32>,
     at: Option<Signal<usize>>,
+    point: Option<Signal<(f32, f32)>>,
 }
 
 impl Popup {
     fn on(side: Side) -> Popup {
-        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None, at: None }
+        Popup { side, align: Align::Start, gap: 4.0, grab: false, input: true, radius: None, at: None, point: None }
+    }
+
+    /// At a point of its view (logical, from its top-left, as a `Click` gives it): its card's
+    /// corner there, opening down and right, or flipped up or left by the compositor where that
+    /// wouldn't fit on screen. A right-click's menu.
+    pub fn at(point: Signal<(f32, f32)>) -> Popup {
+        Popup { gap: 0.0, point: Some(point), ..Popup::on(Side::Below) }
     }
 
     pub fn below() -> Popup {
@@ -846,8 +966,9 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
         let root = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
         ui.set_children(root, &[card]);
         ui.set_opacity(root, 0.0);
-        ui.open_popup(root, anchor, PopupSpec { side: spec.side, align: spec.align, gap: spec.gap, grab: spec.grab, input: spec.input, margin }, Some(open));
+        ui.open_popup(root, anchor, PopupSpec { side: spec.side, align: spec.align, gap: spec.gap, grab: spec.grab, input: spec.input, margin, point: spec.point.is_some() }, Some(open));
         ui.set_popup_at(root, spec.at);
+        ui.set_popup_point(root, spec.point);
         (root, card)
     };
     let shown = reactive::signal(false);

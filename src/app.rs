@@ -23,14 +23,13 @@ use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
 use crate::keys::{Key, KeyEvent, KeyHandler, Mods};
-use crate::ui::{CursorShape, NodeId, Ui};
+use crate::ui::{CursorShape, MouseButton, NodeId, Ui, Wheel};
 use crate::theme::Theme;
 use crate::view::{Cx, View};
 use crate::wayland::{Input, LayerPlacement, LayerSurface, PopupEvent, PopupSurface, Window};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const BTN_LEFT: u32 = 0x110;
 const OVERLAY_TIME: Duration = Duration::from_millis(250);
 
 pub struct Options {
@@ -60,6 +59,8 @@ pub struct Driver {
     last_press: Option<(Instant, (f32, f32), u8)>,
     /// The type scale's sizes and line heights, for the design lint.
     type_sizes: Vec<(f32, f32)>,
+    /// How far a wheel notch scrolls, logical pixels (the theme's).
+    wheel_step: f32,
 }
 
 /// Presses this close in time make a double (or triple) click.
@@ -82,11 +83,14 @@ impl Driver {
     /// `new`, not generic: compiled once, not in every app.
     fn new_erased(scale: f32, size: (u32, u32), theme: Theme, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Driver {
         let ts = theme.type_scale;
+        let wheel_step = theme.wheel_step;
         let type_sizes = [ts.caption, ts.small, ts.body, ts.title, ts.heading].iter().map(|t| (t.size, t.line)).collect();
         let ui = Rc::new(RefCell::new(Ui::new(scale, size)));
+        crate::motion::set_reduced(theme.reduced_motion);
         {
             let mut ui = ui.borrow_mut();
             ui.background = theme.canvas;
+            ui.focus_ring = theme.focus_ring;
             let thumb = |a: f32| [theme.text[0], theme.text[1], theme.text[2], a];
             ui.thumb_colors = (thumb(0.28), thumb(0.5));
         }
@@ -96,10 +100,12 @@ impl Driver {
             // Until told otherwise, the window has the keyboard.
             ui.borrow_mut().set_window_active_signal(reactive::signal(true));
             ui.borrow_mut().set_window_shown_signal(reactive::signal(true));
+            ui.borrow_mut().set_window_modes_signals(reactive::signal(false), reactive::signal(false));
+            ui.borrow_mut().set_text_focus_signal(reactive::signal(false));
             let root = build(&mut cx);
             ui.borrow_mut().set_root(root);
         });
-        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None, type_sizes };
+        let mut driver = Driver { ui, scope, pointer: (0.0, 0.0), repeat: None, repeat_rate: (25, Duration::from_millis(600)), last_press: None, type_sizes, wheel_step };
         driver.update();
         driver.ui.borrow_mut().damage_all();
         driver
@@ -108,6 +114,17 @@ impl Driver {
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
         self.ui.borrow_mut().pointer_move(x, y);
+        self.run_calls();
+    }
+
+    /// Runs the handlers the input queued (a drag's, another button's), each in its scope.
+    fn run_calls(&mut self) {
+        let calls = self.ui.borrow_mut().take_calls();
+        for (scope, call) in calls {
+            if scope.is_alive() {
+                scope.run(call);
+            }
+        }
     }
 
     /// The pointer is in a popup's surface (`None`: the window's); positions stay the window's.
@@ -138,17 +155,95 @@ impl Driver {
         };
         self.last_press = Some((now, (x, y), clicks));
         self.ui.borrow_mut().press_n(x, y, clicks);
+        self.run_calls();
     }
 
     /// A release; a click runs its handler, in the scope that made it.
     pub fn release(&mut self) {
         let (x, y) = self.pointer;
+        let dragged = self.ui.borrow().dragging();
         let click = self.ui.borrow_mut().release(x, y);
+        if dragged {
+            // The drag had the pointer: what is under it now is hovered again.
+            self.ui.borrow_mut().pointer_move(x, y);
+        }
+        self.run_calls();
         if let Some((handler, scope)) = click
             && scope.is_alive()
         {
             scope.run(|| (handler.borrow_mut())());
         }
+    }
+
+    /// A middle press where the pointer is: on a field, the primary selection is pasted at that
+    /// point (`wants_primary_paste`, then `paste`). Returns whether it was on one.
+    pub fn middle_press(&mut self) -> bool {
+        let (x, y) = self.pointer;
+        self.ui.borrow_mut().middle_press(x, y)
+    }
+
+    /// A drag from another window came over this one at `x`, `y`, holding `kind` (`None`: nothing
+    /// a view takes). Returns whether a view there takes it.
+    pub fn drag_enter(&mut self, x: f32, y: f32, kind: Option<crate::ui::DropKind>) -> bool {
+        self.ui.borrow_mut().drag_enter(x, y, kind)
+    }
+
+    /// The drag moved to `x`, `y`: whether a view there takes it.
+    pub fn drag_motion(&mut self, x: f32, y: f32) -> bool {
+        self.ui.borrow_mut().drop_drag_move(x, y)
+    }
+
+    pub fn drag_leave(&mut self) {
+        self.ui.borrow_mut().drag_leave();
+    }
+
+    /// The drag was let go: whether a view takes it. What it held, once read, goes to `dropped`.
+    pub fn drag_drop(&mut self) -> bool {
+        self.ui.borrow_mut().drag_drop()
+    }
+
+    /// What the last drop held, to the view it was let go on.
+    pub fn dropped(&mut self, d: crate::ui::Dropped) {
+        let target = self.ui.borrow_mut().take_drop_handler();
+        if let Some((handler, scope)) = target {
+            scope.run(|| (handler.borrow_mut())(d));
+        }
+    }
+
+    /// A button pressed: the primary as `press`; the others to the views that take them
+    /// (`on_secondary_click`, `context_menu`, `on_middle_click`).
+    pub fn press_button(&mut self, button: MouseButton) {
+        if button == MouseButton::Primary {
+            return self.press();
+        }
+        let (x, y) = self.pointer;
+        self.ui.borrow_mut().press_other(x, y, button);
+        self.run_calls();
+    }
+
+    /// A button released: the primary as `release`; another clicks what it was pressed on, if
+    /// still over it.
+    pub fn release_button(&mut self, button: MouseButton) {
+        if button == MouseButton::Primary {
+            return self.release();
+        }
+        let (x, y) = self.pointer;
+        self.ui.borrow_mut().release_other(x, y, button);
+        self.run_calls();
+    }
+
+    /// Offers the wheel to the views under the pointer that take it (`ViewExt::on_wheel`),
+    /// nearest first: whether one took it.
+    fn offer_wheel(&mut self, dx: f32, dy: f32, notches: (f32, f32), touchpad: bool) -> bool {
+        let (x, y) = self.pointer;
+        let (hooks, mods) = {
+            let ui = self.ui.borrow();
+            (ui.wheel_hooks(x, y), ui.mods())
+        };
+        hooks.into_iter().any(|(handler, scope, (ox, oy))| {
+            let wheel = Wheel { dx, dy, notches, touchpad, x: x - ox, y: y - oy, mods };
+            scope.is_alive() && scope.run(|| (handler.borrow_mut())(wheel))
+        })
     }
 
     /// Scrolls the scroll area under the pointer by `dy` logical pixels, at once.
@@ -158,6 +253,9 @@ impl Driver {
 
     /// Scrolls the scroll areas under the pointer by `dx`, `dy`, at once.
     pub fn scroll_jump(&mut self, dx: f32, dy: f32) -> bool {
+        if self.offer_wheel(dx, dy, (0.0, 0.0), false) {
+            return true;
+        }
         let (x, y) = self.pointer;
         self.ui.borrow_mut().scroll_at(x, y, dx, dy)
     }
@@ -169,6 +267,9 @@ impl Driver {
 
     /// Touchpad fingers push the content under the pointer by `dx`, `dy` at `time` (ms).
     pub fn scroll_finger_xy(&mut self, dx: f32, dy: f32, time: u32) {
+        if self.offer_wheel(dx, dy, (0.0, 0.0), true) {
+            return;
+        }
         let (x, y) = self.pointer;
         self.ui.borrow_mut().scroll_finger(x, y, dx, dy, time);
     }
@@ -183,10 +284,34 @@ impl Driver {
         self.scroll_wheel_xy(0.0, dy, now)
     }
 
-    /// A wheel's `dx`, `dy` (a tilting wheel scrolls sideways): a glide.
+    /// A wheel's `dx`, `dy` logical pixels (a tilting wheel scrolls sideways), as notches of the
+    /// theme's `wheel_step`: see `wheel`.
     pub fn scroll_wheel_xy(&mut self, dx: f32, dy: f32, now: Instant) -> bool {
+        let step = self.wheel_step;
+        self.wheel_px(dx, dy, (dx / step, dy / step), now)
+    }
+
+    /// A wheel turned by `nx`, `ny` notches (fractions from a high-resolution wheel), each the
+    /// theme's `wheel_step`. Offered first to the views under the pointer that take the wheel;
+    /// else a scroll area glides. Alt swaps the axes (the wheel scrolls sideways); Ctrl or
+    /// Shift scroll a page a notch.
+    pub fn wheel(&mut self, nx: f32, ny: f32, now: Instant) -> bool {
+        let step = self.wheel_step;
+        self.wheel_px(nx * step, ny * step, (nx, ny), now)
+    }
+
+    fn wheel_px(&mut self, dx: f32, dy: f32, notches: (f32, f32), now: Instant) -> bool {
+        if self.offer_wheel(dx, dy, notches, false) {
+            return true;
+        }
         let (x, y) = self.pointer;
-        self.ui.borrow_mut().scroll_wheel(x, y, dx, dy, now)
+        let mods = self.ui.borrow().mods();
+        let ((dx, dy), (nx, ny)) = if mods.alt { ((dy, dx), (notches.1, notches.0)) } else { ((dx, dy), notches) };
+        if mods.ctrl || mods.shift {
+            self.ui.borrow_mut().scroll_wheel_pages(x, y, nx, ny, now)
+        } else {
+            self.ui.borrow_mut().scroll_wheel(x, y, dx, dy, now)
+        }
     }
 
     /// Fingers touch the touchpad: what coasts stops.
@@ -252,15 +377,32 @@ impl Driver {
         if ev.is(Key::Escape, Mods::NONE) && self.ui.borrow_mut().dismiss_grabbing_popup() {
             return true;
         }
-        let (own, up, window) = self.ui.borrow_mut().key_route();
         let run = |list: &[(KeyHandler, Scope)]| list.iter().any(|(h, s)| s.is_alive() && s.run(|| (h.borrow_mut())(ev)));
+        // Its keys, and nothing else's: the focus stays where it was meanwhile.
+        let grab = self.ui.borrow().grab_keys();
+        if let Some(menu) = grab {
+            return run(&menu);
+        }
+        let (own, up, window) = self.ui.borrow_mut().key_route();
         if run(&own) {
             return true;
         }
         // The focused text's own keys (selecting, editing) come after its handlers, which may
         // take a key first (Enter to send).
         let edited = self.ui.borrow_mut().edit_key(ev);
-        edited || run(&up) || run(&window)
+        if edited {
+            return true;
+        }
+        // Tab moves the focus; Space or Enter clicks the button (or row) Tab came to.
+        if self.ui.borrow_mut().tab_key(ev) {
+            return true;
+        }
+        let click = self.ui.borrow().focus_activation(ev);
+        if let Some((h, s)) = click {
+            s.run(|| (h.borrow_mut())());
+            return true;
+        }
+        run(&up) || run(&window)
     }
 
     /// A key pressed (`code`: the keyboard's, to match its release): sent, and if it `repeats`,
@@ -322,6 +464,17 @@ impl Driver {
         self.ui.borrow_mut().paste(text);
     }
 
+    /// Text selected since the last call, for the primary selection.
+    pub fn take_primary(&mut self) -> Option<String> {
+        self.ui.borrow_mut().take_primary()
+    }
+
+    /// Whether a paste of the primary selection was asked for since the last call: its text then
+    /// goes to `paste`.
+    pub fn wants_primary_paste(&mut self) -> bool {
+        self.ui.borrow_mut().take_primary_paste_request()
+    }
+
     /// Whether what has the focus takes an image pasted (`ViewExt::on_paste_image`): then an
     /// image on the clipboard is asked for before its text.
     pub fn paste_takes_images(&self) -> bool {
@@ -369,6 +522,25 @@ impl Driver {
     /// What the app asked of the window since the last call.
     pub fn take_window_requests(&mut self) -> Vec<crate::ui::WindowRequest> {
         self.ui.borrow_mut().take_window_requests()
+    }
+
+    /// The oldest screenshot asked for was written (or not): its asker is told.
+    pub fn screenshot_taken(&mut self, result: std::io::Result<()>) {
+        let done = self.ui.borrow_mut().take_shot_done();
+        if let Some((f, scope)) = done
+            && scope.is_alive()
+        {
+            scope.run(|| f(result));
+        }
+    }
+
+    /// The compositor says whether the window is full screen, and maximized.
+    pub fn window_modes(&mut self, fullscreen: bool, maximized: bool) {
+        let modes = self.ui.borrow().window_modes();
+        if let Some((f, m)) = modes {
+            f.set(fullscreen);
+            m.set(maximized);
+        }
     }
 
     pub fn resize(&mut self, scale: f32, size: (u32, u32)) {
@@ -441,7 +613,7 @@ impl Painted {
 
     /// Draws a frame whose damage is `damage` (plus what the image acquired lacks), with the
     /// primitives `batches` gives for a region, and presents it with that damage.
-    fn frame(&mut self, gpu: &Gpu, damage: &Region, force_full: bool, background: [f32; 4], batches: impl Fn(&Region) -> Vec<Batch>) -> Result<Drawn> {
+    fn frame(&mut self, gpu: &Gpu, damage: &Region, force_full: bool, background: [f32; 4], batches: impl Fn(&Region) -> Vec<Batch>, textures: impl FnOnce() -> crate::images::TextureWork) -> Result<Drawn> {
         let image = loop {
             match self.target.acquire(gpu)? {
                 Some(i) => break i,
@@ -460,7 +632,9 @@ impl Painted {
         let full = repaint.is_none();
         let painted = repaint.unwrap_or_else(|| Region::from_rect(whole));
         let batches = batches(&painted);
-        let presented = self.target.draw(gpu, &FrameDraw { image, full, batches: &batches, background, present_damage: Some(damage.rects()) })?;
+        // Painting gave the pictures it drew textures: made (and the unused freed) first.
+        let textures = textures();
+        let presented = self.target.draw(gpu, &FrameDraw { image, full, batches: &batches, background, present_damage: Some(damage.rects()), textures: &textures })?;
         if !presented {
             let e = self.target.extent;
             self.resize(gpu, (e.width, e.height))?;
@@ -591,12 +765,24 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     driver.pointer_move(x + o.0, y + o.1);
                 }
                 Input::Leave => driver.pointer_leave(),
-                Input::Press(BTN_LEFT) => driver.press(),
-                Input::Release(BTN_LEFT) => driver.release(),
+                Input::Press(code) => {
+                    // A middle press on a field pastes the primary selection there; elsewhere it
+                    // goes to the views that take the middle button.
+                    match MouseButton::from_code(code) {
+                        Some(MouseButton::Middle) if driver.middle_press() => {}
+                        Some(b) => driver.press_button(b),
+                        None => {}
+                    }
+                }
+                Input::Release(code) => {
+                    if let Some(b) = MouseButton::from_code(code) {
+                        driver.release_button(b);
+                    }
+                }
                 Input::ScrollFinger { dx, dy, time } => driver.scroll_finger_xy(dx, dy, time),
                 Input::ScrollStop { time } => driver.scroll_stop(time, Instant::now()),
-                Input::ScrollWheel { dx, dy } => {
-                    driver.scroll_wheel_xy(dx, dy, Instant::now());
+                Input::ScrollWheel { nx, ny } => {
+                    driver.wheel(nx, ny, Instant::now());
                 }
                 Input::ScrollJump { dx, dy } => {
                     driver.scroll_jump(dx, dy);
@@ -614,7 +800,23 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 Input::RepeatInfo { rate, delay } => driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
                 Input::Paste(text) => driver.paste(&text),
                 Input::PasteImage(mime, bytes) => driver.paste_image(&mime, bytes),
-                _ => {}
+                // A drag from another window: taken by the view under it that takes drops, over
+                // the window's own surface only.
+                Input::DragEnter { surface, x, y, kind } => {
+                    let kind = kind.filter(|_| surface == wayland_client::Proxy::id(&win.surface));
+                    let take = driver.drag_enter(x, y, kind);
+                    win.drag_accept(take);
+                }
+                Input::DragMotion(x, y) => {
+                    let take = driver.drag_motion(x, y);
+                    win.drag_accept(take);
+                }
+                Input::DragLeave => driver.drag_leave(),
+                Input::Drop => {
+                    let take = driver.drag_drop();
+                    win.take_drop(take);
+                }
+                Input::Dropped(d) => driver.dropped(d),
             }
         }
         if let Some(text) = driver.take_copy() {
@@ -622,6 +824,12 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         }
         if driver.wants_paste() {
             win.request_paste(driver.paste_takes_images());
+        }
+        if let Some(text) = driver.take_primary() {
+            win.set_primary(text);
+        }
+        if driver.wants_primary_paste() {
+            win.request_primary_paste();
         }
         for (id, event) in std::mem::take(&mut win.state.popup_events) {
             match event {
@@ -654,6 +862,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         if win.state.reconfigured || win.state.rescaled {
             win.state.reconfigured = false;
             win.state.rescaled = false;
+            driver.window_modes(win.state.fullscreen, win.state.maximized);
             let new_logical = choose_size(win.state.configured_size, logical);
             let new_scale = win.scale();
             if new_logical != logical || new_scale != scale {
@@ -716,6 +925,13 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     window_shown = false;
                 }
                 crate::ui::WindowRequest::Hide => {}
+                crate::ui::WindowRequest::Title(title) => win.set_title(&title),
+                crate::ui::WindowRequest::Fullscreen(on) => win.set_fullscreen(on),
+                crate::ui::WindowRequest::Maximized(on) => win.set_maximized(on),
+                crate::ui::WindowRequest::Screenshot(path) => {
+                    let result = screenshot(&mut gpu, &mut driver.ui.borrow_mut(), &path);
+                    driver.screenshot_taken(result);
+                }
                 crate::ui::WindowRequest::Show(token) => {
                     if !mapped {
                         win.remap()?;
@@ -822,7 +1038,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
                 let painted = layer.painted.as_mut().unwrap();
                 if !damage.is_empty() {
-                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r))?;
+                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r), || ui.images.borrow_mut().take_work())?;
                     if !drawn.presented {
                         ui.damage_layer_all(id);
                     }
@@ -854,7 +1070,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
                 let painted = p.painted.as_mut().unwrap();
                 if !damage.is_empty() {
-                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r))?;
+                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r), || ui.images.borrow_mut().take_work())?;
                     if !drawn.presented {
                         ui.damage_layer_all(id);
                     }
@@ -878,7 +1094,7 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                         add_overlays(&mut batches, &overlays);
                     }
                     batches
-                })?;
+                }, || ui.images.borrow_mut().take_work())?;
                 window_shown |= drawn.presented;
                 if !drawn.presented {
                     // Nothing was committed, so no frame callback will come.
@@ -961,6 +1177,17 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         );
     }
     Ok(())
+}
+
+/// Draws the window as it is now, with its layers and popups, apart from the screen, and writes
+/// it to `path` as a PNG.
+fn screenshot(gpu: &mut Gpu, ui: &mut Ui, path: &std::path::Path) -> std::io::Result<()> {
+    gpu.upload_atlas(&mut ui.text.atlas).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let (w, h) = ui.physical_size();
+    let batches = crate::shot::batches(ui);
+    let textures = ui.images.get_mut().take_work();
+    let rgba = gpu.capture(w, h, ui.background, &batches, &textures).map_err(|e| std::io::Error::other(e.to_string()))?;
+    crate::shot::write_png(path, w, h, &rgba)
 }
 
 fn add_overlays(batches: &mut [Batch], overlays: &[(Rect, Instant)]) {
