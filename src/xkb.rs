@@ -107,6 +107,7 @@ fn key_of(sym: xkb::Keysym) -> Key {
         K::End | K::KP_End => Key::End,
         K::Page_Up | K::KP_Page_Up => Key::PageUp,
         K::Page_Down | K::KP_Page_Down => Key::PageDown,
+        K::Insert | K::KP_Insert => Key::Insert,
         _ => match char::from_u32(xkb::keysym_to_utf32(sym)) {
             Some(c) if c != '\0' && !c.is_control() => Key::Char(c),
             _ => Key::Other(sym.raw()),
@@ -133,6 +134,7 @@ mod tests {
     const ENTER: u32 = 28;
     const LEFT: u32 = 105;
     const DELETE: u32 = 111;
+    const INSERT: u32 = 110;
 
     /// The modifier masks of the us layout: shift 1, control 4.
     const SHIFT_MASK: u32 = 1;
@@ -166,7 +168,7 @@ mod tests {
     #[test]
     fn named_keys_have_names() {
         let mut k = Keyboard::from_names("us", "");
-        for (code, key) in [(BACKSPACE, Key::Backspace), (ENTER, Key::Enter), (LEFT, Key::Left), (DELETE, Key::Delete)] {
+        for (code, key) in [(BACKSPACE, Key::Backspace), (ENTER, Key::Enter), (LEFT, Key::Left), (DELETE, Key::Delete), (INSERT, Key::Insert)] {
             let (ev, _) = k.press(code).unwrap();
             assert_eq!(ev.key, key);
             assert_eq!(ev.text, None, "{key:?} types nothing");

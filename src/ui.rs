@@ -26,6 +26,7 @@ use crate::render::{Batch, Instance};
 
 mod caret;
 mod editing;
+mod focus;
 mod groups;
 mod layers;
 mod lint;
@@ -308,6 +309,8 @@ struct Node {
     scroll: Option<Box<ScrollState>>,
     /// A selection group: a selection can run across the texts under it (`groups.rs`).
     group: bool,
+    /// Whether Tab stops on it (`focus.rs`): unset, it doesn't.
+    tab: Option<bool>,
 }
 
 /// Where a parent places its children: its content's origin (logical, in the window), the
@@ -453,6 +456,11 @@ pub struct Ui {
     on_close: Option<(CloseHandler, Scope)>,
     /// The window was asked to hide: nothing in it is in view (a spinner stops, a clock waits).
     window_hidden: bool,
+    /// The focus came from the keyboard (Tab): the focused view shows its ring (`focus.rs`).
+    focus_visible: bool,
+    pub focus_ring: Color,
+    /// Whether a text the user edits has the focus (made by the driver).
+    text_focus: Option<Signal<bool>>,
 }
 
 /// What the app asks of its window (`Cx::window`): the run loop does it.
@@ -530,6 +538,9 @@ impl Ui {
             window_requests: Vec::new(),
             on_close: None,
             window_hidden: false,
+            focus_visible: false,
+            focus_ring: rgb(0x3b82f6),
+            text_focus: None,
         };
         ui.size_window();
         ui
@@ -769,6 +780,7 @@ impl Ui {
             disabled: false,
             scroll: None,
             group: false,
+            tab: None,
         };
         self.nodes[id.index as usize] = (id.generation, Some(node));
         self.layout_dirty = true;
@@ -983,6 +995,7 @@ impl Ui {
         self.remove_subtree(id);
         self.layout_dirty = true;
         self.layers_dirty = true;
+        self.sync_text_focus();
     }
 
     fn remove_subtree(&mut self, id: NodeId) {
@@ -2273,7 +2286,9 @@ impl Ui {
         if let Some(bg) = d.background {
             push(out, shape(bg, 0.0));
         }
-        if d.border > 0.0 {
+        if self.shows_ring(id) {
+            push(out, shape(self.focus_ring, focus::RING * k));
+        } else if d.border > 0.0 {
             push(out, shape(d.border_color, d.border * k));
         }
         if let Some(c) = d.stripe {
@@ -2712,6 +2727,8 @@ impl Ui {
                 s.update(|c| *c += 1);
             }
         }
+        // The pointer took over: no ring until Tab again.
+        self.hide_ring();
         let focusable = node.filter(|&n| self.node(n).focus.is_some() || self.is_editing(n) || self.node(n).focus_to.is_some());
         let target = focusable.map(|n| self.node(n).focus_to.filter(|&t| self.is_alive(t)).unwrap_or(n));
         // In a field's suggestions, choosing one leaves the field its focus.
@@ -2872,6 +2889,7 @@ impl Ui {
                 self.refresh_marks(id);
             }
         }
+        self.focus_moved(old, node);
     }
 
     // Painting.
