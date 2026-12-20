@@ -81,6 +81,8 @@ pub(crate) type Source = Rc<dyn Fn(&str, usize) -> Option<Suggestions>>;
 
 /// The list's height at most: past it, it scrolls (about eight rows).
 pub const MOST_HEIGHT: f32 = 296.0;
+/// The list's width at most: a long description is cut.
+pub const MOST_WIDTH: f32 = 640.0;
 
 /// Gives field `field` (which takes keys before its text, `text`) the suggestions `source`
 /// offers, in a popup on `side` of the word they replace.
@@ -173,6 +175,7 @@ fn build_list(cx: &mut Cx, items: Signal<Vec<Suggestion>>, highlight: Signal<usi
             flex_direction: FlexDirection::Column,
             padding: taffy::Rect { left: lp(space::XS), right: lp(space::XS), top: lp(space::XS), bottom: lp(space::XS) },
             min_size: taffy::Size { width: LengthPercentageAuto::length(240.0), height: LengthPercentageAuto::auto() },
+            max_size: taffy::Size { width: LengthPercentageAuto::length(MOST_WIDTH), height: LengthPercentageAuto::auto() },
             ..Style::default()
         },
     );
@@ -232,7 +235,13 @@ fn build_row(cx: &mut Cx, i: usize, item: &Suggestion, highlight: Signal<usize>,
         parts.push(text(item.hint.clone()).size(theme.type_scale.small.size).color(theme.text_faint).build(cx));
     }
     if !item.detail.is_empty() {
-        parts.push(text(item.detail.clone()).size(theme.type_scale.small.size).dim().build(cx));
+        // A long description is cut, not the list made as wide as it.
+        let detail = text(item.detail.clone()).size(theme.type_scale.small.size).dim().elide().build(cx);
+        cx.ui.borrow_mut().update_style(detail, |s| {
+            s.flex_shrink = 1.0;
+            s.min_size.width = LengthPercentageAuto::length(0.0);
+        });
+        parts.push(detail);
     }
     let hover = reactive::signal(false);
     {
