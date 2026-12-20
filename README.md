@@ -218,6 +218,9 @@ fn main() {
 - **Decoration on any view:** `background`, `border` and `radius` work on any view, text
   included, and text is drawn inside its padding.
   - Give it a height, or `.grow(1.0)` in a column; the window's root fills the window's height.
+    A box is at least as large as what it holds (as in CSS), except one that grows: so every
+    column between a scroll area and the window grows (or has a height), or the column takes
+    the content's height and the area has nothing to scroll.
   - Scrolling re-places the content without running Taffy, and damages only the scroll area.
   - Content scrolled out of view paints nothing, damages nothing, and takes no pointer input.
   - Clipping happens in the vertex shader, which shrinks each quad to its clip, so clipped pixels
@@ -225,7 +228,8 @@ fn main() {
   - A thin scrollbar shows the position, drawn over the content. It can't be dragged yet.
 - **Modifiers on every view** (`ViewExt`):
   - layout: `padding`, `padding_xy`, `gap`, `size`, `width` and `height` (values or signals),
-    `min_width`, `max_width`, `grow`, `align_center`, `align_start`, `justify_center`,
+    `min_width`, `min_height`, `max_width`, `grow` (which also lets it be smaller than what it
+    holds), `align_center`, `align_start`, `justify_center`,
     `justify_between`
   - paint: `background`, `border`, `radius`, `shadow`, `visible` (hidden keeps its space),
     `clip`
@@ -249,7 +253,8 @@ fn main() {
   still paints.
 - **Icons:** `icon(Icon::Copy)`, 27 of Lucide's line icons (`tools/lucide.py` writes them into
   `src/icons_data.rs`), stroked into the glyph atlas once per size when first shown, tinted, and
-  turned with `.rotation(degrees)` in the shader (a paint change).
+  turned with `.rotation(degrees)` in the shader (a paint change). `icon(filled(path))` fills an
+  SVG path on a 24-unit grid instead (a brand's logo), tinted the same way.
 - **Styled text:** `rich(vec![span("Read "), span("the guide").link("…"), span(" first.")])`.
   Spans take weight, italic, size, colour, monospace, inline code (on a rounded background),
   underline, strike and links; a link underlines while hovered, shows the pointer, and hands its

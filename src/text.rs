@@ -14,7 +14,7 @@ use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 
 use crate::geom::Rect;
-use crate::icons::Icon;
+use crate::icons::Glyph;
 use crate::render::Instance;
 
 /// The brush Parley carries per span: its straight RGBA, and which span of the text it is
@@ -298,7 +298,7 @@ pub struct Atlas {
     packer: ShelfPacker,
     glyphs: HashMap<GlyphKey, GlyphSlot, BuildHasherDefault<FxHasher>>,
     /// Icon images, by icon and size in physical pixels.
-    pub(crate) icons: HashMap<(Icon, u32), GlyphSlot, BuildHasherDefault<FxHasher>>,
+    pub(crate) icons: HashMap<(Glyph, u32), GlyphSlot, BuildHasherDefault<FxHasher>>,
 }
 
 impl Atlas {
@@ -326,7 +326,7 @@ impl Atlas {
     }
 
     /// Where `icon` at `px` physical pixels is, rasterizing it the first time.
-    pub(crate) fn icon(&mut self, icon: Icon, px: u32) -> Rect {
+    pub(crate) fn icon(&mut self, icon: Glyph, px: u32) -> Rect {
         if let Some(slot) = self.icons.get(&(icon, px)) {
             return slot.uv;
         }

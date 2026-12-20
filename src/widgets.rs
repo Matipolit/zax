@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use taffy::{Dimension, FlexDirection, LengthPercentage, Position, Style};
 
-use crate::icons::Icon;
 use crate::style::StyleRun;
 use crate::text::{Span, SpanStyle, TextStyle};
 use crate::theme::{Theme, TypeSize};
@@ -344,15 +343,16 @@ impl View for Rich {
 // Icons.
 
 pub struct IconView {
-    icon: Icon,
+    icon: crate::icons::Glyph,
     size: f32,
     color: Option<Prop<Color>>,
     rotation: Option<Prop<f32>>,
 }
 
-/// A line icon, 16 logical pixels square, in the theme's dim text colour unless given one.
-pub fn icon(icon: Icon) -> IconView {
-    IconView { icon, size: 16.0, color: None, rotation: None }
+/// A line icon (or a filled shape, `filled(path)`), 16 logical pixels square, in the theme's dim
+/// text colour unless given one.
+pub fn icon(icon: impl Into<crate::icons::Glyph>) -> IconView {
+    IconView { icon: icon.into(), size: 16.0, color: None, rotation: None }
 }
 
 impl IconView {

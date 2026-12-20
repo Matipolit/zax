@@ -449,13 +449,22 @@ pub trait ViewExt: View + Sized {
         self.layout(move |s| s.min_size.width = taffy::LengthPercentageAuto::length(w))
     }
 
+    fn min_height(self, h: f32) -> Styled<Self> {
+        self.layout(move |s| s.min_size.height = taffy::LengthPercentageAuto::length(h))
+    }
+
     fn max_width(self, w: f32) -> Styled<Self> {
         self.layout(move |s| s.max_size.width = taffy::LengthPercentageAuto::length(w))
     }
 
-    /// Takes this share of the space left in its row or column.
+    /// Takes this share of the space left in its row or column, and may be smaller than what it
+    /// holds when there is less (a scroll area inside it then scrolls; text in it wraps or is
+    /// cut). Without it, a box is at least as large as what it holds, as in CSS.
     fn grow(self, factor: f32) -> Styled<Self> {
-        self.layout(move |s| s.flex_grow = factor)
+        self.layout(move |s| {
+            s.flex_grow = factor;
+            s.min_size = taffy::Size { width: taffy::LengthPercentageAuto::length(0.0), height: taffy::LengthPercentageAuto::length(0.0) };
+        })
     }
 
     /// Children centered across the main axis (vertically in a row).

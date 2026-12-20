@@ -923,6 +923,24 @@ fn an_empty_line_is_as_tall_as_a_line_of_the_span_it_is_in() {
 }
 
 #[test]
+fn a_scroll_area_in_a_growing_column_scrolls_and_what_follows_it_stays_in_the_window() {
+    // A sidebar: a column (made again by a switch) holding a long list that scrolls, and a footer.
+    use crate::ViewExt;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let side = crate::switch(|| true, |_| {
+            let rows = Rows::new((0..100).map(row_text));
+            column((text("head"), scroll(for_rows(rows, |r: Signal<String>| text(move || r.get()))).grow(1.0), text("footer"))).grow(1.0)
+        });
+        row((side.width(150.0), text("chat").grow(1.0))).grow(1.0)
+    });
+    damage(&mut d);
+    let footer = { let ui = d.ui.borrow(); ui.bounds(ui.find_text("footer").unwrap()) };
+    assert!(footer.y + footer.h <= 200.0 + 0.01, "the footer is in the window: {footer:?}");
+    d.pointer_move(50.0, 100.0);
+    assert!(d.scroll(100.0), "the list scrolls");
+}
+
+#[test]
 fn a_new_width_lays_out_again_only_the_rows_near_the_view() {
     let (mut d, _) = long_rows(false);
     d.pointer_move(100.0, 100.0);

@@ -44,7 +44,6 @@ pub use scrolling::{Axes, Axis};
 use scrolling::{BarDrag, Gesture, ScrollState};
 use crate::text::{Ghost, Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans};
 use crate::theme::Shadow;
-use crate::icons::Icon;
 use crate::keys::{KeyHandler, Mods};
 
 pub use taffy::Style;
@@ -191,7 +190,7 @@ fn text_ink(t: &TextNode, scale: f32) -> Rect {
 /// An icon: its image in the atlas once it was shown, and the size in physical pixels that
 /// image is for.
 struct IconNode {
-    icon: Icon,
+    icon: crate::icons::Glyph,
     size: f32,
     color: Color,
     /// Clockwise, radians.
@@ -793,7 +792,8 @@ impl Ui {
     }
 
     /// An icon `size`×`size` logical pixels; its image is made when it first shows.
-    pub fn new_icon(&mut self, icon: Icon, size: f32, color: Color) -> NodeId {
+    pub fn new_icon(&mut self, icon: impl Into<crate::icons::Glyph>, size: f32, color: Color) -> NodeId {
+        let icon = icon.into();
         let style = Style { size: taffy::Size { width: taffy::Dimension::length(size), height: taffy::Dimension::length(size) }, flex_shrink: 0.0, ..Style::default() };
         self.insert(Kind::Icon(IconNode { icon, size, color, rotation: 0.0, image: None }), style)
     }
@@ -3438,9 +3438,9 @@ mod tests {
         ui.set_root(col);
         ui.layout();
         let atlas = &ui.text.atlas;
-        let mut keys: Vec<(Icon, u32)> = atlas.icons.keys().copied().collect();
+        let mut keys: Vec<(crate::Glyph, u32)> = atlas.icons.keys().copied().collect();
         keys.sort_by_key(|k| k.1);
-        assert_eq!(keys, [(Icon::Copy, 20), (Icon::Copy, 25)]);
+        assert_eq!(keys, [(Icon::Copy.into(), 20), (Icon::Copy.into(), 25)]);
         for slot in atlas.icons.values() {
             assert!(ink(atlas, slot.uv) > 0);
         }
@@ -3471,10 +3471,19 @@ mod tests {
     #[test]
     fn every_icon_has_ink() {
         for icon in Icon::ALL {
-            let px = crate::icons::rasterize(icon, 24);
+            let px = crate::icons::rasterize(icon.into(), 24);
             assert_eq!(px.len(), 24 * 24);
             assert!(px.iter().map(|&v| v as u32).sum::<u32>() > 24 * 255, "{icon:?} drew nothing");
         }
+    }
+
+    #[test]
+    fn a_filled_shape_is_filled_where_a_stroke_would_leave_it_empty() {
+        // A square from 4 to 20: filled, its middle is ink; stroked, only its edges would be.
+        let square = crate::filled("M4 4h16v16H4Z");
+        let px = crate::icons::rasterize(square, 24);
+        assert_eq!(px[12 * 24 + 12], 255, "the middle is filled");
+        assert_eq!(px[0], 0, "outside is empty");
     }
 
     #[test]

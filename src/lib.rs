@@ -71,7 +71,7 @@ pub mod components;
 pub use app::{Driver, Options, PaintStats, run};
 pub use taffy;
 pub use geom::{LRect, Rect};
-pub use icons::Icon;
+pub use icons::{Glyph, Icon, filled};
 pub use keys::{Key, KeyEvent, Mods};
 pub use reactive::Signal;
 pub use mail::Sender;
