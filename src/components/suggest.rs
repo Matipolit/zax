@@ -230,9 +230,13 @@ fn build_row(cx: &mut Cx, i: usize, item: &Suggestion, highlight: Signal<usize>,
             ..Style::default()
         },
     );
+    // The name and its hint whole, on one line; the description gives way.
     let mut parts = vec![text(item.label.clone()).build(cx)];
     if !item.hint.is_empty() {
         parts.push(text(item.hint.clone()).size(theme.type_scale.small.size).color(theme.text_faint).build(cx));
+    }
+    for &part in &parts {
+        cx.ui.borrow_mut().update_style(part, |s| s.flex_shrink = 0.0);
     }
     if !item.detail.is_empty() {
         // A long description is cut, not the list made as wide as it.
