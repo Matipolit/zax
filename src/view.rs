@@ -620,8 +620,8 @@ pub trait ViewExt: View + Sized {
     }
 
     /// Takes an image pasted (Ctrl+V) while it, or a field inside it, has the focus: `f` gets its
-    /// type (`image/png` first, then JPEG, WebP, GIF) and bytes. With an image on the clipboard,
-    /// it is pasted instead of the text that may come with it (a browser's copied picture).
+    /// type (`image/png` first, then JPEG, WebP, GIF) and bytes. A clipboard with text as well is
+    /// pasted as its text (spreadsheet cells come with a picture of them).
     fn on_paste_image(self, f: impl FnMut(&str, Vec<u8>) + 'static) -> Styled<Self> {
         styled(self, Modifier::OnPasteImage(Rc::new(RefCell::new(f))))
     }

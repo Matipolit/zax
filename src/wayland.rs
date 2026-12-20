@@ -407,15 +407,18 @@ impl Window {
         }
     }
 
-    /// Asks for the clipboard's text, or with `images` an image it has before that: it comes as
+    /// Asks for the clipboard's text, or with `images` its image when it has no text: it comes as
     /// `Input::Paste` or `Input::PasteImage` once read, without the loop ever waiting for it. A
     /// paste asked for while one is read replaces it.
     pub fn request_paste(&mut self, images: bool) {
         let Some(offer) = &self.state.selection_offer else { return };
         let types = offer.data::<Mutex<Vec<String>>>().map(|t| t.lock().unwrap().clone()).unwrap_or_default();
         let has = |t: &&&str| types.iter().any(|x| x == **t);
-        let image = images.then(|| IMAGE_TYPES.iter().find(has)).flatten();
-        let Some(mime) = image.or_else(|| TEXT_TYPES.iter().find(has)) else { return };
+        // What is copied with words (spreadsheet cells come with a picture of them) is pasted as
+        // words: an image only when the clipboard has no text.
+        let text = TEXT_TYPES.iter().find(has);
+        let image = images.then(|| IMAGE_TYPES.iter().find(has)).flatten().filter(|_| text.is_none());
+        let Some(mime) = image.or(text) else { return };
         let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
         // Only our end is non-blocking: the other client writes as it likes.
         if rustix::io::ioctl_fionbio(&read, true).is_err() {
