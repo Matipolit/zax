@@ -279,12 +279,13 @@ fn a_changed_item_updates_in_place_and_alone() {
 }
 
 #[test]
-fn a_spinners_first_step_is_one_step_after_it_starts() {
+fn a_spinners_first_step_is_the_shared_clocks_next() {
     let built = Instant::now();
     let d = driver(true, false);
     let first = d.next_deadline().unwrap();
     let step = Duration::from_nanos(1_000_000_000 / 12);
-    assert!(first >= built + step && first <= Instant::now() + step, "{:?} after building", first - built);
+    // On the shared clock: the next step of it, within one step.
+    assert!(first > built && first <= Instant::now() + step, "{:?} after building", first - built);
 }
 
 // scroll
@@ -902,6 +903,43 @@ fn a_scroll_control_asked_as_its_area_is_built_scrolls_once_it_is_laid_out() {
     let ui = d.ui.borrow();
     let t = ui.find_text(&(0..200).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
     assert!((ui.bounds(t).y + 1000.0).abs() < 1.0, "scrolled 1000 down: {:?}", ui.bounds(t));
+}
+
+#[test]
+fn a_scroll_control_brings_a_far_row_into_view_where_asked() {
+    // Rows of four heights, the view at the end: rows far up have only an estimated place.
+    let mut control = None;
+    let mut d = Driver::new(1.0, (200, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..500).map(row_text));
+        let c = crate::ScrollControl::new();
+        control = Some(c.clone());
+        scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0)).follow_end().control(c).grow(1.0)
+    });
+    damage(&mut d);
+    let c = control.unwrap();
+    for (i, align) in [(40usize, 0.5f32), (3, 0.0), (250, 1.0 / 3.0), (497, 0.0)] {
+        assert!(c.to_row(i, align));
+        damage(&mut d);
+        let ui = d.ui.borrow();
+        let b = ui.bounds(ui.find_text(&row_text(i)).unwrap());
+        // As far as the content goes: the last rows can't come to the top.
+        let want = if i == 497 { b.y } else { align * (200.0 - b.h) };
+        assert!((b.y - want).abs() < 0.5, "row {i} at {align} of the view: {b:?}, want y {want}");
+    }
+}
+
+#[test]
+fn a_scroll_control_asked_for_a_row_before_its_area_is_built_goes_there() {
+    let mut d = Driver::new(1.0, (200, 200), Theme::default(), |_| {
+        let rows = Rows::new((0..300).map(row_text));
+        let c = crate::ScrollControl::new();
+        c.to_row(120, 0.0);
+        scroll(for_rows(rows, |r: Signal<String>| text(move || r.get())).gap(4.0)).control(c).grow(1.0)
+    });
+    damage(&mut d);
+    let ui = d.ui.borrow();
+    let b = ui.bounds(ui.find_text(&row_text(120)).unwrap());
+    assert!(b.y.abs() < 0.5, "row 120 at the top: {b:?}");
 }
 
 #[test]
@@ -2591,4 +2629,28 @@ fn a_single_press_drag_still_goes_by_character() {
     d.update();
     assert_eq!(selection(&d, FOX).map(|r| r.start), Some(11), "from where it was pressed");
     assert!(selection(&d, FOX).is_some_and(|r| r.end < 19), "to the character, not the word's end");
+}
+
+#[test]
+fn spinners_step_on_one_clock() {
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| column((crate::spinner(),)));
+    let first = d.next_deadline().unwrap();
+    let step = Duration::from_nanos(1_000_000_000 / 12);
+    let since = first.saturating_duration_since(crate::reactive::clock_epoch()).as_nanos() % step.as_nanos();
+    assert!(since < 1_000 || step.as_nanos() - since < 1_000, "on the clock's step: {since} ns past it");
+}
+
+#[test]
+fn a_tracked_scrollbar_is_wide_over_a_track() {
+    use crate::ViewExt;
+    let d = Driver::new(1.0, (300, 200), Theme::default(), |_| {
+        let long: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        scroll(text(long)).tracked().grow(1.0)
+    });
+    let mut ui = d.ui.borrow_mut();
+    let damage = ui.take_damage();
+    let batches = ui.batches(&damage);
+    let bars: Vec<_> = batches.iter().flat_map(|b| &b.instances).filter(|i| i.rect[2] == 298.0 && i.rect[0] == 290.0).map(|i| i.rect).collect();
+    assert_eq!(bars.len(), 2, "a track and a thumb, 8 wide: {bars:?}");
+    assert!(bars[0][3] - bars[0][1] > bars[1][3] - bars[1][1], "the track longer than the thumb: {bars:?}");
 }

@@ -57,6 +57,7 @@ pub struct Scroll<V> {
     axes: Axes,
     follow_end: bool,
     control: Option<ScrollControl>,
+    tracked: bool,
 }
 
 /// Drives a scroll area from outside, and says where it is: made with `ScrollControl::new()`,
@@ -67,12 +68,14 @@ pub struct ScrollControl {
     near_end: Signal<bool>,
     /// Where to show from, asked before the area was built.
     pending_y: Rc<std::cell::Cell<Option<f32>>>,
+    /// A row to bring into view, asked before the area was built.
+    pending_row: Rc<std::cell::Cell<Option<(usize, f32)>>>,
 }
 
 impl ScrollControl {
     /// One for a scroll area not built yet; its signal is owned by the current scope.
     pub fn new() -> ScrollControl {
-        ScrollControl { area: Rc::default(), near_end: reactive::signal(true), pending_y: Rc::default() }
+        ScrollControl { area: Rc::default(), near_end: reactive::signal(true), pending_y: Rc::default(), pending_row: Rc::default() }
     }
 
     fn with(&self, f: impl FnOnce(&mut crate::ui::Ui, NodeId) -> bool) -> bool {
@@ -104,6 +107,23 @@ impl ScrollControl {
         }
         self.with(|ui, id| ui.scroll_to_y(id, y))
     }
+
+    /// Brings row `i` of the list it shows (the first `for_rows` or list inside it) into view,
+    /// `align` saying where: 0 its top at the top of what shows, 0.5 centred, 1 its bottom at the
+    /// bottom. It lands there exactly, even when the rows between had only estimated heights.
+    /// Asked before the area is built, it goes there once it is.
+    pub fn to_row(&self, i: usize, align: f32) -> bool {
+        if self.area.borrow().is_none() {
+            self.pending_row.set(Some((i, align)));
+            return false;
+        }
+        self.with(|ui, id| ui.list_row_in(id, i).is_some_and(|row| ui.scroll_to_view(id, row, align)))
+    }
+
+    /// Brings `view` (a node inside the area) into view, `align` as for `to_row`.
+    pub fn to_view(&self, view: NodeId, align: f32) -> bool {
+        self.with(|ui, id| ui.scroll_to_view(id, view, align))
+    }
 }
 
 impl Default for ScrollControl {
@@ -117,7 +137,7 @@ impl Default for ScrollControl {
 /// and has nothing to scroll. Scrolling moves the content without laying anything out again, and
 /// damages only this box. Scroll areas nest: see `ui::scrolling` for which one a gesture moves.
 pub fn scroll<V: View>(content: V) -> Scroll<V> {
-    Scroll { content, axes: Axes::VERTICAL, follow_end: false, control: None }
+    Scroll { content, axes: Axes::VERTICAL, follow_end: false, control: None, tracked: false }
 }
 
 impl<V> Scroll<V> {
@@ -140,6 +160,13 @@ impl<V> Scroll<V> {
         self
     }
 
+    /// Its scrollbars always 8 px wide over a faint track, the thumb as short as a twentieth of
+    /// it (a long chat or file, where the bar says where you are), instead of thin until hovered.
+    pub fn tracked(mut self) -> Scroll<V> {
+        self.tracked = true;
+        self
+    }
+
     /// Lets `control` drive it and say where it is.
     pub fn control(mut self, control: ScrollControl) -> Scroll<V> {
         self.control = Some(control);
@@ -156,11 +183,20 @@ impl<V: View> View for Scroll<V> {
         if self.follow_end {
             cx.ui.borrow_mut().set_follow_end(id, true);
         }
+        if self.tracked {
+            cx.ui.borrow_mut().set_scroll_tracked(id, true);
+        }
         if let Some(control) = self.control {
             *control.area.borrow_mut() = Some((id, Rc::downgrade(&cx.ui)));
             cx.ui.borrow_mut().set_near_end_signal(id, control.near_end);
             if let Some(y) = control.pending_y.take() {
                 cx.ui.borrow_mut().scroll_to_y(id, y);
+            }
+            if let Some((i, align)) = control.pending_row.take() {
+                let mut ui = cx.ui.borrow_mut();
+                if let Some(row) = ui.list_row_in(id, i) {
+                    ui.scroll_to_view(id, row, align);
+                }
             }
         }
         id

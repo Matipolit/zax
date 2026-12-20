@@ -430,6 +430,8 @@ pub struct Ui {
     epoch: u32,
     /// The lists, in no order.
     lists: Vec<NodeId>,
+    /// Scroll areas bringing something into view (`scroll_to_view`).
+    aiming: Vec<NodeId>,
     /// Nodes with a `shown_signal`, and whether what is in view may have changed for them.
     watched: Vec<NodeId>,
     views_dirty: bool,
@@ -518,6 +520,7 @@ impl Ui {
             visits: Cell::new(Visits::default()),
             epoch: 0,
             lists: Vec::new(),
+            aiming: Vec::new(),
             watched: Vec::new(),
             views_dirty: false,
             raster_pending: false,
@@ -1164,7 +1167,7 @@ impl Ui {
             e = e.union(&Rect { x0: ink.x0 + ox, y0: ink.y0 + oy, x1: ink.x1 + ox, y1: ink.y1 + oy });
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors).iter().flatten() {
+            for t in &state.thumbs(p.local, p.zoom, scale, self.thumb_colors) {
                 e = e.union(&t.bounds());
             }
         }
@@ -1688,6 +1691,14 @@ impl Ui {
         self.layout_dirty = false;
         self.count(|v| v.passes += 1);
         self.compute_layout();
+        // An area aiming at a row far away: once there, the rows around it are laid out, which
+        // tells where it really is.
+        for _ in 0..4 {
+            if !self.apply_aims() {
+                break;
+            }
+            self.compute_layout();
+        }
         if let Some(root) = self.root {
             let ctx = self.root_ctx();
             self.place(root, ctx, ctx);
@@ -1704,6 +1715,9 @@ impl Ui {
         }
         self.reveal_caret();
         self.group_changed();
+        if !self.aiming.is_empty() {
+            self.layout_dirty = true;
+        }
         #[cfg(test)]
         self.check_placement();
         true
@@ -2394,7 +2408,7 @@ impl Ui {
             }
         }
         if let Some(state) = n.scroll.as_deref() {
-            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors).into_iter().flatten() {
+            for t in state.thumbs(p.local, p.zoom, scale, self.thumb_colors) {
                 push(thumbs, t);
             }
         }
@@ -3677,7 +3691,7 @@ mod tests {
         }
         let (ui, area) = scaled_area(150.0, 0.5);
         let p = ui.placed_of(area).unwrap();
-        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0, ui.thumb_colors).iter().all(|t| t.is_none()), "content that fits has no scrollbar");
+        assert!(ui.node(area).scroll.as_deref().unwrap().thumbs(p.local, p.zoom, 1.0, ui.thumb_colors).is_empty(), "content that fits has no scrollbar");
     }
 
     #[test]

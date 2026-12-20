@@ -373,8 +373,8 @@ struct Built {
 }
 
 enum BuiltKind {
-    /// A paragraph (`None`) or a heading of that level; and whether the end mark is after it.
-    Text(Option<u8>, Signal<Vec<Span>>, Signal<bool>),
+    /// A paragraph (`None`) or a heading of that level.
+    Text(Option<u8>, Signal<Vec<Span>>),
     Code(String, Signal<String>),
     /// Its shape (columns and rows); its cells' texts.
     Table((usize, usize), Vec<Signal<Vec<Span>>>),
@@ -430,8 +430,8 @@ fn reconcile(cx: &mut Cx, built: &mut Vec<Built>, new: &[Md], parent: NodeId, ow
 /// Sets what `md` says in `b`, if it is a block of the same kind; returns whether it was.
 fn update(cx: &mut Cx, b: &mut Built, md: &Md, look: &Look) -> bool {
     match (&mut b.kind, md) {
-        (BuiltKind::Text(None, s, _), Md::Para(spans)) => s.set(spans.clone()),
-        (BuiltKind::Text(Some(l), s, _), Md::Heading(level, spans)) if *l == *level => s.set(spans.clone()),
+        (BuiltKind::Text(None, s), Md::Para(spans)) => s.set(spans.clone()),
+        (BuiltKind::Text(Some(l), s), Md::Heading(level, spans)) if *l == *level => s.set(spans.clone()),
         (BuiltKind::Code(l, s), Md::Code { lang, text }) if l == lang => s.set(text.clone()),
         (BuiltKind::Table(shape, cells), Md::Table(t)) if *shape == table_shape(t) => {
             for (s, spans) in cells.iter().zip(table_cells(t)) {
@@ -579,12 +579,26 @@ struct Look {
     size: TypeSize,
     on_link: Option<LinkFn>,
     highlight: Option<Highlight>,
+    italic: bool,
+    /// The text's colour where a span says no other.
+    color: Option<Rc<dyn Fn() -> Color>>,
 }
 
 impl View for Markdown {
     fn build(self, cx: &mut Cx) -> NodeId {
         let theme = cx.theme.clone();
-        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link, highlight: self.highlight };
+        let color: Option<Rc<dyn Fn() -> Color>> = match (self.color, self.dim) {
+            (Some(Prop::Const(c)), _) => Some(Rc::new(move || c)),
+            (Some(Prop::Dyn(f)), _) => Some(f),
+            (None, true) => {
+                let dim = theme.text_dim;
+                Some(Rc::new(move || dim))
+            }
+            (None, false) => None,
+        };
+        let mark = span(END_MARK).color(theme.accent);
+        let look = Look { size: self.size.unwrap_or(theme.type_scale.body), theme, on_link: self.on_link, highlight: self.highlight, italic: self.italic, color };
+        let end_mark = self.end_mark;
         let column = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, gap: taffy::Size { width: lp(0.0), height: lp(space::M) }, ..Style::default() });
         let owner = Scope::current();
         let code_link = self.code_link;
@@ -596,10 +610,33 @@ impl View for Markdown {
                 Prop::Const(s) => s.clone(),
                 Prop::Dyn(f) => f(),
             };
-            let blocks = parse(&text, code_link.as_deref());
+            let mut blocks = parse(&text, code_link.as_deref());
+            if end_mark.as_ref().is_some_and(|on| match on {
+                Prop::Const(on) => *on,
+                Prop::Dyn(f) => f(),
+            }) {
+                put_end_mark(&mut blocks, mark.clone());
+            }
             reconcile(&mut cx, &mut shown, &blocks, column, owner, &look);
         });
         column
+    }
+}
+
+/// What stands after a streaming reply's last text.
+const END_MARK: &str = "\u{258D}";
+
+/// Adds `mark` after the last text of `blocks`, if they end in text (a paragraph, a heading, or
+/// one inside the last list item or quote); after a code block, a table or a rule, nothing.
+fn put_end_mark(blocks: &mut [Md], mark: Span) -> bool {
+    match blocks.last_mut() {
+        Some(Md::Para(spans) | Md::Heading(_, spans)) => {
+            spans.push(mark);
+            true
+        }
+        Some(Md::Quote(inner)) => put_end_mark(inner, mark),
+        Some(Md::List { items, .. }) => items.last_mut().is_some_and(|item| put_end_mark(&mut item.blocks, mark)),
+        _ => false,
     }
 }
 
@@ -617,7 +654,11 @@ fn build(cx: &mut Cx, md: &Md, owner: Scope, look: &Look) -> Built {
 /// A paragraph's (or item's) text: its spans in a signal, selectable, its links handed on.
 fn text_block(cx: &mut Cx, spans: Vec<Span>, size: TypeSize, look: &Look) -> (NodeId, Signal<Vec<Span>>) {
     let s = reactive::signal(spans);
-    let mut r = rich(move || s.get()).size(size).selectable();
+    let italic = look.italic;
+    let mut r = rich(move || if italic { s.get().into_iter().map(Span::italic).collect() } else { s.get() }).size(size).selectable();
+    if let Some(color) = look.color.clone() {
+        r = r.color(move || color());
+    }
     if let Some(f) = &look.on_link {
         let f = f.clone();
         r = r.on_link(move |t| (f.borrow_mut())(t));
