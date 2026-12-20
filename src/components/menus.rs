@@ -28,13 +28,24 @@ fn lp(v: f32) -> LengthPercentage {
 pub struct MenuItem(Entry);
 
 enum Entry {
-    Item { label: Prop<String>, icon: Option<(Glyph, Option<crate::ui::Color>)>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler> },
+    Item { label: Prop<String>, icon: Option<(Glyph, Option<crate::ui::Color>)>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler>, extra: Extra },
     Separator,
+}
+
+/// What an item may show besides its label, icon and check.
+#[derive(Default)]
+struct Extra {
+    /// Shown while the pointer rests on it.
+    tooltip: Option<Prop<String>>,
+    /// Dim words at its end, in a colour of their own if given ("3 waiting").
+    detail: Option<(String, Option<crate::ui::Color>)>,
+    /// Its label in bold (the one shown now).
+    bold: bool,
 }
 
 /// An item labelled `label`; give it `.on_select(…)`.
 pub fn item(label: impl IntoProp<String>) -> MenuItem {
-    MenuItem(Entry::Item { label: label.into_prop(), icon: None, checked: Prop::Const(false), enabled: Prop::Const(true), on_select: None })
+    MenuItem(Entry::Item { label: label.into_prop(), icon: None, checked: Prop::Const(false), enabled: Prop::Const(true), on_select: None, extra: Extra::default() })
 }
 
 impl MenuItem {
@@ -72,6 +83,36 @@ impl MenuItem {
     pub fn enabled(self, on: impl IntoProp<bool>) -> MenuItem {
         let on = on.into_prop();
         self.set(|_, _, e, _| *e = on)
+    }
+
+    fn extra(mut self, f: impl FnOnce(&mut Extra)) -> MenuItem {
+        if let Entry::Item { extra, .. } = &mut self.0 {
+            f(extra);
+        }
+        self
+    }
+
+    /// Words shown while the pointer rests on it (what a model is good at).
+    pub fn tooltip(self, words: impl IntoProp<String>) -> MenuItem {
+        let words = words.into_prop();
+        self.extra(|e| e.tooltip = Some(words))
+    }
+
+    /// A few dim words at its end, before its check.
+    pub fn detail(self, words: impl Into<String>) -> MenuItem {
+        let words = words.into();
+        self.extra(|e| e.detail = Some((words, None)))
+    }
+
+    /// `detail` in a colour of its own ("3 waiting" in amber).
+    pub fn detail_colored(self, words: impl Into<String>, color: crate::ui::Color) -> MenuItem {
+        let words = words.into();
+        self.extra(|e| e.detail = Some((words, Some(color))))
+    }
+
+    /// Its label in bold (the one shown now).
+    pub fn bold(self) -> MenuItem {
+        self.extra(|e| e.bold = true)
     }
 
     /// What choosing it does; the menu closes after.
@@ -133,7 +174,7 @@ fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuIt
     let lit = over(clear, theme.hover);
     let mut nodes = Vec::with_capacity(items.len());
     for (i, MenuItem(entry)) in items.into_iter().enumerate() {
-        let Entry::Item { label, icon: glyph, checked, enabled, on_select } = entry else {
+        let Entry::Item { label, icon: glyph, checked, enabled, on_select, extra } = entry else {
             nodes.push(column((separator(),)).padding_xy(0.0, space::XS).build(cx));
             choices.borrow_mut().push(None);
             continue;
@@ -153,11 +194,20 @@ fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuIt
         if let Some((glyph, color)) = glyph {
             parts.push(icon(glyph).size(16.0).color(color.unwrap_or(theme.text_dim)).build(cx));
         }
-        let words = match label {
-            Prop::Const(s) => text(s),
-            Prop::Dyn(f) => text(move || f()),
+        let words = match (label, extra.bold) {
+            (Prop::Const(s), false) => text(s).grow(1.0).build(cx),
+            (Prop::Dyn(f), false) => text(move || f()).grow(1.0).build(cx),
+            (Prop::Const(s), true) => crate::widgets::rich(vec![crate::text::span(s).bold()]).grow(1.0).build(cx),
+            (Prop::Dyn(f), true) => crate::widgets::rich(move || vec![crate::text::span(f()).bold()]).grow(1.0).build(cx),
         };
-        parts.push(words.grow(1.0).build(cx));
+        parts.push(words);
+        if let Some((detail, color)) = extra.detail {
+            let t = text(detail).size(theme.type_scale.small.size);
+            parts.push(match color {
+                Some(c) => t.color(c).build(cx),
+                None => t.dim().build(cx),
+            });
+        }
         parts.push(icon(Icon::Check).size(16.0).color(theme.accent).visible(checked_prop(checked)).build(cx));
         let (hover, on) = (reactive::signal(false), reactive::signal(true));
         {
@@ -186,6 +236,9 @@ fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuIt
         let fill = motion::animated(Prop::Dyn(Rc::new(move || if highlight.get() == Some(i) && on.get() { lit } else { clear })), theme.motion.quick);
         let ui = cx.ui.clone();
         reactive::effect(move || ui.borrow_mut().set_background(row, Some(fill.get())));
+        if let Some(words) = extra.tooltip {
+            crate::components::tooltip::attach(cx, row, words);
+        }
         choices.borrow_mut().push(Some((on_select, on)));
         nodes.push(row);
     }

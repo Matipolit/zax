@@ -344,6 +344,24 @@ impl Ui {
         true
     }
 
+    /// Scrolls area `id` the least that shows all of `target` (a highlighted row moved off the
+    /// view); nothing if it shows already.
+    pub fn scroll_into_view(&mut self, id: NodeId, target: NodeId) -> bool {
+        let Some((y, h)) = self.place_in_area(id, target) else { return false };
+        let Some(state) = self.state(id) else { return false };
+        let (top, view) = (state.scroller(Axis::Y).position(), state.viewport);
+        if view <= 0.0 {
+            return false;
+        }
+        if y < top {
+            self.scroll_to_view(id, target, 0.0)
+        } else if y + h > top + view {
+            self.scroll_to_view(id, target, 1.0)
+        } else {
+            false
+        }
+    }
+
     /// The `i`th row of the first list in scroll area `id` (searched depth first).
     pub fn list_row_in(&self, id: NodeId, i: usize) -> Option<NodeId> {
         let n = self.get(id)?;

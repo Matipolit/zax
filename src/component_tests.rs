@@ -2929,3 +2929,158 @@ fn a_wrapping_row_flows_onto_more_lines() {
     assert!(c.y > a.y + a.h - 0.5, "the third on a line below: {a:?} {c:?}");
     assert!((c.x - a.x).abs() < 0.5, "from the start: {a:?} {c:?}");
 }
+
+// Editing: undo, keys, control, Tab, suggestions that act, menu extras.
+
+use crate::Mods;
+use std::cell::RefCell;
+
+fn field_driver(make: impl FnOnce(Signal<String>, crate::FieldControl) -> crate::AnyView + 'static) -> (Driver, Signal<String>, crate::FieldControl) {
+    let mut out = None;
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        let c = crate::FieldControl::new();
+        out = Some((v, c.clone()));
+        column((make(v, c), crate::button("Other"))).padding(20.0).gap(20.0).align_start()
+    });
+    d.update();
+    let (v, c) = out.unwrap();
+    (d, v, c)
+}
+
+#[test]
+fn ctrl_z_takes_back_a_word_at_a_time_and_ctrl_shift_z_does_it_again() {
+    let (mut d, value, c) = field_driver(|v, c| crate::AnyView::new(crate::text_area().value(v).control(c)));
+    c.focus();
+    type_text(&mut d, "hello world");
+    press_key(&mut d, KeyEvent::typed("z").ctrl());
+    assert_eq!(value.get_untracked(), "hello ");
+    press_key(&mut d, KeyEvent::typed("z").ctrl());
+    assert_eq!(value.get_untracked(), "");
+    press_key(&mut d, KeyEvent { key: Key::Char('Z'), mods: Mods::CTRL_SHIFT, text: None, repeat: false });
+    assert_eq!(value.get_untracked(), "hello ");
+    press_key(&mut d, KeyEvent::typed("y").ctrl());
+    assert_eq!(value.get_untracked(), "hello world");
+}
+
+#[test]
+fn shift_insert_pastes_and_ctrl_insert_copies() {
+    let (mut d, value, c) = field_driver(|v, c| crate::AnyView::new(crate::text_input().value(v).control(c)));
+    c.focus();
+    type_text(&mut d, "abc");
+    c.select_all();
+    press_key(&mut d, KeyEvent::key(Key::Insert).ctrl());
+    assert_eq!(d.take_copy().as_deref(), Some("abc"));
+    press_key(&mut d, KeyEvent::key(Key::Insert).shift());
+    assert!(d.wants_paste(), "a paste asked for");
+    d.paste("xyz");
+    d.update();
+    assert_eq!(value.get_untracked(), "xyz");
+}
+
+#[test]
+fn a_field_control_focuses_puts_the_caret_and_inserts() {
+    let blurred = Rc::new(Cell::new(0u32));
+    let b = blurred.clone();
+    let (mut d, value, c) = field_driver(move |v, c| crate::AnyView::new(crate::text_area().value(v).control(c).on_blur(move || b.set(b.get() + 1))));
+    value.set("draft".into());
+    d.update();
+    assert!(!c.focused().get_untracked());
+    c.focus();
+    d.update();
+    assert!(c.focused().get_untracked(), "it has the keyboard");
+    assert!(d.ui.borrow().text_focus().unwrap().get_untracked(), "a field has the keyboard");
+    c.caret_to_end();
+    c.insert("\n> quoted");
+    d.update();
+    assert_eq!(value.get_untracked(), "draft\n> quoted");
+    press_key(&mut d, KeyEvent::typed("z").ctrl());
+    assert_eq!(value.get_untracked(), "draft", "an insert is a step");
+    click(&mut d, "Other");
+    assert_eq!(blurred.get(), 1, "leaving it runs on_blur once");
+    assert!(!d.ui.borrow().text_focus().unwrap().get_untracked());
+}
+
+#[test]
+fn tab_moves_the_focus_with_a_ring_and_enter_clicks() {
+    let clicks = Rc::new(Cell::new(0u32));
+    let k = clicks.clone();
+    let mut d = Driver::new(1.0, (500, 300), Theme::default(), move |_| {
+        column((crate::text_input().autofocus(true), button("First").on_click(move || k.set(k.get() + 1)), button("Second").on_click(|| {}))).padding(20.0).gap(8.0).align_start()
+    });
+    d.update();
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    let first = d.ui.borrow().ring();
+    assert!(first.is_some(), "Tab from the field to the first button, ringed");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(clicks.get(), 1, "Enter clicks it");
+    press_key(&mut d, KeyEvent::typed(" "));
+    assert_eq!(clicks.get(), 2, "and Space");
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    assert!(d.ui.borrow().ring().is_some_and(|r| Some(r) != first), "on to the second");
+    press_key(&mut d, KeyEvent::key(Key::Tab).shift());
+    assert_eq!(d.ui.borrow().ring(), first, "Shift+Tab goes back");
+    d.pointer_move(400.0, 280.0);
+    d.press();
+    d.release();
+    d.update();
+    assert_eq!(d.ui.borrow().ring(), None, "a press puts the ring out");
+}
+
+fn acting(text: &str, caret: usize) -> Option<Suggestions> {
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    if !text.starts_with('/') || caret < 1 || caret > end {
+        return None;
+    }
+    let mut items: Vec<_> = (0..20).map(|i| suggestion(format!("/cmd{i:02}")).hint("<arg>").insert(format!("/cmd{i:02} "))).collect();
+    items.insert(0, suggestion("/clear").acts().insert("/clear"));
+    Some(Suggestions { range: 0..end, items: items.into_iter().filter(|s| s.label.starts_with(&text[..end])).collect() })
+}
+
+#[test]
+fn a_long_list_of_suggestions_all_show_and_one_that_acts_passes_enter_on() {
+    let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+    let s = sent.clone();
+    let mut sig = None;
+    let mut d = Driver::new(1.0, (500, 600), Theme::default(), |cx| {
+        let v = cx.signal(String::new());
+        sig = Some(v);
+        let area = crate::text_area().value(v).suggest(acting).autofocus(true).on_key(move |ev| {
+            if ev.key == Key::Enter && ev.mods == Mods::NONE {
+                s.borrow_mut().push(v.get_untracked());
+                return true;
+            }
+            false
+        });
+        column((text("top"), area)).padding(20.0).gap(400.0).align_start()
+    });
+    d.update();
+    let value = sig.unwrap();
+    type_text(&mut d, "/");
+    assert!(shown(&d, "/cmd19"), "past eight, all of them, in a list that scrolls");
+    assert!(d.ui.borrow().find_text("<arg>").is_some(), "with their hints");
+    for _ in 0..19 {
+        press_key(&mut d, KeyEvent::key(Key::Down));
+    }
+    press_key(&mut d, KeyEvent::key(Key::Tab));
+    assert_eq!(value.get_untracked(), "/cmd18 ", "the highlight went down the list");
+    assert!(sent.borrow().is_empty(), "taking an ordinary one sends nothing");
+    value.set(String::new());
+    d.update();
+    type_text(&mut d, "/cl");
+    press_key(&mut d, KeyEvent::key(Key::Enter));
+    assert_eq!(*sent.borrow(), ["/clear"], "one that acts is put in, then Enter goes on");
+}
+
+#[test]
+fn a_menu_item_shows_a_coloured_detail_and_bold_label() {
+    let amber = [1.0, 0.6, 0.0, 1.0];
+    let mut d = button_driver(|cx| {
+        let open = cx.signal(true);
+        crate::AnyView::new(button("Profiles").menu(open, move || vec![item("Work").bold().checked(true), item("Home").detail_colored("3 waiting", amber).tooltip("Your home profile")]))
+    });
+    d.update();
+    assert!(d.ui.borrow().find_text("3 waiting").is_some());
+    let id = node(&d, "3 waiting");
+    assert!(d.ui.borrow().text_glyphs(id).iter().all(|g| g.color == amber));
+}

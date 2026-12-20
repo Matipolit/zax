@@ -18,7 +18,7 @@ pub(crate) use blocks::apply_panel_part;
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};
 pub use controls::{Segmented, Toggle, segmented, toggle};
-pub use fields::{TextArea, TextInput, selectable, text_area, text_input};
+pub use fields::{FieldControl, TextArea, TextInput, selectable, text_area, text_input};
 pub use menus::{MenuItem, Select, item, select};
 pub use markdown::{Markdown, markdown};
 pub use suggest::{Suggestion, Suggestions, suggestion};

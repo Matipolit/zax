@@ -86,15 +86,27 @@ fn main() {
     `separator()` (`.vertical()`).
   - `toggle(signal)`, `segmented(options, index)`: knob and pill slide by offset.
   - `.menu(open, items)` on any view (`item(label)` with `.icon()`, `.checked()`, `.enabled()`,
-    `.on_select()`; `MenuItem::separator()`), taking the keyboard; `select(options, index)`.
+    `.on_select()`, `.tooltip()`, `.detail()` or `.detail_colored()` at its end, `.bold()`;
+    `MenuItem::separator()`), taking the keyboard; `select(options, index)`.
   - `state_mark(status)` (running, needs you, done, failed, stopped), `elapsed(since, active)`
     (`.ago()`): it wakes only when its text changes, and never while inactive or hidden.
   - `banner(text)` (`.tone()`, `.action()`, `.shown()`): grows open and closed.
   - `text_input()` (`.value`, `.placeholder`, `.autofocus`, `.enabled`), `text_area()`
     (`.max_lines`, `.styling`): grows with its lines, then scrolls, keeping the caret in view;
     `selectable(text)`. Both fields take `.suggest(source)`: completions for the word at the
-    caret (`suggestion(label)` with `.detail()`, `.insert()`), in a popup beside that word; Up and
-    Down, Enter or Tab, Escape, or a click, and the field keeps its focus.
+    caret (`suggestion(label)` with `.hint()` in a column of its own, `.detail()`, `.insert()`,
+    `.acts()`: taken with Enter, Enter goes on to the field, a command sent at once), in a popup
+    beside that word that scrolls when long; Up and Down, Enter or Tab, Escape, or a click, and
+    the field keeps its focus.
+  - Both fields: `.size(TypeSize)`, `.on_focus(f)`, `.on_blur(f)`, `.select_on_focus()`, and
+    `.control(FieldControl::new())` to drive them (`focus()`, `select_all()`, `caret_to_end()`,
+    `select(range)`, `insert(text)`, `focused()`); `cx.text_focus()` says whether any field has
+    the keyboard. Ctrl+Z and Ctrl+Shift+Z (Ctrl+Y) take back and redo a word of typing, a run of
+    Backspace or a paste at a time; Shift+Insert pastes, Ctrl+Insert copies, Shift+Delete cuts.
+    The caret blinks at Plasma's rate and rests, lit, after 10 s without typing.
+  - Tab and Shift+Tab move the keyboard through the fields and what takes a click
+    (`.tab_stop(bool)` to say otherwise): what Tab came to shows a ring, and Space or Enter
+    clicks it.
 - **Blocks** (`GALLERY_PART=6` and `7`):
   - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`, `.highlight()`, `.italic()`,
     `.color(c)` or `.dim()` for all its text, `.end_mark(on)`: an accent `▍` after its last text
@@ -486,7 +498,6 @@ In rough order:
 - **Step 3 of the components** (`docs/superpowers/specs/2026-12-17-zax-components-design.md`):
   buttons in their kinds, toggle, segmented control, chips, badges, state marks, elapsed time,
   menus and selects on the popups, the text input and area.
-- **Undo** in the editor, and keeping the caret in view inside a scroll area.
 - **Scrolling by moving kept pixels.** A scroll repaints its whole view, and with 4 swapchain
   images each such repaint is drawn into each of them. Following a stream, that is 98.6% of the
   pixels zax draws (0.71% GPU here). Keeping one retained image that is always current, moving
