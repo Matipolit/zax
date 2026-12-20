@@ -37,12 +37,13 @@ pub struct Button {
     kind: Kind,
     small: bool,
     enabled: Prop<bool>,
+    elide: bool,
 }
 
 /// A button with a label: neutral unless told `.primary()`, `.ghost()` or `.danger()`. Give it
 /// `.on_click(…)`.
 pub fn button(label: impl IntoProp<String>) -> Button {
-    Button { label: label.into_prop(), icon: None, icon_end: None, kind: Kind::Neutral, small: false, enabled: Prop::Const(true) }
+    Button { label: label.into_prop(), icon: None, icon_end: None, kind: Kind::Neutral, small: false, enabled: Prop::Const(true), elide: false }
 }
 
 impl Button {
@@ -87,11 +88,35 @@ impl Button {
         self.enabled = on.into_prop();
         self
     }
+
+    /// Short of room in its row, it gives way (down to its icons), its label cut short with an
+    /// ellipsis; otherwise a button keeps its size.
+    pub fn elide(mut self) -> Button {
+        self.elide = true;
+        self
+    }
 }
 
 impl View for Button {
     fn build(self, cx: &mut Cx) -> NodeId {
-        build_button(cx, Look::labelled(self.kind, self.small), self.icon, Some(self.label), self.icon_end, self.enabled)
+        let id = build_button(cx, Look::labelled(self.kind, self.small), self.icon, Some(self.label), self.icon_end, self.enabled);
+        if self.elide {
+            let mut ui = cx.ui.borrow_mut();
+            ui.update_style(id, |s| {
+                s.flex_shrink = 1.0;
+                s.min_size.width = LengthPercentageAuto::length(0.0);
+            });
+            // Its label, between its icons, is what gives way.
+            let label = ui.children(id).iter().copied().find(|&c| ui.is_text(c));
+            if let Some(label) = label {
+                ui.set_elide(label, true);
+                ui.update_style(label, |s| {
+                    s.flex_shrink = 1.0;
+                    s.min_size.width = LengthPercentageAuto::length(0.0);
+                });
+            }
+        }
+        id
     }
 }
 

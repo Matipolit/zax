@@ -2808,6 +2808,24 @@ fn elide_driver(width: Signal<f32>) -> Driver {
 }
 
 #[test]
+fn an_eliding_button_gives_way_in_a_narrow_row_and_the_others_keep_their_size() {
+    const LONG: &str = "Default (recommended) and then some more words";
+    let mut d = Driver::new(1.0, (600, 200), Theme::default(), |_| {
+        column((crate::row((crate::button(LONG).small().ghost().elide(), crate::button("Send").small().primary())).gap(4.0).width(220.0),)).padding(20.0).align_start()
+    });
+    d.update();
+    let ui = d.ui.borrow();
+    let send = ui.bounds(parent_of(&d, "Send"));
+    let long = ui.bounds(parent_of(&d, LONG));
+    let row = ui.bounds(ui.parent(parent_of(&d, "Send")).unwrap());
+    assert!(send.x + send.w <= row.x + row.w + 0.5, "Send stays in its row: {send:?} {row:?}");
+    assert!(long.x + long.w <= send.x, "the long one gives way: {long:?} {send:?}");
+    let label = ui.bounds(node(&d, LONG));
+    assert!(label.x + label.w <= long.x + long.w + 0.5, "its label is cut to it: {label:?} {long:?}");
+    assert_eq!(ui.text_glyphs(node(&d, LONG)).len() < LONG.len(), true, "cut short");
+}
+
+#[test]
 fn an_elided_text_stays_on_one_line_inside_its_box() {
     let width = crate::reactive::signal(200.0f32);
     let mut d = elide_driver(width);
