@@ -2882,3 +2882,50 @@ fn a_click_that_comes_with_the_pointer_entering_still_clicks() {
     d.update();
     assert_eq!(clicks.get(), 1);
 }
+
+#[test]
+fn markdown_streaming_shows_an_end_mark_after_its_last_text() {
+    let on = crate::reactive::signal(true);
+    let mut src = None;
+    let mut d = button_driver(|cx| {
+        let s = cx.signal("para one\n\n- item".to_owned());
+        src = Some(s);
+        crate::AnyView::new(markdown(s).end_mark(on).width(400.0))
+    });
+    assert!(d.ui.borrow().find_text("item\u{258D}").is_some(), "after the last item's text");
+    assert!(d.ui.borrow().find_text("para one").is_some(), "not after the others");
+    src.unwrap().set("para one\n\n```\ncode\n```".into());
+    d.update();
+    assert!(d.ui.borrow().find_text("para one").is_some(), "ending in code: none");
+    src.unwrap().set("para one".into());
+    on.set(false);
+    d.update();
+    assert!(d.ui.borrow().find_text("para one").is_some(), "streaming over: gone");
+}
+
+#[test]
+fn markdown_takes_a_colour_for_all_its_text() {
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let d = button_driver(|_| crate::AnyView::new(markdown("plain and **bold**").color(red).italic().width(400.0)));
+    let id = node(&d, "plain and bold");
+    let glyphs = d.ui.borrow().text_glyphs(id);
+    assert!(!glyphs.is_empty() && glyphs.iter().all(|g| g.color == red), "every glyph red");
+}
+
+#[test]
+fn a_path_elided_in_the_middle_keeps_its_file_name() {
+    let path = "/home/someone/projects/a-long-project-name/src/components/widgets.rs";
+    let d = button_driver(|_| crate::AnyView::new(text(path).elide_middle().width(200.0)));
+    let ui = d.ui.borrow();
+    let shown = ui.shown_text(ui.find_text(path).unwrap()).unwrap();
+    assert!(shown.ends_with("/widgets.rs") && shown.starts_with("/home") && shown.contains('\u{2026}'), "{shown}");
+}
+
+#[test]
+fn a_wrapping_row_flows_onto_more_lines() {
+    let d = button_driver(|_| crate::AnyView::new(crate::row((text("first chip"), text("second chip"), text("third chip"))).gap(8.0).wrap().width(180.0)));
+    let ui = d.ui.borrow();
+    let (a, c) = (ui.bounds(ui.find_text("first chip").unwrap()), ui.bounds(ui.find_text("third chip").unwrap()));
+    assert!(c.y > a.y + a.h - 0.5, "the third on a line below: {a:?} {c:?}");
+    assert!((c.x - a.x).abs() < 0.5, "from the start: {a:?} {c:?}");
+}

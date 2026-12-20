@@ -71,6 +71,7 @@ impl Ui {
     pub(super) fn sync_text_focus(&mut self) {
         let on = self.focused.filter(|&f| self.is_alive(f)).is_some_and(|f| self.edit_state(f).is_some_and(|e| matches!(e.mode, EditMode::Edit { .. })));
         if let Some(s) = self.text_focus
+            && s.is_alive()
             && s.get_untracked() != on
         {
             s.set(on);

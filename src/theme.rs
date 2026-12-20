@@ -143,6 +143,9 @@ pub struct Theme {
     pub caret_rest: Duration,
     /// The ring around a view that has the keyboard focus from Tab (a button, a row).
     pub focus_ring: Color,
+    /// Animations off (Plasma's `AnimationDurationFactor=0`): animated values go to their targets
+    /// at once and spinners stand still. Set it to override what Plasma says.
+    pub reduced_motion: bool,
     /// The accent as given, before it was fitted to the mode.
     given_accent: Color,
 }
@@ -218,6 +221,7 @@ impl Theme {
             caret_blink: CARET_BLINK,
             caret_rest: Duration::from_secs(10),
             focus_ring: fitted,
+            reduced_motion: false,
             given_accent: accent,
         }
     }
@@ -236,7 +240,7 @@ impl Theme {
     pub(crate) fn from_plasma_text(text: &str) -> Theme {
         let p = parse_kdeglobals(text);
         let dark = p.window.is_none_or(|w| luminance(w) < 0.5);
-        let theme = Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or(""));
+        let theme = Theme::new(p.accent.unwrap_or(rgb(DEFAULT_ACCENT)), dark, p.font.as_deref().unwrap_or(""), p.fixed.as_deref().unwrap_or("")).reduced_motion(p.reduced_motion);
         // Qt's flash time is a whole blink, shown and hidden, within 200 ms and 2 s; 0 is steady.
         let blink = p.blink.map_or(CARET_BLINK, |ms| if ms <= 0 { Duration::ZERO } else { Duration::from_millis(ms.clamp(200, 2000) as u64 / 2) });
         Theme { caret_blink: blink, ..theme }
@@ -244,12 +248,18 @@ impl Theme {
 
     /// The same accent and fonts (and caret), light.
     pub fn light(self) -> Theme {
-        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font) }
+        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion) }
     }
 
     /// The same accent and fonts (and caret), dark.
     pub fn dark(self) -> Theme {
-        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font) }
+        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion) }
+    }
+
+    /// With animations off, or on, whatever Plasma says (an app's own setting).
+    pub fn reduced_motion(mut self, on: bool) -> Theme {
+        self.reduced_motion = on;
+        self
     }
 }
 
@@ -262,6 +272,8 @@ pub(crate) struct Plasma {
     pub fixed: Option<String>,
     /// `[KDE] CursorBlinkRate`: a whole blink, ms (what Plasma hands Qt as its flash time).
     pub blink: Option<i32>,
+    /// `[KDE] AnimationDurationFactor=0`: animations off.
+    pub reduced_motion: bool,
 }
 
 pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
@@ -283,6 +295,7 @@ pub(crate) fn parse_kdeglobals(text: &str) -> Plasma {
             ("General", "font") => p.font = family(value),
             ("General", "fixed") => p.fixed = family(value),
             ("KDE", "CursorBlinkRate") => p.blink = value.parse().ok(),
+            ("KDE", "AnimationDurationFactor") => p.reduced_motion = value.parse::<f32>().is_ok_and(|f| f <= 0.0),
             _ => {}
         }
     }

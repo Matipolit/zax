@@ -96,14 +96,18 @@ fn main() {
     caret (`suggestion(label)` with `.detail()`, `.insert()`), in a popup beside that word; Up and
     Down, Enter or Tab, Escape, or a click, and the field keeps its focus.
 - **Blocks** (`GALLERY_PART=6` and `7`):
-  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`, `.highlight()`): paragraphs, headings,
+  - `markdown(source)` (`.size()`, `.on_link()`, `.link_for_code()`, `.highlight()`, `.italic()`,
+    `.color(c)` or `.dim()` for all its text, `.end_mark(on)`: an accent `▍` after its last text
+    while a reply streams): paragraphs, headings,
     lists and task lists, quotes, rules, fences, inline styles and links; tables (a column per
     column, as wide as its widest cell, scrolling sideways when wider than the block; the head
     bold on `sunken`, every other row tinted).
     One text per paragraph or item; a new source changes only the blocks that changed (a reply
     streaming sets their texts; a list growing an item builds that item alone).
-  - `code_block(code)` (`.lang()`, `.spans()`, none showing it plain, `.tints()`, `.wrap()`): a copy button whose icon
-    turns to a check for 1.5 s; the code selectable, scrolling sideways unless wrapped.
+  - `code_block(code)` (`.lang()`, `.spans()`, none showing it plain, `.tints()`, `.wrap()`,
+    `.size(px)`): a copy button whose icon turns to a check for 1.5 s; the code selectable,
+    scrolling sideways unless wrapped. `.bare()`: the code alone, no header, frame or padding (a
+    diff inside something that frames it).
   - `disclosure(header, body)` (`.open()`): its body built on first open, growing to its height.
   - `panel(children)`, and `.panel_part(part)` for a panel spread over a list's rows;
     `.corners([…])`, a radius per corner; `.stripe(color)`, a bar down a view's side.
@@ -115,8 +119,12 @@ fn main() {
     state kept; nothing in it is in view, so spinners and clocks stop), `quit()`, `shown()`;
     `cx.on_close(f)` decides what a close request does (hide to a tray instead).
   - `switch(key, build)`: a view built again whenever its key changes (a page per state).
-  - `text_input().password()`; `.elide()` on `text` and `rich`; `strokes(lines)`, lines through
-    points with round caps and joins (graphs).
+  - `text_input().password()`; `.elide()` on `text` and `rich`, or `.elide_middle()` (a path
+    keeps its file name); `strokes(lines)`, lines through points with round caps and joins
+    (graphs).
+  - `.wrap()` on a row: its children flow onto more lines (chips).
+  - Spinners all step on one clock and wake the loop together. `Theme::reduced_motion` (Plasma's
+    `AnimationDurationFactor=0`, or the app's own) stops them and makes animated values jump.
 - **Chat parts, general** (`GALLERY_PART=8`):
   - `.selection_group()` on any view: one selection runs across the selectable texts it holds (a
     drag, Shift and a press, by words or lines after a double or triple press); Ctrl+A takes them
@@ -146,11 +154,15 @@ fn main() {
   `.horizontal()` scrolls sideways instead (the content keeps its own width), and `.both()`
   scrolls both ways, each axis with its own physics and scrollbar. The physics follow iOS
   (`src/scroll.rs`, from `reports/Scrolling physics and overscroll.md`).
+  - **`.tracked()`**: its scrollbar always 8 px wide over a faint track, the thumb as short as a
+    twentieth of it (a long chat or file).
   - **`.follow_end()`** opens at the end and stays there as the content grows, while the view
     rests there: a chat being written. Scrolling away stops following; back at the end it starts
     again.
   - **`.control(ScrollControl::new())`** drives it from a handler (`to_end()`, `to_start()`,
-    `to_y(y)`) and says whether it is within half its height of its end (`near_end()`, a signal
+    `to_y(y)`, `to_row(i, align)` for a row of the list it shows and `to_view(node, align)`, 0
+    the top, 0.5 centred, 1 the bottom: a far row lands exactly, its neighbours laid out on the
+    way) and says whether it is within half its height of its end (`near_end()`, a signal
     set only when that changes): a chat's "newest" button.
   - **Nesting**, as browsers do it (`src/ui/scrolling.rs`): a touchpad gesture attaches each
     axis, at its first push that way, to the innermost area under the pointer that can still move
@@ -492,7 +504,6 @@ In rough order:
 - **Automatic layers:** promoting large moving things on their own, once measurements say where
   the line is.
 - **More scrolling features:**
-  - scrolling to keep something in view;
   - Shift+wheel for sideways scrolling (it needs the keyboard first);
   - tuning the constants by feel on this laptop: touchpad gain, fling cut-off, bounce
     stiffness.

@@ -493,6 +493,17 @@ pub trait ViewExt: View + Sized {
         self.layout(|s| s.justify_content = JustifyContent::SPACE_BETWEEN)
     }
 
+    /// Its children flow onto more lines when they don't fit (a row of chips), its `.gap()`
+    /// between them and between the lines; its lines keep to the start across. It wraps at its
+    /// own width: let it stretch across its column, or give it one (in an `align_start` column a
+    /// row is as wide as all its children, and never wraps).
+    fn wrap(self) -> Styled<Self> {
+        self.layout(|s| {
+            s.flex_wrap = taffy::FlexWrap::Wrap;
+            s.align_content = taffy::AlignContent::START;
+        })
+    }
+
     fn background(self, color: impl IntoProp<Color>) -> Styled<Self> {
         styled(self, Modifier::Background(color.into_prop()))
     }
