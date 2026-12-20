@@ -2,7 +2,7 @@
 //! on a real compositor where no person types. KWin lets a client use it only if a desktop file
 //! names this binary and the interface (`tools/latency.sh` writes one).
 //!
-//!   poke move X Y | click | key CODE | down CODE | up CODE | pace MS | type TEXT | wheel DY | sleep MS ...
+//!   poke move X Y | click | rclick | press | release | key CODE | down CODE | up CODE | pace MS | type TEXT | wheel DY | sleep MS ...
 //!
 //! `move` is absolute, in the compositor's logical pixels; `key` an evdev code, pressed and
 //! released (`down` and `up` hold one, a modifier); `type` only lowercase letters and spaces (a US
@@ -23,6 +23,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 delegate_noop!(State: ignore FakeInput);
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 /// The evdev code of a lowercase letter or a space on a US layout.
 fn code(c: char) -> Option<u32> {
@@ -54,6 +55,11 @@ fn main() {
                 let x: f64 = args.next().unwrap().parse().unwrap();
                 let y: f64 = args.next().unwrap().parse().unwrap();
                 fake.pointer_motion_absolute(x, y);
+            }
+            // The right button: a context menu.
+            "rclick" => {
+                fake.button(BTN_RIGHT, 1);
+                fake.button(BTN_RIGHT, 0);
             }
             "click" => {
                 fake.button(BTN_LEFT, 1);
