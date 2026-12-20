@@ -719,6 +719,27 @@ fn a_long_list_lays_out_only_the_rows_near_the_view() {
 }
 
 #[test]
+fn a_full_glyph_atlas_starts_over_and_no_glyph_is_left_blank() {
+    const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let size = crate::reactive::signal(12.0f32);
+    let mut d = Driver::new(1.0, (1600, 1200), Theme::default(), move |_| column((crate::switch(move || size.get().to_bits(), |bits| text(LETTERS).size(f32::from_bits(bits))), text("held").size(14.0))));
+    d.update();
+    d.paint();
+    let held = d.ui.borrow().text_glyphs(node(&d, "held")).len();
+    // Ever larger: every size is new glyphs, far more than the atlas holds at once (what shows at
+    // once always fits: at 110 px these 62 take about half of it).
+    for step in 0..40 {
+        size.set(12.0 + step as f32 * 2.5);
+        d.update();
+        d.paint();
+        let ui = d.ui.borrow();
+        assert_eq!(ui.text_glyphs(node(&d, LETTERS)).len(), LETTERS.len(), "at size {}: a glyph left blank", 12.0 + step as f32 * 2.5);
+        assert_eq!(ui.text_glyphs(node(&d, "held")).len(), held, "the text that stayed keeps its glyphs");
+    }
+    assert!(d.ui.borrow().text.atlas.resets > 0, "the atlas filled and started over");
+}
+
+#[test]
 fn a_long_list_makes_only_the_rows_near_the_view_and_the_others_as_they_come() {
     let built = std::rc::Rc::new(std::cell::Cell::new(0));
     let b = built.clone();

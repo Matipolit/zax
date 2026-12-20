@@ -2195,6 +2195,9 @@ impl Ui {
             return false;
         }
         i.image = Some((px, self.text.atlas.icon(i.icon, px)));
+        if self.text.atlas.full {
+            self.raster_pending = true;
+        }
         true
     }
 
@@ -2230,6 +2233,10 @@ impl Ui {
             {
                 self.text.rasterize(block);
             }
+            // No room for some of its glyphs: the atlas starts over with what shows.
+            if self.text.atlas.full {
+                self.raster_pending = true;
+            }
         }
     }
 
@@ -2237,6 +2244,34 @@ impl Ui {
     /// layer showing): before the atlas goes to the GPU and anything is drawn. A text out of view
     /// keeps none.
     fn rasterize_visible(&mut self) {
+        self.rasterize_visible_once();
+        // Full: what shows is drawn again in an atlas started over (once: what shows alone always
+        // fits).
+        if self.text.atlas.full {
+            self.start_atlas_over();
+            self.rasterize_visible_once();
+        }
+    }
+
+    /// The atlas found no room for a glyph or an icon: it is emptied, every text and icon is to
+    /// have its quads made again, and the window is drawn again whole.
+    fn start_atlas_over(&mut self) {
+        self.text.atlas.start_over();
+        for (_, node) in self.nodes.iter_mut() {
+            match node.as_mut().map(|n| &mut n.kind) {
+                Some(Kind::Text(t)) => {
+                    if let Some(block) = &mut t.block {
+                        block.unrasterize();
+                    }
+                }
+                Some(Kind::Icon(i)) => i.image = None,
+                _ => {}
+            }
+        }
+        self.damage_all();
+    }
+
+    fn rasterize_visible_once(&mut self) {
         self.raster_pending = false;
         if let Some(root) = self.root
             && self.node(root).placed

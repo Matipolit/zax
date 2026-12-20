@@ -299,6 +299,11 @@ pub struct Atlas {
     glyphs: HashMap<GlyphKey, GlyphSlot, BuildHasherDefault<FxHasher>>,
     /// Icon images, by icon and size in physical pixels.
     pub(crate) icons: HashMap<(Glyph, u32), GlyphSlot, BuildHasherDefault<FxHasher>>,
+    /// An image found no room since it last started over: what shows is to be drawn again in an
+    /// atlas started over (`Ui::start_atlas_over`).
+    pub full: bool,
+    /// How many times it started over.
+    pub resets: u32,
 }
 
 impl Atlas {
@@ -309,12 +314,29 @@ impl Atlas {
             packer: ShelfPacker::new(ATLAS_SIZE),
             glyphs: HashMap::default(),
             icons: HashMap::default(),
+            full: false,
+            resets: 0,
         }
     }
 
-    /// Copies a `w`×`h` coverage image in; where it went (empty if the atlas is full).
-    fn place(&mut self, w: u32, h: u32, data: &[u8]) -> Rect {
-        let Some((ax, ay)) = self.packer.alloc(w, h) else { return Rect::EMPTY };
+    /// Empties it: every glyph and icon is placed anew as it is next drawn.
+    pub(crate) fn start_over(&mut self) {
+        self.pixels.fill(0);
+        self.dirty = Rect::new(0, 0, ATLAS_SIZE as i32, ATLAS_SIZE as i32);
+        self.packer = ShelfPacker::new(ATLAS_SIZE);
+        self.glyphs.clear();
+        self.icons.clear();
+        self.full = false;
+        self.resets += 1;
+    }
+
+    /// Copies a `w`×`h` coverage image in; where it went. `None` if there is no room: the atlas
+    /// is marked full, and nothing is kept of the image (it is placed once the atlas starts over).
+    fn place(&mut self, w: u32, h: u32, data: &[u8]) -> Option<Rect> {
+        let Some((ax, ay)) = self.packer.alloc(w, h) else {
+            self.full = true;
+            return None;
+        };
         for row in 0..h {
             let src = &data[(row * w) as usize..((row + 1) * w) as usize];
             let at = ((ay + row) * ATLAS_SIZE + ax) as usize;
@@ -322,7 +344,7 @@ impl Atlas {
         }
         let uv = Rect::new(ax as i32, ay as i32, w as i32, h as i32);
         self.dirty = self.dirty.union(&uv);
-        uv
+        Some(uv)
     }
 
     /// Where `icon` at `px` physical pixels is, rasterizing it the first time.
@@ -330,7 +352,7 @@ impl Atlas {
         if let Some(slot) = self.icons.get(&(icon, px)) {
             return slot.uv;
         }
-        let uv = self.place(px, px, &crate::icons::rasterize(icon, px));
+        let Some(uv) = self.place(px, px, &crate::icons::rasterize(icon, px)) else { return Rect::EMPTY };
         self.icons.insert((icon, px), GlyphSlot { uv, left: 0, top: 0 });
         uv
     }
@@ -416,6 +438,14 @@ pub struct TextBlock {
 }
 
 impl TextBlock {
+    /// Its quads are to be made again (the atlas started over): they point into it.
+    pub(crate) fn unrasterize(&mut self) {
+        self.rasterized = false;
+        for p in &mut self.paras {
+            p.rasterized = false;
+        }
+    }
+
     /// Takes `color` for what has no colour of its own: its glyphs are made again, its shaping
     /// and line breaks kept.
     pub fn recolor(&mut self, color: [f32; 4]) {
@@ -905,9 +935,9 @@ impl TextSystem {
                             });
                             let slot = match image {
                                 Some(img) if img.placement.width > 0 && img.placement.height > 0 => {
-                                    // A full atlas drops the glyph (an empty place); a real
-                                    // eviction comes later.
-                                    let uv = self.atlas.place(img.placement.width, img.placement.height, &img.data);
+                                    // A full atlas keeps nothing of it: once what shows is done,
+                                    // the atlas starts over and it is drawn again.
+                                    let Some(uv) = self.atlas.place(img.placement.width, img.placement.height, &img.data) else { continue };
                                     GlyphSlot { uv, left: img.placement.left, top: img.placement.top }
                                 }
                                 _ => GlyphSlot { uv: Rect::EMPTY, left: 0, top: 0 },
