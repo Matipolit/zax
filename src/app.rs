@@ -84,6 +84,7 @@ impl Driver {
         let ts = theme.type_scale;
         let type_sizes = [ts.caption, ts.small, ts.body, ts.title, ts.heading].iter().map(|t| (t.size, t.line)).collect();
         let ui = Rc::new(RefCell::new(Ui::new(scale, size)));
+        crate::motion::set_reduced(theme.reduced_motion);
         {
             let mut ui = ui.borrow_mut();
             ui.background = theme.canvas;
