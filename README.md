@@ -146,6 +146,8 @@ fn main() {
     keeps its file name); `strokes(lines)`, lines through points with round caps and joins
     (graphs).
   - `.wrap()` on a row: its children flow onto more lines (chips).
+  - A selectable text that loses lines at its start (a log's tail) keeps its selection on the
+    same characters, and a scroll area scrolled away from its end keeps the same lines in view.
   - `image(data)`: a picture from `ImageData::from_rgba(w, h, pixels)` (the app decodes; cheap
     to clone, `Send`), as large as its pixels unless shrunk by its column, `max_width`,
     `max_height` or a size, its corners its `radius`. `.fit(Fit::Contain | Cover | Fill |

@@ -1659,6 +1659,15 @@ impl Ui {
     }
 
     fn replace_text(&mut self, id: NodeId, text: String, spans: Vec<(std::ops::Range<usize>, SpanStyle)>) {
+        // A text that lost lines at its start (a log's tail): what is selected stays on the same
+        // characters, and a scroll area scrolled up keeps the same lines in view.
+        let dropped = match &self.node(id).kind {
+            Kind::Text(t) => dropped_prefix(&t.text, &text),
+            _ => None,
+        };
+        if let Some(k) = dropped.filter(|&k| k > 0) {
+            self.keep_after_drop(id, k);
+        }
         // Its hovered link's underline isn't in its glyphs: it goes, with the hover, until the
         // pointer moves again (the link may be gone, or be another span).
         if self.hovered_link.is_some_and(|(at, _)| at == id) {
@@ -3161,6 +3170,17 @@ impl Ui {
     pub fn node_count(&self) -> usize {
         self.nodes.len() - self.free.len()
     }
+}
+
+/// How many bytes `old` lost at its start to become `new`, at a line's start: `new` goes on
+/// from what `old` holds after them (a log's tail that dropped lines and grew). `None` when it is
+/// another text.
+fn dropped_prefix(old: &str, new: &str) -> Option<usize> {
+    if old.is_empty() || new.starts_with(old) {
+        return Some(0);
+    }
+    let starts = std::iter::once(0).chain(old.match_indices('\n').map(|(i, _)| i + 1));
+    starts.filter(|&k| k > 0 && k < old.len()).find(|&k| new.starts_with(&old[k..]))
 }
 
 /// What `glyphs` cover, relative to their text origin.

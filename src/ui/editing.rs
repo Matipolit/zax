@@ -589,6 +589,39 @@ impl Ui {
         self.paste_request = true;
     }
 
+    /// Its text is to lose its first `k` bytes: its selection moves back with the characters it
+    /// is on (and goes if they go), and the nearest scroll area scrolled away from its end moves
+    /// up by the lines gone, so what shows stays.
+    pub(super) fn keep_after_drop(&mut self, id: NodeId, k: usize) {
+        let gone = self.position_of(id, k).zip(self.position_of(id, 0)).map(|(at, top)| at.y - top.y).unwrap_or(0.0);
+        if let Some(e) = self.edit_state_mut(id) {
+            let (a, f) = (e.selection.anchor.at, e.selection.focus.at);
+            if a.min(f) >= k {
+                e.selection.anchor.at = a - k;
+                e.selection.focus.at = f - k;
+            } else {
+                e.selection.anchor.at = 0;
+                e.selection.focus.at = 0;
+            }
+        }
+        if gone <= 0.0 {
+            return;
+        }
+        let mut at = self.node(id).parent;
+        while let Some(a) = at {
+            if self.node(a).scroll.as_deref().is_some_and(|s| s.axes.has(super::scrolling::Axis::Y)) {
+                if let Some(state) = self.node_mut(a).scroll.as_deref_mut()
+                    && !state.following()
+                {
+                    state.shift(-gone);
+                    self.mark_dirty(a);
+                }
+                return;
+            }
+            at = self.node(a).parent;
+        }
+    }
+
     /// Selects all of its text.
     pub fn edit_select_all(&mut self, id: NodeId) {
         let len = match &self.node(id).kind {

@@ -3361,3 +3361,34 @@ fn a_fields_right_press_offers_cut_copy_and_paste() {
     assert_eq!(d.take_copy().as_deref(), Some("some"));
     assert_eq!(value.get_untracked(), " words");
 }
+
+#[test]
+fn a_log_that_drops_its_first_lines_keeps_the_selection_and_the_lines_in_view() {
+    let lines = |from: usize, to: usize| (from..to).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut log = None;
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |cx| {
+        let s = cx.signal(lines(0, 40));
+        log = Some(s);
+        crate::scroll(rich(move || vec![span(s.get())]).selectable()).grow(1.0)
+    });
+    d.update();
+    let log = log.unwrap();
+    let id = node(&d, &lines(0, 40));
+    d.ui.borrow_mut().set_focus(Some(id));
+    // "line 12" selected, the view scrolled to show it.
+    let start = lines(0, 12).len();
+    d.ui.borrow_mut().set_selection(id, start..start + 7);
+    d.pointer_move(100.0, 100.0);
+    d.scroll(200.0);
+    d.update();
+    let before = d.ui.borrow().position_of(id, start).unwrap().y;
+    // Five lines drop off the top, five come at the end.
+    log.set(lines(5, 45));
+    d.update();
+    let ui = d.ui.borrow();
+    let id = ui.find_text(&lines(5, 45)).unwrap();
+    let r = ui.selection(id).unwrap();
+    assert_eq!(&lines(5, 45)[r.clone()], "line 12", "the same characters");
+    let after = ui.position_of(id, r.start).unwrap().y;
+    assert!((after - before).abs() < 0.5, "the same place on screen: {before} then {after}");
+}
