@@ -295,3 +295,20 @@ scrolling while selecting: frames only while the area can still move; held past 
 found: a horizontal scroll area fitted its content to its own width: code with spaces wrapped
   instead of scrolling (`a_long_line_with_spaces_scrolls_sideways_too`)
 timings: not taken (the machine was shared); counts only
+
+## 24. What Kapelle's window found (2026-12-20)
+measured in Kapelle (`zwin::bench`, its PERF_LEDGER.md "The window drawn with zax"): a thread of
+  5,000 items (4,295 rows), a sidebar of 180 threads, E-core p50
+reactive: disposing N siblings one by one scanned their parent's children (O(N²)), and dropping
+  an effect scanned the subscribers of each signal it read; both are counted and dropped lazily
+  once half are stale. Switching threads 100.5 → 80.0 ms
+lists: `for_rows` makes a row's view when it first comes near the view (a placeholder, stacked at
+  the estimate, until then); a few rows inserted near the view are made at once; Ctrl+A in a
+  group makes the rest first (`ctrl_a_in_a_long_list_copies_the_rows_far_from_the_view_too` still
+  passes). Opening 110.2 → 17.7 ms, switching 80.0 → 11.1 ms, 59,607 → 5,255 nodes, 230 → 102 MB
+`Rows::move_row`: a row moved keeps its view (Kapelle's sidebar moved a thread to the top by
+  setting every row it passed: 3.21 → 0.37 ms)
+fonts: loaded on a thread at `run`'s start (first frame 76.7 → 61.1 ms, median, headless KWin);
+  fallback fonts for symbols and emoji found on a thread once the window shows (a streaming
+  reply's first word waited 94 ms on `FcFontSort`, now 2.6 ms at worst)
+`ZAX_STATS`: how long each step of starting took (window, GPU, views, first frame)
