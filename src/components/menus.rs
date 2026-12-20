@@ -11,7 +11,7 @@ use taffy::{AlignItems, FlexDirection, LengthPercentage, LengthPercentageAuto, S
 
 use super::buttons::{DISABLED, button};
 use super::chips::separator;
-use crate::icons::Icon;
+use crate::icons::{Glyph, Icon};
 use crate::keys::{Key, KeyEvent};
 use crate::motion;
 use crate::reactive::{self, Scope, Signal};
@@ -28,7 +28,7 @@ fn lp(v: f32) -> LengthPercentage {
 pub struct MenuItem(Entry);
 
 enum Entry {
-    Item { label: Prop<String>, icon: Option<Icon>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler> },
+    Item { label: Prop<String>, icon: Option<Glyph>, checked: Prop<bool>, enabled: Prop<bool>, on_select: Option<Handler> },
     Separator,
 }
 
@@ -43,7 +43,7 @@ impl MenuItem {
         MenuItem(Entry::Separator)
     }
 
-    fn set(mut self, f: impl FnOnce(&mut Option<Icon>, &mut Prop<bool>, &mut Prop<bool>, &mut Option<Handler>)) -> MenuItem {
+    fn set(mut self, f: impl FnOnce(&mut Option<Glyph>, &mut Prop<bool>, &mut Prop<bool>, &mut Option<Handler>)) -> MenuItem {
         if let Entry::Item { icon, checked, enabled, on_select, .. } = &mut self.0 {
             f(icon, checked, enabled, on_select);
         }
@@ -51,7 +51,8 @@ impl MenuItem {
     }
 
     /// An icon before its label.
-    pub fn icon(self, glyph: Icon) -> MenuItem {
+    pub fn icon(self, glyph: impl Into<Glyph>) -> MenuItem {
+        let glyph = glyph.into();
         self.set(|i, _, _, _| *i = Some(glyph))
     }
 

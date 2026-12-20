@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use taffy::{AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, LengthPercentageAuto, Style};
 
-use crate::icons::Icon;
+use crate::icons::{Glyph, Icon};
 use crate::motion::{self, Transition};
 use crate::reactive;
 use crate::theme::{Theme, contrast, over, radius, space};
@@ -32,8 +32,8 @@ enum Kind {
 
 pub struct Button {
     label: Prop<String>,
-    icon: Option<Icon>,
-    icon_end: Option<Icon>,
+    icon: Option<Glyph>,
+    icon_end: Option<Glyph>,
     kind: Kind,
     small: bool,
     enabled: Prop<bool>,
@@ -71,14 +71,14 @@ impl Button {
     }
 
     /// An icon before the label.
-    pub fn icon(mut self, icon: Icon) -> Button {
-        self.icon = Some(icon);
+    pub fn icon(mut self, icon: impl Into<Glyph>) -> Button {
+        self.icon = Some(icon.into());
         self
     }
 
     /// An icon after the label (a select's chevron).
-    pub fn icon_end(mut self, icon: Icon) -> Button {
-        self.icon_end = Some(icon);
+    pub fn icon_end(mut self, icon: impl Into<Glyph>) -> Button {
+        self.icon_end = Some(icon.into());
         self
     }
 
@@ -96,15 +96,15 @@ impl View for Button {
 }
 
 pub struct IconButton {
-    icon: Icon,
+    icon: Glyph,
     small: bool,
     enabled: Prop<bool>,
 }
 
 /// A square button showing an icon, with no background until hovered. Give it `.on_click(…)`
 /// and, since it has no words, a `.tooltip(…)`.
-pub fn icon_button(icon: Icon) -> IconButton {
-    IconButton { icon, small: false, enabled: Prop::Const(true) }
+pub fn icon_button(icon: impl Into<Glyph>) -> IconButton {
+    IconButton { icon: icon.into(), small: false, enabled: Prop::Const(true) }
 }
 
 impl IconButton {
@@ -150,7 +150,7 @@ impl Look {
 /// A 20 px round ghost button with an `X`: a chip's remove.
 pub(crate) fn remove_button(cx: &mut Cx, on_remove: crate::ui::Handler) -> NodeId {
     let look = Look { kind: Kind::Ghost, height: 20.0, square: true, small_text: false, icon: 12.0, radius: radius::FULL };
-    let id = build_button(cx, look, Some(Icon::X), None, None, Prop::Const(true));
+    let id = build_button(cx, look, Some(Icon::X.into()), None, None, Prop::Const(true));
     cx.ui.borrow_mut().set_on_click(id, on_remove, reactive::Scope::current());
     id
 }
@@ -172,7 +172,7 @@ fn colours(theme: &Theme, kind: Kind) -> (Color, Color, bool) {
     }
 }
 
-fn build_button(cx: &mut Cx, look: Look, glyph: Option<Icon>, label: Option<Prop<String>>, end: Option<Icon>, enabled: Prop<bool>) -> NodeId {
+fn build_button(cx: &mut Cx, look: Look, glyph: Option<Glyph>, label: Option<Prop<String>>, end: Option<Glyph>, enabled: Prop<bool>) -> NodeId {
     let theme = cx.theme.clone();
     let (base, fg, hairline) = colours(&theme, look.kind);
     let h = look.height;

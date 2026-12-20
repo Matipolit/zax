@@ -8,7 +8,7 @@ use taffy::{AlignItems, AlignSelf, Dimension, FlexDirection, LengthPercentage, L
 
 use super::Tone;
 use super::buttons::remove_button;
-use crate::icons::Icon;
+use crate::icons::Glyph;
 use crate::motion;
 use crate::reactive;
 use crate::theme::{radius, space};
@@ -31,7 +31,7 @@ fn text_of(content: Prop<String>) -> crate::widgets::Text {
 
 pub struct Chip {
     label: Prop<String>,
-    icon: Option<Icon>,
+    icon: Option<Glyph>,
     on_remove: Option<crate::ui::Handler>,
 }
 
@@ -43,7 +43,8 @@ pub fn chip(label: impl IntoProp<String>) -> Chip {
 
 impl Chip {
     /// An icon before the label.
-    pub fn icon(mut self, icon: Icon) -> Chip {
+    pub fn icon(mut self, icon: impl Into<Glyph>) -> Chip {
+        let icon = icon.into();
         self.icon = Some(icon);
         self
     }
