@@ -411,33 +411,41 @@ impl Window {
     }
 
     /// Where a popup goes: beside its anchor, flipped to the other side or slid along if it
-    /// doesn't fit.
+    /// doesn't fit. The gap is baked into the anchor rectangle along the popup's axis instead of
+    /// `set_offset`, because Wayland's `FlipY`/`FlipX` does not invert the offset sign (which
+    /// would otherwise push a flipped popup back over its anchor).
     fn positioner(&self, info: &PopupInfo) -> xdg_positioner::XdgPositioner {
         use xdg_positioner::{Anchor as A, ConstraintAdjustment as C, Gravity as G};
         let p = self.wm_base.create_positioner(&self.qh, ());
         let [x, y, w, h] = info.anchor;
-        p.set_anchor_rect(x, y, w.max(1), h.max(1));
-        p.set_size(info.size.0.max(1), info.size.1.max(1));
+        let w = w.max(1);
+        let h = h.max(1);
         let gap = info.spec.gap.round() as i32;
-        let (anchor, gravity, offset, adjust) = match (info.spec.side, info.spec.align) {
-            (Side::Below, Align::Start) => (A::BottomLeft, G::BottomRight, (0, gap), C::FlipY | C::SlideX | C::SlideY),
-            (Side::Below, Align::Center) => (A::Bottom, G::Bottom, (0, gap), C::FlipY | C::SlideX | C::SlideY),
-            (Side::Below, Align::End) => (A::BottomRight, G::BottomLeft, (0, gap), C::FlipY | C::SlideX | C::SlideY),
-            (Side::Above, Align::Start) => (A::TopLeft, G::TopRight, (0, -gap), C::FlipY | C::SlideX | C::SlideY),
-            (Side::Above, Align::Center) => (A::Top, G::Top, (0, -gap), C::FlipY | C::SlideX | C::SlideY),
-            (Side::Above, Align::End) => (A::TopRight, G::TopLeft, (0, -gap), C::FlipY | C::SlideX | C::SlideY),
-            (Side::Right, Align::Start) => (A::TopRight, G::BottomRight, (gap, 0), C::FlipX | C::SlideX | C::SlideY),
-            (Side::Right, Align::Center) => (A::Right, G::Right, (gap, 0), C::FlipX | C::SlideX | C::SlideY),
-            (Side::Right, Align::End) => (A::BottomRight, G::TopRight, (gap, 0), C::FlipX | C::SlideX | C::SlideY),
-            (Side::Left, Align::Start) => (A::TopLeft, G::BottomLeft, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
-            (Side::Left, Align::Center) => (A::Left, G::Left, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
-            (Side::Left, Align::End) => (A::BottomLeft, G::TopLeft, (-gap, 0), C::FlipX | C::SlideX | C::SlideY),
+        let (ax, ay, aw, ah) = match info.spec.side {
+            Side::Below | Side::Above => (x, y - gap, w, (h + 2 * gap).max(1)),
+            Side::Left | Side::Right => (x - gap, y, (w + 2 * gap).max(1), h),
+        };
+        p.set_anchor_rect(ax, ay, aw, ah);
+        p.set_size(info.size.0.max(1), info.size.1.max(1));
+        let (anchor, gravity, adjust) = match (info.spec.side, info.spec.align) {
+            (Side::Below, Align::Start) => (A::BottomLeft, G::BottomRight, C::FlipY | C::SlideX | C::SlideY),
+            (Side::Below, Align::Center) => (A::Bottom, G::Bottom, C::FlipY | C::SlideX | C::SlideY),
+            (Side::Below, Align::End) => (A::BottomRight, G::BottomLeft, C::FlipY | C::SlideX | C::SlideY),
+            (Side::Above, Align::Start) => (A::TopLeft, G::TopRight, C::FlipY | C::SlideX | C::SlideY),
+            (Side::Above, Align::Center) => (A::Top, G::Top, C::FlipY | C::SlideX | C::SlideY),
+            (Side::Above, Align::End) => (A::TopRight, G::TopLeft, C::FlipY | C::SlideX | C::SlideY),
+            (Side::Right, Align::Start) => (A::TopRight, G::BottomRight, C::FlipX | C::SlideX | C::SlideY),
+            (Side::Right, Align::Center) => (A::Right, G::Right, C::FlipX | C::SlideX | C::SlideY),
+            (Side::Right, Align::End) => (A::BottomRight, G::TopRight, C::FlipX | C::SlideX | C::SlideY),
+            (Side::Left, Align::Start) => (A::TopLeft, G::BottomLeft, C::FlipX | C::SlideX | C::SlideY),
+            (Side::Left, Align::Center) => (A::Left, G::Left, C::FlipX | C::SlideX | C::SlideY),
+            (Side::Left, Align::End) => (A::BottomLeft, G::TopLeft, C::FlipX | C::SlideX | C::SlideY),
         };
         // At a point (a context menu), it flips to the other side either way, as menus do.
         let adjust = if info.spec.point { C::FlipX | C::FlipY | C::SlideX | C::SlideY } else { adjust };
         p.set_anchor(anchor);
         p.set_gravity(gravity);
-        p.set_offset(offset.0, offset.1);
+        p.set_offset(0, 0);
         p.set_constraint_adjustment(adjust);
         p
     }
