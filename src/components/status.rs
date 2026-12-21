@@ -151,6 +151,8 @@ impl View for Elapsed {
         let ago = self.ago;
         let words: Signal<String> = reactive::signal(String::new());
         let id = rich(move || vec![span(words.get()).tabular()]).size(self.size.unwrap_or(theme.type_scale.small)).color(theme.text_dim).build(cx);
+        // A few words that are read whole: squeezed in a row, `44 s` would break over two lines.
+        cx.ui.borrow_mut().update_style(id, |s| s.flex_shrink = 0.0);
         let shown = cx.ui.borrow_mut().shown_signal(id);
         // `since` on the reactive clock, worked out again when it changes: the clock is what
         // timers run on (and what tests set).

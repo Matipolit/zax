@@ -3678,3 +3678,21 @@ fn hover_within_stays_while_the_pointer_is_on_what_the_view_holds() {
     d.update();
     assert!(!within.get_untracked());
 }
+
+#[test]
+fn a_spinner_and_an_elapsed_time_keep_their_size_beside_a_long_text() {
+    let (mut spun, mut timed) = (None, None);
+    let since = SystemTime::now() - Duration::from_secs(44);
+    let long = "export PATH=\"$HOME/.local/share/pnpm/bin:$PATH\"; ls -la frontend/src/rendering/models/ && pnpm --dir frontend test";
+    let mut d = Driver::new(1.0, (300, 200), Theme::default(), |cx| {
+        let (spinner_size, time_size) = (cx.signal((0.0, 0.0)), cx.signal((0.0, 0.0)));
+        (spun, timed) = (Some(spinner_size), Some(time_size));
+        // A strip's line: the text gives way, the spinner and the time don't.
+        crate::row((spinner().size(16.0, 16.0).measure(spinner_size), text(long), elapsed(since, false).measure(time_size))).gap(8.0).align_center().width(300.0)
+    });
+    d.update();
+    let (spun, timed) = (spun.unwrap().get_untracked(), timed.unwrap().get_untracked());
+    assert_eq!(spun, (16.0, 16.0), "the spinner was squeezed");
+    let line = Theme::default().type_scale.small.line;
+    assert!(timed.1 <= line + 0.5, "the time broke over lines: {timed:?}");
+}

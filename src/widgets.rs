@@ -636,7 +636,9 @@ fn spin_step(now: std::time::Instant) -> u32 {
 
 impl View for Spinner {
     fn build(self, cx: &mut Cx) -> NodeId {
-        let style = Style { size: taffy::Size { width: Dimension::length(22.0), height: Dimension::length(22.0) }, ..Style::default() };
+        // Never squeezed by what is beside it in a row, as an icon isn't: it would turn smaller
+        // and larger as a long text beside it changed.
+        let style = Style { size: taffy::Size { width: Dimension::length(22.0), height: Dimension::length(22.0) }, flex_shrink: 0.0, ..Style::default() };
         let id = cx.ui.borrow_mut().new_spinner(cx.theme.accent, style);
         if cx.theme.reduced_motion || motion::reduced() {
             return id;
