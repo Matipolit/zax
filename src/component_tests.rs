@@ -3571,3 +3571,28 @@ fn a_scroll_area_in_a_switch_is_held_to_its_place_and_scrolls() {
     let b = ui.bounds(area);
     assert!((b.h - 200.0).abs() < 0.5, "the column's height, not its content's: {b:?}");
 }
+
+#[test]
+fn wide_image_keeps_constant_width_and_x_while_scrolling() {
+    let data = crate::ImageData::from_premultiplied(1920, 150, vec![255u8; 1920 * 150 * 4]);
+    let mut d = Driver::new(1.25, (800, 400), Theme::default(), move |_| {
+        crate::scroll(column((crate::image(data.clone()).fit(crate::Fit::Contain), column(Vec::<crate::AnyView>::new()).height(1000.0))).width(800.0)).height(400.0)
+    });
+    d.update();
+    let img_quad = |d: &mut Driver| {
+        let mut ui = d.ui.borrow_mut();
+        let damage = ui.take_damage();
+        ui.batches(&damage).into_iter().flat_map(|b| b.instances).find(|i| i.image_slot().is_some()).expect("an image quad").rect
+    };
+    let area = d.ui.borrow().root().unwrap();
+    let first = img_quad(&mut d);
+    let (w0, h0) = (first[2] - first[0], first[3] - first[1]);
+    for step in 1..=10 {
+        d.ui.borrow_mut().scroll_by(area, 0.37);
+        d.update();
+        let q = img_quad(&mut d);
+        assert_eq!(q[0], first[0], "x0 must not jitter at step {step}");
+        assert_eq!(q[2] - q[0], w0, "width must not jitter at step {step}");
+        assert_eq!(q[3] - q[1], h0, "height must not jitter at step {step}");
+    }
+}

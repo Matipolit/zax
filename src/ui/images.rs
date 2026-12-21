@@ -74,8 +74,16 @@ impl Ui {
 
     /// Where its picture is drawn, placed as `p` says: its rectangle and the part of the picture
     /// it shows (see `images::place`), and its box, which cuts it (device pixels in its surface).
+    ///
+    /// Width and height are rounded from `p.local`'s size rather than independent edge snapping so
+    /// the box's pixel dimensions stay invariant while scrolling (otherwise a 1 px oscillation in
+    /// height under `Fit::Contain` makes wide images jump horizontally and vibrate every frame).
     pub(super) fn image_quad(&self, i: &ImageNode, p: &Placed) -> ([f32; 4], [f32; 4], Rect) {
-        let b = p.local.snap(self.scale);
+        let x0 = (p.local.x * self.scale).round() as i32;
+        let y0 = (p.local.y * self.scale).round() as i32;
+        let w = (p.local.w * self.scale).round().max(0.0) as i32;
+        let h = (p.local.h * self.scale).round().max(0.0) as i32;
+        let b = Rect::new(x0, y0, w, h);
         let (rect, uv) = place(i.fit, i.data.size(), [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32], p.zoom);
         (rect, uv, b)
     }
