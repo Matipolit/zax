@@ -252,8 +252,8 @@ impl View for Banner {
             .layout(|s: &mut Style| s.min_size.height = taffy::LengthPercentageAuto::length(44.0))
             .align_center()
             .background(crate::theme::over(theme.surface, tone.soft(&theme)))
-            .border(1.0, [r, g, b, 0.3])
-            .radius(crate::theme::radius::MEDIUM)
+            .border(theme.controls.border, [r, g, b, 0.3])
+            .radius(theme.radii.medium)
             .measure(measured)
             .layout(|s: &mut Style| s.flex_shrink = 0.0)
             .build(cx);

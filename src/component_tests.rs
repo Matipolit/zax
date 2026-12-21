@@ -3573,6 +3573,53 @@ fn a_scroll_area_in_a_switch_is_held_to_its_place_and_scrolls() {
 }
 
 #[test]
+fn theme_geometry_configures_controls_toggles_and_menus() {
+    use crate::{Controls, MenuStyle, Radii, ToggleStyle};
+    let custom = Theme::default()
+        .radii(Radii::soft())
+        .toggle(ToggleStyle { width: 44.0, height: 24.0, knob: 18.0, inset: 3.0, ..ToggleStyle::pill() })
+        .menu(MenuStyle { row_height: 40.0, ..MenuStyle::spacious() })
+        .controls(Controls { button_height: 40.0, field_height: 40.0, ..Controls::soft() });
+    assert_eq!(custom.clone().light().radii, Radii::soft(), "light() keeps custom geometry");
+
+    let mut on = None;
+    let mut open = None;
+    let mut d = Driver::new(1.0, (500, 400), custom, |cx| {
+        let s = cx.signal(false);
+        let o = cx.signal(true);
+        on = Some(s);
+        open = Some(o);
+        column((
+            button("Save").menu(o, || vec![item("One").checked(true)]),
+            text_input().placeholder("field"),
+            crate::row((toggle(s), text("Switch"))).gap(8.0),
+        ))
+        .padding(16.0)
+        .gap(12.0)
+        .align_start()
+    });
+    d.update();
+    let t0 = Instant::now();
+    settle(&mut d, t0);
+
+    let btn = parent_of(&d, "Save");
+    assert_eq!(d.ui.borrow().bounds(btn).h, 40.0, "button follows controls.button_height");
+    let item_row = parent_of(&d, "One");
+    assert!((d.ui.borrow().bounds(item_row).h - 40.0).abs() < 0.01, "menu row follows menu.row_height");
+
+    let sw_row = parent_of(&d, "Switch");
+    let track = d.ui.borrow().children(sw_row)[0];
+    let knob = d.ui.borrow().children(track)[0];
+    let tb = d.ui.borrow().bounds(track);
+    assert_eq!((tb.w, tb.h), (44.0, 24.0), "toggle follows theme.toggle size");
+    on.unwrap().set(true);
+    d.update();
+    settle(&mut d, t0 + Duration::from_secs(2));
+    assert_eq!(d.ui.borrow().offset_of(knob), (20.0, 0.0), "knob travel matches width - knob - 2*inset");
+    let _ = open;
+}
+
+#[test]
 fn wide_image_keeps_constant_width_and_x_while_scrolling() {
     let data = crate::ImageData::from_premultiplied(1920, 150, vec![255u8; 1920 * 150 * 4]);
     let mut d = Driver::new(1.25, (800, 400), Theme::default(), move |_| {

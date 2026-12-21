@@ -48,7 +48,7 @@ fn new_panel(cx: &Cx) -> NodeId {
         gap: taffy::Size { width: lp(0.0), height: lp(space::S) },
         ..Style::default()
     };
-    cx.ui.borrow_mut().new_box(BoxStyle { background: Some(cx.theme.sunken), radius: radius::MEDIUM, ..BoxStyle::default() }, style)
+    cx.ui.borrow_mut().new_box(BoxStyle { background: Some(cx.theme.sunken), radius: cx.theme.radii.medium, ..BoxStyle::default() }, style)
 }
 
 /// Which part of a panel spread over a list's rows a row is: only its ends are rounded.
@@ -76,9 +76,16 @@ impl PanelPart {
 
 /// Makes `id` that part of a panel: `sunken`, with the part's corners.
 pub(crate) fn apply_panel_part(cx: &Cx, id: NodeId, part: PanelPart, theme: &Theme) {
+    let m = theme.radii.medium;
+    let corners = match part {
+        PanelPart::First => [m, m, 0.0, 0.0],
+        PanelPart::Middle => [0.0; 4],
+        PanelPart::Last => [0.0, 0.0, m, m],
+        PanelPart::Only => [m; 4],
+    };
     let mut ui = cx.ui.borrow_mut();
     ui.set_background(id, Some(theme.sunken));
-    ui.set_corners(id, Some(part.corners()));
+    ui.set_corners(id, Some(corners));
 }
 
 // Disclosures.
@@ -290,7 +297,7 @@ impl View for CodeBlock {
         if self.bare {
             return body.build(cx);
         }
-        column((header, separator(), body)).background(theme.sunken).border(1.0, theme.border).radius(radius::MEDIUM).build(cx)
+        column((header, separator(), body)).background(theme.sunken).border(theme.controls.border, theme.border).radius(theme.radii.medium).build(cx)
     }
 }
 

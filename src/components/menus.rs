@@ -124,7 +124,8 @@ impl MenuItem {
 
 /// Opens the menu of `items` below `anchor` while `open` holds; see `ViewExt::menu`.
 pub(crate) fn attach(cx: &Cx, anchor: NodeId, open: Signal<bool>, items: Rc<dyn Fn() -> Vec<MenuItem>>) {
-    let spec = Popup::below().align_start().grab();
+    let menu_radius = cx.theme.menu.radius.unwrap_or(cx.theme.radii.medium);
+    let spec = Popup::below().align_start().grab().radius(menu_radius);
     let content = Rc::new(move |cx: &mut Cx| build_menu(cx, anchor, open, items(), true));
     attach_popup(cx, anchor, open, spec, content);
     // Its view gone, the menu is closed: built again with the same signal, it doesn't open by
@@ -150,7 +151,8 @@ pub(crate) fn attach_context(cx: &Cx, anchor: NodeId, items: Rc<dyn Fn() -> Vec<
         open.set(true);
     };
     cx.ui.borrow_mut().add_button_handler(anchor, crate::ui::MouseButton::Secondary, crate::ui::On::Press, Rc::new(RefCell::new(press)), Scope::current());
-    let spec = Popup::at(point).grab();
+    let menu_radius = cx.theme.menu.radius.unwrap_or(cx.theme.radii.medium);
+    let spec = Popup::at(point).grab().radius(menu_radius);
     let content = Rc::new(move |cx: &mut Cx| build_menu(cx, anchor, open, items(), false));
     attach_popup(cx, anchor, open, spec, content);
     reactive::on_cleanup(move || {
@@ -192,47 +194,73 @@ fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuIt
             open.set(false);
         }
     };
-    let row_radius = radius::inside(radius::LARGE, space::XS);
+    let menu_style = theme.menu;
+    let outer_radius = menu_style.radius.unwrap_or(theme.radii.medium);
+    let row_radius = radius::inside(outer_radius, space::XS);
     let [r, g, b, _] = theme.text;
     let clear = [r, g, b, 0.0];
     let lit = over(clear, theme.hover);
+    let picked = [r, g, b, if theme.dark { 0.07 } else { 0.06 }];
     let mut nodes = Vec::with_capacity(items.len());
     for (i, MenuItem(entry)) in items.into_iter().enumerate() {
         let Entry::Item { label, icon: glyph, checked, enabled, on_select, extra } = entry else {
-            nodes.push(column((separator(),)).padding_xy(0.0, space::XS).build(cx));
+            nodes.push(column((separator(),)).padding_xy(2.0, space::XS).build(cx));
             choices.borrow_mut().push(None);
             continue;
         };
+        let is_checked = Rc::new(checked_prop(checked));
         let row = cx.ui.borrow_mut().new_box(
             BoxStyle { radius: row_radius, ..BoxStyle::default() },
             Style {
                 flex_direction: FlexDirection::Row,
-                min_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(36.0) },
-                padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(0.0), bottom: lp(0.0) },
+                min_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(menu_style.row_height) },
+                padding: taffy::Rect { left: lp(menu_style.row_padding_x), right: lp(menu_style.row_padding_x), top: lp(0.0), bottom: lp(0.0) },
                 gap: taffy::Size { width: lp(space::S), height: lp(0.0) },
                 align_items: AlignItems::CENTER,
                 ..Style::default()
             },
         );
         let mut parts = Vec::new();
+        if menu_style.checked_accent_bar {
+            let is_checked = is_checked.clone();
+            let accent = theme.accent;
+            let bar = cx.ui.borrow_mut().new_box(
+                BoxStyle { background: Some([0.0; 4]), radius: 1.0, ..BoxStyle::default() },
+                Style {
+                    position: taffy::Position::Absolute,
+                    inset: taffy::Rect { left: LengthPercentageAuto::length(0.0), right: LengthPercentageAuto::auto(), top: LengthPercentageAuto::length(5.0), bottom: LengthPercentageAuto::length(5.0) },
+                    size: taffy::Size { width: taffy::Dimension::length(2.0), height: taffy::Dimension::auto() },
+                    ..Style::default()
+                },
+            );
+            let ui = cx.ui.clone();
+            reactive::effect(move || {
+                let c = if is_checked() { accent } else { [0.0; 4] };
+                ui.borrow_mut().set_background(bar, Some(c));
+            });
+            parts.push(bar);
+        }
         if let Some((glyph, color)) = glyph {
-            parts.push(icon(glyph).size(16.0).color(color.unwrap_or(theme.text_dim)).build(cx));
+            parts.push(icon(glyph).size(14.0).color(color.unwrap_or(theme.text_dim)).build(cx));
         }
         let words = match (label, extra.bold) {
-            (Prop::Const(s), false) => text(s).grow(1.0).build(cx),
-            (Prop::Dyn(f), false) => text(move || f()).grow(1.0).build(cx),
-            (Prop::Const(s), true) => crate::widgets::rich(vec![crate::text::span(s).bold()]).grow(1.0).build(cx),
-            (Prop::Dyn(f), true) => crate::widgets::rich(move || vec![crate::text::span(f()).bold()]).grow(1.0).build(cx),
+            (Prop::Const(s), false) => text(s).size(theme.type_scale.small.size).grow(1.0).build(cx),
+            (Prop::Dyn(f), false) => text(move || f()).size(theme.type_scale.small.size).grow(1.0).build(cx),
+            (Prop::Const(s), true) => crate::widgets::rich(vec![crate::text::span(s).weight(600)]).size(theme.type_scale.small).grow(1.0).build(cx),
+            (Prop::Dyn(f), true) => crate::widgets::rich(move || vec![crate::text::span(f()).weight(600)]).size(theme.type_scale.small).grow(1.0).build(cx),
         };
         parts.push(words);
         if let Some((detail, color)) = extra.detail {
-            let t = text(detail).size(theme.type_scale.small.size);
+            let t = text(detail).size(theme.type_scale.caption.size);
             parts.push(match color {
                 Some(c) => t.color(c).build(cx),
                 None => t.dim().build(cx),
             });
         }
-        parts.push(icon(Icon::Check).size(16.0).color(theme.accent).visible(checked_prop(checked)).build(cx));
+        {
+            let is_checked = is_checked.clone();
+            parts.push(icon(Icon::Check).size(14.0).color(theme.accent).visible(move || is_checked()).build(cx));
+        }
         let (hover, on) = (reactive::signal(false), reactive::signal(true));
         {
             let mut ui = cx.ui.borrow_mut();
@@ -257,7 +285,19 @@ fn build_menu(cx: &mut Cx, anchor: NodeId, open: Signal<bool>, items: Vec<MenuIt
                 highlight.set(None);
             }
         });
-        let fill = motion::animated(Prop::Dyn(Rc::new(move || if highlight.get() == Some(i) && on.get() { lit } else { clear })), theme.motion.quick);
+        let checked_fill = menu_style.checked_fill;
+        let fill = motion::animated(
+            Prop::Dyn(Rc::new(move || {
+                if highlight.get() == Some(i) && on.get() {
+                    lit
+                } else if checked_fill && is_checked() {
+                    picked
+                } else {
+                    clear
+                }
+            })),
+            theme.motion.quick,
+        );
         let ui = cx.ui.clone();
         reactive::effect(move || ui.borrow_mut().set_background(row, Some(fill.get())));
         if let Some(words) = extra.tooltip {

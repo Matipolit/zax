@@ -14,7 +14,7 @@ use crate::geom::LRect;
 use crate::keys::{Key, KeyEvent};
 use crate::motion::{self, Transition};
 use crate::reactive::{self, Scope, Signal};
-use crate::theme::{Theme, over, radius, space};
+use crate::theme::{Theme, over, space};
 use crate::ui::{BoxStyle, CursorShape, NodeId};
 use crate::view::{AnyView, Cx, Prop, View};
 use crate::widgets::{Rows, for_rows};
@@ -103,7 +103,7 @@ fn frame(cx: &mut Cx, list: NodeId, shared: &Shared, step: Rc<dyn Fn(isize)>) ->
         // Explicit insets: Taffy places an absolute child with auto ones against the root, and
         // takes a right inset against it too; its width is its row's.
         let highlight = ui.new_box(
-            BoxStyle { background: Some(theme.accent_soft), radius: radius::MEDIUM, ..BoxStyle::default() },
+            BoxStyle { background: Some(theme.accent_soft), radius: theme.radii.medium, ..BoxStyle::default() },
             Style { position: Position::Absolute, inset: taffy::Rect { left: zero(), right: LengthPercentageAuto::auto(), top: zero(), bottom: LengthPercentageAuto::auto() }, ..Style::default() },
         );
         ui.set_children(container, &[highlight, list]);
@@ -186,7 +186,7 @@ impl View for PickRow {
         let theme = cx.theme.clone();
         let inner = self.inner.build(cx);
         let row = cx.ui.borrow_mut().new_box(
-            BoxStyle { radius: radius::MEDIUM, ..BoxStyle::default() },
+            BoxStyle { radius: theme.radii.medium, ..BoxStyle::default() },
             Style {
                 flex_direction: FlexDirection::Row,
                 min_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(32.0) },

@@ -99,7 +99,7 @@ impl Button {
 
 impl View for Button {
     fn build(self, cx: &mut Cx) -> NodeId {
-        let id = build_button(cx, Look::labelled(self.kind, self.small), self.icon, Some(self.label), self.icon_end, self.enabled);
+        let id = build_button(cx, Look::labelled(&cx.theme, self.kind, self.small), self.icon, Some(self.label), self.icon_end, self.enabled);
         if self.elide {
             let mut ui = cx.ui.borrow_mut();
             ui.update_style(id, |s| {
@@ -148,7 +148,7 @@ impl IconButton {
 
 impl View for IconButton {
     fn build(self, cx: &mut Cx) -> NodeId {
-        build_button(cx, Look::square(self.small), Some(self.icon), None, None, self.enabled)
+        build_button(cx, Look::square(&cx.theme, self.small), Some(self.icon), None, None, self.enabled)
     }
 }
 
@@ -163,12 +163,16 @@ struct Look {
 }
 
 impl Look {
-    fn labelled(kind: Kind, small: bool) -> Look {
-        Look { kind, height: if small { 28.0 } else { 36.0 }, square: false, small_text: small, icon: 16.0, radius: radius::MEDIUM }
+    fn labelled(theme: &Theme, kind: Kind, small: bool) -> Look {
+        let height = if small { theme.controls.button_small_height } else { theme.controls.button_height };
+        let r = if small { theme.radii.small } else { theme.radii.medium };
+        Look { kind, height, square: false, small_text: small, icon: if small { 14.0 } else { 16.0 }, radius: r }
     }
 
-    fn square(small: bool) -> Look {
-        Look { kind: Kind::Ghost, height: if small { 28.0 } else { 36.0 }, square: true, small_text: false, icon: if small { 16.0 } else { 20.0 }, radius: radius::MEDIUM }
+    fn square(theme: &Theme, small: bool) -> Look {
+        let height = if small { theme.controls.button_small_height } else { theme.controls.icon_button_height };
+        let r = if small { theme.radii.small } else { theme.radii.medium };
+        Look { kind: Kind::Ghost, height, square: true, small_text: false, icon: if small { 15.0 } else { 18.0 }, radius: r }
     }
 }
 
@@ -214,7 +218,7 @@ fn build_button(cx: &mut Cx, look: Look, glyph: Option<Glyph>, label: Option<Pro
         flex_shrink: 0.0,
         ..Style::default()
     };
-    let border = if hairline { 1.0 } else { 0.0 };
+    let border = if hairline { theme.controls.border } else { 0.0 };
     let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(base), border, border_color: theme.border, radius: look.radius, ..BoxStyle::default() }, style);
     let mut children = Vec::new();
     if let Some(glyph) = glyph {

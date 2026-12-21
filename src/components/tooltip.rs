@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::reactive;
-use crate::theme::{radius, space};
+use crate::theme::space;
 use crate::ui::NodeId;
 use crate::view::{Cx, Prop, View, ViewExt};
 use crate::widgets::{Popup, attach_popup, column, text};
@@ -53,7 +53,7 @@ pub(crate) fn attach(cx: &mut Cx, id: NodeId, words: Prop<String>) {
         }
     });
     let theme = cx.theme.clone();
-    let spec = Popup::above().align_center().no_input().radius(radius::SMALL);
+    let spec = Popup::above().align_center().no_input().radius(theme.radii.small);
     let content = Rc::new(move |cx: &mut Cx| {
         let words = words.clone();
         column((text(move || words()).size(theme.type_scale.caption.size).color(theme.text),)).padding_xy(space::S, space::XS).build(cx)

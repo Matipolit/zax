@@ -71,7 +71,8 @@ impl View for Chip {
             flex_shrink: 0.0,
             ..Style::default()
         };
-        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.surface), border: 1.0, border_color: theme.border, radius: radius::FULL, ..BoxStyle::default() }, style);
+        let chip_radius = theme.controls.chip_radius.unwrap_or(theme.radii.small);
+        let id = cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.surface), border: theme.controls.border, border_color: theme.border, radius: chip_radius, ..BoxStyle::default() }, style);
         let mut children = Vec::new();
         if let Some(glyph) = self.icon {
             children.push(icon(glyph).size(16.0).color(theme.text_dim).build(cx));

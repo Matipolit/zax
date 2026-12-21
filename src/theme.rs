@@ -23,12 +23,12 @@ pub mod space {
 
 /// Corner radii, logical pixels.
 pub mod radius {
-    /// Chips, inline code.
-    pub const SMALL: f32 = 6.0;
-    /// Buttons, fields, rows.
-    pub const MEDIUM: f32 = 10.0;
-    /// Cards, popups.
-    pub const LARGE: f32 = 14.0;
+    /// Chips, inline code, compact controls.
+    pub const SMALL: f32 = 4.0;
+    /// Buttons, fields, rows, panels, popups.
+    pub const MEDIUM: f32 = 6.0;
+    /// Cards, modals.
+    pub const LARGE: f32 = 8.0;
     /// Pills and toggles: as round as the box allows.
     pub const FULL: f32 = 9999.0;
 
@@ -96,6 +96,173 @@ pub struct Motion {
     pub gentle: Transition,
 }
 
+/// Corner radii, logical pixels: every built-in widget reads these from `Theme::radii`, so an
+/// app can tune its geometry from sharp (`Radii::sharp`) to Swiss (`Radii::swiss`, the default)
+/// to soft (`Radii::soft`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radii {
+    /// Chips, small buttons, inline code, compact controls.
+    pub small: f32,
+    /// Buttons, fields, panels, popups, rows.
+    pub medium: f32,
+    /// Cards, modals, dialogs.
+    pub large: f32,
+}
+
+impl Radii {
+    /// Crisp architectural Swiss defaults (4 / 6 / 8 px).
+    pub const fn swiss() -> Radii {
+        Radii { small: radius::SMALL, medium: radius::MEDIUM, large: radius::LARGE }
+    }
+
+    /// Ultra-sharp technical geometry (2 / 4 / 6 px).
+    pub const fn sharp() -> Radii {
+        Radii { small: 2.0, medium: 4.0, large: 6.0 }
+    }
+
+    /// Softer, rounded geometry (6 / 10 / 14 px).
+    pub const fn soft() -> Radii {
+        Radii { small: 6.0, medium: 10.0, large: 14.0 }
+    }
+}
+
+impl Default for Radii {
+    fn default() -> Radii {
+        Radii::swiss()
+    }
+}
+
+/// How `toggle` switches are sized and shaped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToggleStyle {
+    /// Track width, logical pixels.
+    pub width: f32,
+    /// Track height, logical pixels.
+    pub height: f32,
+    /// Sliding knob side length, logical pixels.
+    pub knob: f32,
+    /// Inset between track edge and knob, logical pixels.
+    pub inset: f32,
+    /// Corner radius of the track (`radius::FULL` for a pill, `4.0` for a mechanical switch).
+    pub track_radius: f32,
+    /// Corner radius of the knob (`radius::FULL` for round, `2.0` for square-rounded).
+    pub knob_radius: f32,
+    /// Border width around the track (`0.0` for flat fill, `1.0` for a crisp hairline).
+    pub border: f32,
+    /// Track background when off (`None` uses `theme.sunken` when bordered, else `theme.border_strong`).
+    pub off_track: Option<Color>,
+    /// Whether the knob casts `theme.shadow_rest`.
+    pub knob_shadow: bool,
+}
+
+impl ToggleStyle {
+    /// Swiss mechanical switch (36×20 px, 4 px bordered track, 2 px square-rounded knob).
+    pub const fn mechanical() -> ToggleStyle {
+        ToggleStyle {
+            width: 36.0,
+            height: 20.0,
+            knob: 16.0,
+            inset: 2.0,
+            track_radius: 4.0,
+            knob_radius: 2.0,
+            border: 1.0,
+            off_track: None,
+            knob_shadow: false,
+        }
+    }
+
+    /// Classic rounded pill toggle (36×20 px, full pill track and circular knob with shadow).
+    pub const fn pill() -> ToggleStyle {
+        ToggleStyle {
+            width: 36.0,
+            height: 20.0,
+            knob: 16.0,
+            inset: 2.0,
+            track_radius: radius::FULL,
+            knob_radius: radius::FULL,
+            border: 0.0,
+            off_track: None,
+            knob_shadow: true,
+        }
+    }
+}
+
+impl Default for ToggleStyle {
+    fn default() -> ToggleStyle {
+        ToggleStyle::mechanical()
+    }
+}
+
+/// How pop-up menus (`menu`, `context_menu`, `select`) are shaped and spaced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuStyle {
+    /// Minimum height of each item row, logical pixels.
+    pub row_height: f32,
+    /// Horizontal padding inside each item row, logical pixels.
+    pub row_padding_x: f32,
+    /// Outer corner radius of the menu popup (`None` uses `theme.radii.medium`).
+    pub radius: Option<f32>,
+    /// Show a 2 px left accent bar on checked items.
+    pub checked_accent_bar: bool,
+    /// Show a subtle neutral fill behind checked items at rest.
+    pub checked_fill: bool,
+}
+
+impl MenuStyle {
+    /// Compact architectural menu (28 px rows, 2 px left accent bar on checked items).
+    pub const fn compact() -> MenuStyle {
+        MenuStyle { row_height: 28.0, row_padding_x: 10.0, radius: None, checked_accent_bar: true, checked_fill: true }
+    }
+
+    /// Spacious classic menu (36 px rows, no left accent bar).
+    pub const fn spacious() -> MenuStyle {
+        MenuStyle { row_height: 36.0, row_padding_x: space::M, radius: None, checked_accent_bar: false, checked_fill: false }
+    }
+}
+
+impl Default for MenuStyle {
+    fn default() -> MenuStyle {
+        MenuStyle::compact()
+    }
+}
+
+/// Default heights, borders and corner geometry for buttons, inputs, chips and popups.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Controls {
+    /// Standard labelled button height, logical pixels.
+    pub button_height: f32,
+    /// Small button height, logical pixels.
+    pub button_small_height: f32,
+    /// Standard square icon button side length, logical pixels.
+    pub icon_button_height: f32,
+    /// Single-line text input height, logical pixels.
+    pub field_height: f32,
+    /// Border width on neutral buttons, fields, cards and popups.
+    pub border: f32,
+    /// Use `theme.border_strong` on popup cards (false uses `theme.border`).
+    pub strong_popup_border: bool,
+    /// Corner radius for `chip` (`None` uses `theme.radii.small`; `Some(radius::FULL)` for pill chips).
+    pub chip_radius: Option<f32>,
+}
+
+impl Controls {
+    /// Crisp Swiss control geometry (32 px buttons/fields, strong popup borders, compact chips).
+    pub const fn swiss() -> Controls {
+        Controls { button_height: 32.0, button_small_height: 28.0, icon_button_height: 36.0, field_height: 32.0, border: 1.0, strong_popup_border: true, chip_radius: None }
+    }
+
+    /// Softer, taller control geometry (36 px buttons/fields, subtle popup borders, pill chips).
+    pub const fn soft() -> Controls {
+        Controls { button_height: 36.0, button_small_height: 28.0, icon_button_height: 36.0, field_height: 36.0, border: 1.0, strong_popup_border: false, chip_radius: Some(radius::FULL) }
+    }
+}
+
+impl Default for Controls {
+    fn default() -> Controls {
+        Controls::swiss()
+    }
+}
+
 /// The design values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -131,6 +298,14 @@ pub struct Theme {
     pub hover: Color,
     pub pressed: Color,
     pub type_scale: TypeScale,
+    /// Corner radii read by every built-in widget.
+    pub radii: Radii,
+    /// Size and shape of `toggle` switches.
+    pub toggle: ToggleStyle,
+    /// Spacing and accents of pop-up menus.
+    pub menu: MenuStyle,
+    /// Heights, borders and corner geometry of buttons, inputs, chips and popups.
+    pub controls: Controls,
     /// Resting cards, and floating popups.
     pub shadow_rest: Shadow,
     pub shadow_float: Shadow,
@@ -219,6 +394,10 @@ impl Theme {
             hover: alpha(text, 0.06),
             pressed: alpha(text, 0.10),
             type_scale: TypeScale { caption: ts(12.0, 16.0), small: ts(13.0, 20.0), body: ts(15.0, 24.0), title: ts(18.0, 24.0), heading: ts(22.0, 28.0) },
+            radii: Radii::default(),
+            toggle: ToggleStyle::default(),
+            menu: MenuStyle::default(),
+            controls: Controls::default(),
             shadow_rest: if dark { shadow(1.0, 3.0, 0.5) } else { shadow(1.0, 2.0, 0.10) },
             shadow_float: if dark { shadow(10.0, 16.0, 0.6) } else { shadow(8.0, 14.0, 0.16) },
             motion: Motion {
@@ -255,19 +434,70 @@ impl Theme {
         Theme { caret_blink: blink, wheel_step: p.wheel_lines.unwrap_or(WHEEL_LINES) as f32 * WHEEL_LINE, ..theme }
     }
 
-    /// The same accent and fonts (and caret), light.
+    /// The same accent, fonts and geometry, light.
     pub fn light(self) -> Theme {
-        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, wheel_step: self.wheel_step, ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion) }
+        Theme {
+            caret_blink: self.caret_blink,
+            caret_rest: self.caret_rest,
+            wheel_step: self.wheel_step,
+            radii: self.radii,
+            toggle: self.toggle,
+            menu: self.menu,
+            controls: self.controls,
+            ..Theme::new(self.given_accent, false, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion)
+        }
     }
 
-    /// The same accent and fonts (and caret), dark.
+    /// The same accent, fonts and geometry, dark.
     pub fn dark(self) -> Theme {
-        Theme { caret_blink: self.caret_blink, caret_rest: self.caret_rest, wheel_step: self.wheel_step, ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion) }
+        Theme {
+            caret_blink: self.caret_blink,
+            caret_rest: self.caret_rest,
+            wheel_step: self.wheel_step,
+            radii: self.radii,
+            toggle: self.toggle,
+            menu: self.menu,
+            controls: self.controls,
+            ..Theme::new(self.given_accent, true, &self.ui_font, &self.mono_font).reduced_motion(self.reduced_motion)
+        }
     }
 
     /// With animations off, or on, whatever Plasma says (an app's own setting).
     pub fn reduced_motion(mut self, on: bool) -> Theme {
         self.reduced_motion = on;
+        self
+    }
+
+    /// Sets the corner radii used across every built-in widget.
+    pub fn radii(mut self, radii: Radii) -> Theme {
+        self.radii = radii;
+        self
+    }
+
+    /// Sets the `toggle` switch geometry.
+    pub fn toggle(mut self, toggle: ToggleStyle) -> Theme {
+        self.toggle = toggle;
+        self
+    }
+
+    /// Sets pop-up menu density and accents.
+    pub fn menu(mut self, menu: MenuStyle) -> Theme {
+        self.menu = menu;
+        self
+    }
+
+    /// Sets button, input, chip and popup geometry.
+    pub fn controls(mut self, controls: Controls) -> Theme {
+        self.controls = controls;
+        self
+    }
+
+    /// Applies the softer, rounded widget preset (6/10/14 px radii, pill toggles, spacious menus).
+    pub fn soft(mut self) -> Theme {
+        self.radii = Radii::soft();
+        self.toggle = ToggleStyle::pill();
+        self.menu = MenuStyle::spacious();
+        self.controls = Controls::soft();
         self
     }
 }
@@ -544,7 +774,7 @@ font=Ubuntu Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1
             assert_eq!(v % 4.0, 0.0, "{v}");
         }
         // The spec fixes the radii off the grid: corners, not spacing.
-        assert_eq!((radius::SMALL, radius::MEDIUM, radius::LARGE), (6.0, 10.0, 14.0));
+        assert_eq!((radius::SMALL, radius::MEDIUM, radius::LARGE), (4.0, 6.0, 8.0));
         let ts = Theme::default().type_scale;
         assert_eq!(ts.heading_step(15.0, 1), Some(ts.heading));
         assert_eq!(ts.heading_step(15.0, 2), Some(ts.title));

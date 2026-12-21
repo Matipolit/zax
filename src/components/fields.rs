@@ -11,7 +11,7 @@ use super::suggest::{self, Source, Suggestions};
 use crate::motion;
 use crate::reactive::{self, Signal};
 use crate::style::StyleRun;
-use crate::theme::{TypeSize, radius, space};
+use crate::theme::{TypeSize, space};
 use crate::ui::{Axes, BoxStyle, CursorShape, NodeId, Side};
 use crate::view::{Cx, IntoProp, Prop, View};
 use crate::widgets::{Editor, StyleHook, Text, text};
@@ -23,7 +23,7 @@ fn lp(v: f32) -> LengthPercentage {
 /// A field's box, on `sunken` with a hairline.
 fn field_box(cx: &Cx, style: Style) -> NodeId {
     let theme = &cx.theme;
-    cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.sunken), border: 1.0, border_color: theme.border_strong, radius: radius::MEDIUM, ..BoxStyle::default() }, style)
+    cx.ui.borrow_mut().new_box(BoxStyle { background: Some(theme.sunken), border: theme.controls.border, border_color: theme.border_strong, radius: theme.radii.medium, ..BoxStyle::default() }, style)
 }
 
 /// Drives a field from outside, and says whether it has the keyboard: made with
@@ -182,8 +182,9 @@ field_extras!(TextInput);
 field_extras!(TextArea);
 
 /// What every field does around its editor: a press anywhere in it focuses the text, its
-/// border eases to the accent with the focus, and disabled it fades and takes no focus.
-fn dress(cx: &Cx, field: NodeId, text: NodeId, focus: Signal<bool>, enabled: Prop<bool>, autofocus: Prop<bool>) {
+/// border eases to the accent with the focus (unless `bare`), and disabled it fades and takes no
+/// focus.
+fn dress(cx: &Cx, field: NodeId, text: NodeId, focus: Signal<bool>, enabled: Prop<bool>, autofocus: Prop<bool>, bare: bool) {
     let theme = cx.theme.clone();
     // A right press: the editing menu (Undo, Redo, Cut, Copy, Paste, Select all), as Qt's fields
     // have it; the press gives the field the keyboard, and leaves its selection.
@@ -223,10 +224,12 @@ fn dress(cx: &Cx, field: NodeId, text: NodeId, focus: Signal<bool>, enabled: Pro
         ui.set_focus_target(field, text);
         ui.set_cursor(field, CursorShape::Text);
     }
-    let (accent, rest) = (theme.accent, theme.border_strong);
-    let color = motion::animated(Prop::Dyn(Rc::new(move || if focus.get() { accent } else { rest })), theme.motion.quick);
-    let ui = cx.ui.clone();
-    reactive::effect(move || ui.borrow_mut().set_border(field, 1.0, color.get()));
+    if !bare {
+        let (accent, rest, bw) = (theme.accent, theme.border_strong, theme.controls.border);
+        let color = motion::animated(Prop::Dyn(Rc::new(move || if focus.get() { accent } else { rest })), theme.motion.quick);
+        let ui = cx.ui.clone();
+        reactive::effect(move || ui.borrow_mut().set_border(field, bw, color.get()));
+    }
     let on = reactive::signal(true);
     let ui = cx.ui.clone();
     enabled.bind(move |e| {
@@ -302,7 +305,7 @@ impl TextInput {
 impl View for TextInput {
     fn build(self, cx: &mut Cx) -> NodeId {
         let style = Style {
-            min_size: taffy::Size { width: LengthPercentageAuto::length(300.0), height: LengthPercentageAuto::length(36.0) },
+            min_size: taffy::Size { width: LengthPercentageAuto::length(300.0), height: LengthPercentageAuto::length(cx.theme.controls.field_height) },
             padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(0.0), bottom: lp(0.0) },
             align_items: AlignItems::CENTER,
             ..Style::default()
@@ -320,7 +323,7 @@ impl View for TextInput {
             ui.set_children(field, &[holder]);
         }
         extras(cx, text, focus, self.extras);
-        dress(cx, field, text, focus, self.enabled, self.autofocus);
+        dress(cx, field, text, focus, self.enabled, self.autofocus, false);
         if let Some(source) = self.suggest {
             suggest::attach(cx, field, text, value, focus, source, Side::Below);
         }
@@ -338,13 +341,14 @@ pub struct TextArea {
     max_lines: usize,
     styling: Option<StyleHook>,
     suggest: Option<Source>,
+    bare: bool,
     extras: FieldExtras,
 }
 
 /// A field of several lines: as tall as its text (one line at least) up to `max_lines`, its
 /// height following its lines (`standard`); past that it scrolls, keeping the caret in view.
 pub fn text_area() -> TextArea {
-    TextArea { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), max_lines: 8, styling: None, suggest: None, extras: FieldExtras::default() }
+    TextArea { value: None, placeholder: Prop::Const(String::new()), autofocus: Prop::Const(false), enabled: Prop::Const(true), max_lines: 8, styling: None, suggest: None, bare: false, extras: FieldExtras::default() }
 }
 
 impl TextArea {
@@ -386,6 +390,13 @@ impl TextArea {
         self.styling = Some(Rc::new(hook));
         self
     }
+
+    /// Without its own box background or border, for embedding inside a single outer hairline
+    /// container (a unified composer).
+    pub fn bare(mut self) -> TextArea {
+        self.bare = true;
+        self
+    }
 }
 
 impl View for TextArea {
@@ -394,17 +405,15 @@ impl View for TextArea {
         let line = self.extras.size.unwrap_or(theme.type_scale.body).line;
         let pad = space::S;
         let height = move |lines: f32| lines * line + 2.0 * pad;
-        let field = field_box(
-            cx,
-            Style {
-                flex_direction: FlexDirection::Column,
-                size: taffy::Size { width: Dimension::auto(), height: Dimension::length(height(1.0)) },
-                min_size: taffy::Size { width: LengthPercentageAuto::length(300.0), height: LengthPercentageAuto::auto() },
-                padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(pad), bottom: lp(pad) },
-                flex_shrink: 0.0,
-                ..Style::default()
-            },
-        );
+        let field_style = Style {
+            flex_direction: FlexDirection::Column,
+            size: taffy::Size { width: Dimension::auto(), height: Dimension::length(height(1.0)) },
+            min_size: taffy::Size { width: LengthPercentageAuto::length(if self.bare { 0.0 } else { 300.0 }), height: LengthPercentageAuto::auto() },
+            padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(pad), bottom: lp(pad) },
+            flex_shrink: 0.0,
+            ..Style::default()
+        };
+        let field = if self.bare { cx.ui.borrow_mut().new_box(BoxStyle::default(), field_style) } else { field_box(cx, field_style) };
         let value = self.value.unwrap_or_else(|| reactive::signal(String::new()));
         let editor = Editor { value, multiline: true, placeholder: self.placeholder, size: self.extras.size, styling: self.styling };
         let (holder, text, focus) = editor.build_parts(cx);
@@ -439,7 +448,7 @@ impl View for TextArea {
             ui.borrow_mut().update_style(field, |s| s.size.height = Dimension::length(h));
         });
         extras(cx, text, focus, self.extras);
-        dress(cx, field, text, focus, self.enabled, self.autofocus);
+        dress(cx, field, text, focus, self.enabled, self.autofocus, self.bare);
         if let Some(source) = self.suggest {
             suggest::attach(cx, field, text, value, focus, source, Side::Above);
         }

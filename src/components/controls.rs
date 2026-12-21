@@ -54,34 +54,32 @@ impl Toggle {
     }
 }
 
-/// A toggle's track, its knob, and the knob's inset.
-const TRACK: (f32, f32) = (36.0, 20.0);
-const KNOB: f32 = 16.0;
-const INSET: f32 = 2.0;
-
 impl View for Toggle {
     fn build(self, cx: &mut Cx) -> NodeId {
         let theme = cx.theme.clone();
+        let ts = theme.toggle;
         let on = self.on;
         let track_style = Style {
-            size: taffy::Size { width: Dimension::length(TRACK.0), height: Dimension::length(TRACK.1) },
+            size: taffy::Size { width: Dimension::length(ts.width), height: Dimension::length(ts.height) },
             flex_shrink: 0.0,
             ..Style::default()
         };
-        // The knob sits inset by absolute position (not padding: 2 px is a detail, not spacing).
-        let inset = LengthPercentageAuto::length(INSET);
+        let inset = LengthPercentageAuto::length(ts.inset);
         let knob_style = Style {
             position: Position::Absolute,
             inset: taffy::Rect { left: inset, top: inset, right: LengthPercentageAuto::auto(), bottom: LengthPercentageAuto::auto() },
-            size: taffy::Size { width: Dimension::length(KNOB), height: Dimension::length(KNOB) },
+            size: taffy::Size { width: Dimension::length(ts.knob), height: Dimension::length(ts.knob) },
             ..Style::default()
         };
+        let off = ts.off_track.unwrap_or(if ts.border > 0.0 { theme.sunken } else { theme.border_strong });
+        let knob_on = if ts.border > 0.0 { theme.on_accent } else if theme.dark { theme.text } else { theme.raised };
+        let knob_off = if ts.border > 0.0 { theme.text_dim } else { knob_on };
         let (track, knob) = {
             let mut ui = cx.ui.borrow_mut();
-            let track = ui.new_box(BoxStyle { background: Some(theme.border_strong), radius: radius::FULL, ..BoxStyle::default() }, track_style);
-            // Light on either track: the text colour in dark mode, the raised surface in light.
-            let knob_color = if theme.dark { theme.text } else { theme.raised };
-            let knob = ui.new_box(BoxStyle { background: Some(knob_color), radius: radius::FULL, shadow: Some(theme.shadow_rest), ..BoxStyle::default() }, knob_style);
+            let track = ui.new_box(BoxStyle { background: Some(off), border: ts.border, border_color: theme.border_strong, radius: ts.track_radius, ..BoxStyle::default() }, track_style);
+            let knob_color = if on.get_untracked() { knob_on } else { knob_off };
+            let shadow = ts.knob_shadow.then_some(theme.shadow_rest);
+            let knob = ui.new_box(BoxStyle { background: Some(knob_color), radius: ts.knob_radius, shadow, ..BoxStyle::default() }, knob_style);
             ui.set_children(track, &[knob]);
             ui.set_cursor(track, CursorShape::Pointer);
             ui.set_on_click(track, Rc::new(RefCell::new(move || on.update(|o| *o = !*o))), reactive::Scope::current());
@@ -90,7 +88,7 @@ impl View for Toggle {
         let hover = reactive::signal(false);
         cx.ui.borrow_mut().set_hover_signal(track, hover);
         let enabled = bind_enabled(cx, track, self.enabled);
-        let (off, accent, tint) = (theme.border_strong, theme.accent, theme.hover);
+        let (border_off, accent, tint) = (theme.border_strong, theme.accent, theme.hover);
         let fill = motion::animated(
             Prop::Dyn(Rc::new(move || {
                 let base = if on.get() { accent } else { off };
@@ -98,9 +96,27 @@ impl View for Toggle {
             })),
             theme.motion.quick,
         );
-        let slide = motion::animated(Prop::Dyn(Rc::new(move || if on.get() { TRACK.0 - KNOB - 2.0 * INSET } else { 0.0 })), theme.motion.standard);
+        let travel = (ts.width - ts.knob - 2.0 * ts.inset).max(0.0);
+        let slide = motion::animated(Prop::Dyn(Rc::new(move || if on.get() { travel } else { 0.0 })), theme.motion.standard);
         let ui = cx.ui.clone();
         reactive::effect(move || ui.borrow_mut().set_background(track, Some(fill.get())));
+        if ts.border > 0.0 {
+            let border = motion::animated(
+                Prop::Dyn(Rc::new(move || if on.get() { accent } else { border_off })),
+                theme.motion.quick,
+            );
+            let bw = ts.border;
+            let ui = cx.ui.clone();
+            reactive::effect(move || ui.borrow_mut().set_border(track, bw, border.get()));
+        }
+        if knob_on != knob_off {
+            let thumb = motion::animated(
+                Prop::Dyn(Rc::new(move || if on.get() { knob_on } else { knob_off })),
+                theme.motion.quick,
+            );
+            let ui = cx.ui.clone();
+            reactive::effect(move || ui.borrow_mut().set_background(knob, Some(thumb.get())));
+        }
         let ui = cx.ui.clone();
         reactive::effect(move || ui.borrow_mut().set_offset(knob, (slide.get(), 0.0)));
         track
@@ -137,9 +153,10 @@ impl View for Segmented {
         let theme = cx.theme.clone();
         let n = self.options.len();
         let selected = self.selected;
-        let inner_radius = radius::inside(radius::MEDIUM, PAD);
+        let outer_radius = theme.radii.medium;
+        let inner_radius = radius::inside(outer_radius, PAD);
         let track = cx.ui.borrow_mut().new_box(
-            BoxStyle { background: Some(theme.sunken), border: 1.0, border_color: theme.border, radius: radius::MEDIUM, ..BoxStyle::default() },
+            BoxStyle { background: Some(theme.sunken), border: theme.controls.border, border_color: theme.border, radius: outer_radius, ..BoxStyle::default() },
             Style { padding: taffy::Rect { left: lp(PAD), right: lp(PAD), top: lp(PAD), bottom: lp(PAD) }, flex_shrink: 0.0, ..Style::default() },
         );
         // The choices' row: what the pill is placed in, and a share of whose measured width it is.

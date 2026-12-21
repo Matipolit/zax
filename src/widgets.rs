@@ -15,7 +15,6 @@ use crate::reactive::{self, Scope, Signal};
 use crate::motion;
 use crate::images::{Fit, ImageData};
 use crate::ui::{Align, Axes, BoxStyle, Color, EditMode, LinkHandler, NodeId, PopupSpec, Side, Stroke};
-use crate::theme::radius;
 use crate::view::{Cx, IntoProp, Prop, View, ViewSeq};
 
 const SPIN_STEP: Duration = Duration::from_nanos(1_000_000_000 / 12);
@@ -1024,8 +1023,9 @@ fn build_popup(cx: &Cx, anchor: NodeId, open: Signal<bool>, spec: Popup, content
     let margin = (shadow.spread + 3.0 * shadow.blur + shadow.offset.0.abs().max(shadow.offset.1.abs()) + SLIDE + 1.0).ceil();
     let (root, card) = {
         let mut ui = ui.borrow_mut();
+        let border_color = if theme.controls.strong_popup_border { theme.border_strong } else { theme.border };
         let card = ui.new_box(
-            BoxStyle { background: Some(theme.raised), border: 1.0, border_color: theme.border, radius: spec.radius.unwrap_or(radius::LARGE), shadow: Some(shadow), ..BoxStyle::default() },
+            BoxStyle { background: Some(theme.raised), border: theme.controls.border, border_color, radius: spec.radius.unwrap_or(theme.radii.large), shadow: Some(shadow), ..BoxStyle::default() },
             Style { flex_direction: FlexDirection::Column, ..Style::default() },
         );
         ui.set_children(card, &[inner]);

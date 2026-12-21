@@ -220,11 +220,11 @@ fn build_list(cx: &mut Cx, items: Signal<Vec<Suggestion>>, highlight: Signal<usi
 
 fn build_row(cx: &mut Cx, i: usize, item: &Suggestion, highlight: Signal<usize>, take: Rc<dyn Fn(usize)>, theme: &crate::Theme) -> NodeId {
     let row = cx.ui.borrow_mut().new_box(
-        BoxStyle { radius: radius::inside(radius::LARGE, space::XS), ..BoxStyle::default() },
+        BoxStyle { radius: radius::inside(theme.radii.large, space::XS), ..BoxStyle::default() },
         Style {
             flex_direction: FlexDirection::Row,
-            min_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(36.0) },
-            padding: taffy::Rect { left: lp(space::M), right: lp(space::M), top: lp(0.0), bottom: lp(0.0) },
+            min_size: taffy::Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(theme.menu.row_height) },
+            padding: taffy::Rect { left: lp(theme.menu.row_padding_x), right: lp(theme.menu.row_padding_x), top: lp(0.0), bottom: lp(0.0) },
             gap: taffy::Size { width: lp(space::M), height: lp(0.0) },
             align_items: AlignItems::CENTER,
             ..Style::default()
