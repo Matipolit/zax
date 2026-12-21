@@ -3643,3 +3643,38 @@ fn wide_image_keeps_constant_width_and_x_while_scrolling() {
         assert_eq!(q[3] - q[1], h0, "height must not jitter at step {step}");
     }
 }
+
+#[test]
+fn hover_within_stays_while_the_pointer_is_on_what_the_view_holds() {
+    let (mut within, mut hovered) = (None, None);
+    let clicks = Rc::new(Cell::new(0));
+    let c = clicks.clone();
+    let mut d = Driver::new(1.0, (400, 300), Theme::default(), |cx| {
+        let (inside, over) = (cx.signal(false), cx.signal(false));
+        (within, hovered) = (Some(inside), Some(over));
+        // A row that shows a button only while the pointer is within it, as a sidebar's row
+        // shows its ⋯.
+        let more = crate::switch(move || inside.get(), move |on| {
+            let c = c.clone();
+            if on { crate::AnyView::new(button("More").on_click(move || c.set(c.get() + 1))) } else { crate::AnyView::new(column(())) }
+        });
+        column((crate::row((text("title"), more)).gap(8.0).padding(8.0).on_click(|| {}).hover_within(inside).hovered(over),)).padding(20.0).align_start()
+    });
+    d.update();
+    let (within, hovered) = (within.unwrap(), hovered.unwrap());
+    point_at(&mut d, "title");
+    d.update();
+    assert!(within.get_untracked() && hovered.get_untracked());
+    // On to the button: still within, though no longer the row's own hover.
+    point_at(&mut d, "More");
+    d.update();
+    assert!(within.get_untracked(), "the pointer on the button is within the row");
+    assert!(!hovered.get_untracked(), "the button, not the row, takes the pointer");
+    // The button stayed where it was, and takes the click.
+    click(&mut d, "More");
+    d.update();
+    assert_eq!(clicks.get(), 1);
+    d.pointer_leave();
+    d.update();
+    assert!(!within.get_untracked());
+}

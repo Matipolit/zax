@@ -377,6 +377,7 @@ pub(crate) enum Modifier {
     OnKey(KeyHandler),
     Clip,
     Hovered(Signal<bool>),
+    HoverWithin(Signal<bool>),
     Pressed(Signal<bool>),
     Cursor(CursorShape),
     Measure(Signal<(f32, f32)>),
@@ -435,6 +436,7 @@ fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
         Modifier::OnKey(h) => ui.borrow_mut().set_on_key(id, h, Scope::current()),
         Modifier::Clip => ui.borrow_mut().set_clip(id, true),
         Modifier::Hovered(s) => ui.borrow_mut().set_hover_signal(id, s),
+        Modifier::HoverWithin(s) => ui.borrow_mut().add_hover_watcher(id, s),
         Modifier::Pressed(s) => ui.borrow_mut().set_pressed_signal(id, s),
         Modifier::Cursor(c) => ui.borrow_mut().set_cursor(id, c),
         Modifier::TabStop(on) => ui.borrow_mut().set_tab_stop(id, on),
@@ -711,6 +713,13 @@ pub trait ViewExt: View + Sized {
     /// pointer).
     fn hovered(self, into: Signal<bool>) -> Styled<Self> {
         styled(self, Modifier::Hovered(into))
+    }
+
+    /// Sets `into` while the pointer is anywhere within it, over what it holds too (a button in a
+    /// row): what shows on a row's hover stays while the pointer goes on to it. Unlike `hovered`,
+    /// it doesn't make it take the pointer: a click goes on to what it would.
+    fn hover_within(self, into: Signal<bool>) -> Styled<Self> {
+        styled(self, Modifier::HoverWithin(into))
     }
 
     /// Sets `into` while a press that went down on it is held.
