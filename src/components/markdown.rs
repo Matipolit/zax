@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, Style};
+use taffy::{AlignItems, Dimension, FlexDirection, LengthPercentage, LengthPercentageAuto, Style};
 
 use super::blocks::code_block;
 use super::chips::separator;
@@ -778,11 +778,15 @@ fn build_table(cx: &mut Cx, t: &MdTable, look: &Look) -> (NodeId, BuiltKind) {
         nodes[column].push(cell);
     }
     let mut ui = cx.ui.borrow_mut();
-    let grid = ui.new_box(
+    let grid = ui.new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Row, flex_shrink: 0.0, ..Style::default() });
+    // The hairline is a box over the cells: as the grid's own, their tints would cover it.
+    let zero = LengthPercentageAuto::length(0.0);
+    let frame = ui.new_box(
         BoxStyle { border: 1.0, border_color: theme.border, radius: radius::SMALL, ..BoxStyle::default() },
-        Style { flex_direction: FlexDirection::Row, flex_shrink: 0.0, ..Style::default() },
+        Style { position: taffy::Position::Absolute, inset: taffy::Rect { left: zero, right: zero, top: zero, bottom: zero }, ..Style::default() },
     );
-    let column_nodes: Vec<NodeId> = nodes
+    ui.set_inert(frame, true);
+    let mut parts: Vec<NodeId> = nodes
         .into_iter()
         .enumerate()
         .map(|(c, cells)| {
@@ -803,7 +807,8 @@ fn build_table(cx: &mut Cx, t: &MdTable, look: &Look) -> (NodeId, BuiltKind) {
             column
         })
         .collect();
-    ui.set_children(grid, &column_nodes);
+    parts.push(frame);
+    ui.set_children(grid, &parts);
     drop(ui);
     // The grid holds its own width (a column wider than the area scrolls); a box after it keeps
     // the area from stretching it.

@@ -1531,6 +1531,20 @@ fn markdown_keeps_the_design_rules() {
     assert_eq!(d.design_lint(), Vec::<String>::new());
 }
 
+#[test]
+fn a_tables_hairline_is_over_its_cells() {
+    let (mut d, _, log) = md_driver("| [head](https://x.org) | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n");
+    let mut region = crate::damage::Region::new();
+    region.add(crate::geom::Rect::new(0, 0, 600, 400));
+    let quads: Vec<_> = d.ui.borrow().batches(&region).into_iter().flat_map(|b| b.instances).filter(|i| i.color == Theme::default().border || i.color == Theme::default().sunken).collect();
+    let line = quads.iter().rposition(|i| i.color == Theme::default().border && i.params[1] == 1.0).expect("a hairline around it");
+    let tints: Vec<usize> = quads.iter().enumerate().filter(|(_, i)| i.color == Theme::default().sunken).map(|(at, _)| at).collect();
+    assert_eq!(tints.len(), 2, "the head's cells");
+    assert!(tints.iter().all(|&at| at < line), "the head's tint is under the hairline: {tints:?}, {line}");
+    click(&mut d, "head");
+    assert_eq!(*log.borrow(), vec!["https://x.org".to_string()], "a cell under it still takes the pointer");
+}
+
 /// Taffy 0.17 places an absolutely positioned child whose insets are all auto relative to the
 /// root, not to its parent (its location came out as (60, 60) for a parent at (20, 20) with 40 of
 /// padding). Give absolute children explicit insets until that is fixed.

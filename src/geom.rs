@@ -88,12 +88,15 @@ impl LRect {
     }
 
     /// Its edges at `scale`, each rounded to the nearest pixel: where it is painted, so that
-    /// edges stay sharp at fractional scales.
+    /// edges stay sharp at fractional scales. A hairline (1 logical pixel) has one thickness
+    /// everywhere: with both edges rounded it would vary with where it is.
     pub fn snap(&self, scale: f32) -> Rect {
-        let x0 = (self.x * scale).round() as i32;
-        let y0 = (self.y * scale).round() as i32;
-        let x1 = ((self.x + self.w) * scale).round() as i32;
-        let y1 = ((self.y + self.h) * scale).round() as i32;
+        let side = |at: f32, long: f32| {
+            let start = (at * scale).round() as i32;
+            let end = if long == 1.0 { start + scale.round().max(1.0) as i32 } else { ((at + long) * scale).round() as i32 };
+            (start, end)
+        };
+        let ((x0, x1), (y0, y1)) = (side(self.x, self.w), side(self.y, self.h));
         Rect { x0, y0, x1, y1 }
     }
 
@@ -173,5 +176,18 @@ mod tests {
         let a = LRect::new(0.0, 0.0, 7.0, 1.0).snap(1.25);
         let b = LRect::new(7.0, 0.0, 7.0, 1.0).snap(1.25);
         assert_eq!(a.x1, b.x0);
+    }
+
+    #[test]
+    fn a_hairline_is_as_thick_wherever_it_is() {
+        for (scale, thick) in [(1.0, 1), (1.25, 1), (1.5, 2), (1.75, 2), (2.0, 2)] {
+            for at in 0..40 {
+                let at = at as f32 * 0.25 + 89.0;
+                let across = LRect::new(0.0, at, 40.0, 1.0).snap(scale);
+                let down = LRect::new(at, 0.0, 1.0, 40.0).snap(scale);
+                assert_eq!((across.y1 - across.y0, down.x1 - down.x0), (thick, thick), "at {at}, scale {scale}");
+                assert_eq!(across.y0, (at * scale).round() as i32, "it starts where what is over it ends");
+            }
+        }
     }
 }
