@@ -33,6 +33,7 @@ mod images;
 mod layers;
 mod lint;
 mod lists;
+mod numbers;
 mod pointer;
 mod popups;
 mod scrolling;
@@ -51,7 +52,7 @@ use layers::LayerState;
 use lists::ListState;
 pub use scrolling::{Axes, Axis};
 use scrolling::{BarDrag, Gesture, ScrollState};
-use crate::text::{Band, Change, Ghost, Painted, Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans, text_change};
+use crate::text::{Band, Change, Ghost, Last, Painted, Span, SpanStyle, TextBlock, TextStyle, TextSystem, join_spans, text_change};
 use crate::theme::Shadow;
 use crate::keys::{KeyHandler, Mods};
 
@@ -179,7 +180,7 @@ fn ensure_block(text: &mut TextSystem, t: &mut TextNode, scale: f32) {
         return;
     }
     let band = t.want_ghosts.take().filter(|_| t.painted.is_none());
-    let (mut block, painted) = text.reshape(&t.text, &t.style, &t.spans, scale, t.stale.take(), t.change.take(), band);
+    let (mut block, painted) = text.reshape(&t.text, &t.style, &t.spans, scale, Last { block: t.stale.take(), change: t.change.take(), band, lines: t.edit.as_deref().and_then(|e| e.lines.as_ref()) });
     if painted.is_some() {
         t.painted = painted;
     }
@@ -222,6 +223,7 @@ enum Kind {
     Spinner { step: u32, color: Color },
     Strokes(Vec<Stroke>),
     Image(ImageNode),
+    Numbers(Box<numbers::Numbers>),
 }
 
 /// A line through points (logical, from its node's top-left), `width` wide with round caps and
@@ -443,6 +445,8 @@ pub struct Ui {
     drops: drops::Drops,
     /// Scroll areas moving on their own.
     animating: Vec<NodeId>,
+    /// The nodes that number a text's lines (`numbers.rs`).
+    numbers: Vec<NodeId>,
     /// The scroll areas a touchpad gesture is attached to.
     gesture: Gesture,
     /// Scroll areas a hold caught.
@@ -576,6 +580,7 @@ impl Ui {
             primary_paste_request: false,
             drops: drops::Drops::default(),
             animating: Vec::new(),
+            numbers: Vec::new(),
             gesture: Gesture::default(),
             held: Vec::new(),
             drag: None,
@@ -715,7 +720,7 @@ impl Ui {
 
     // Nodes.
 
-    fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.nodes.iter().enumerate().filter(|(_, (_, n))| n.is_some()).map(|(i, (g, _))| NodeId { index: i as u32, generation: *g })
     }
 
@@ -1241,7 +1246,7 @@ impl Ui {
         let r = p.local.snap(scale);
         let d = &n.decor;
         let tinted = matches!(&n.kind, Kind::Text(t) if !t.tints.is_empty());
-        let mut e = if d.background.is_some() || d.gradient.is_some() || d.border > 0.0 || d.stripe.is_some() || tinted || matches!(n.kind, Kind::Spinner { .. }) { r.outset(AA) } else { Rect::EMPTY };
+        let mut e = if d.background.is_some() || d.gradient.is_some() || d.border > 0.0 || d.stripe.is_some() || tinted || matches!(n.kind, Kind::Spinner { .. } | Kind::Numbers(_)) { r.outset(AA) } else { Rect::EMPTY };
         if let Some(s) = &d.shadow {
             e = e.union(&shadow_quad(p.local, s, d.radius, scale, p.zoom).bounds());
         }
@@ -1842,6 +1847,7 @@ impl Ui {
     /// Lays out what changed, if anything did, and damages every node that moved or whose
     /// content changed. Returns whether it ran.
     pub fn layout(&mut self) -> bool {
+        self.fit_numbers();
         if !self.layout_dirty && self.bands_dirty {
             self.bands_dirty = false;
             if self.lists.iter().any(|&l| self.band_needs_rows(l)) {
@@ -1865,6 +1871,7 @@ impl Ui {
             }
             self.reveal_caret();
             self.group_changed();
+            self.update_numbers();
             return false;
         }
         self.layout_dirty = false;
@@ -1894,6 +1901,7 @@ impl Ui {
         }
         self.reveal_caret();
         self.group_changed();
+        self.update_numbers();
         if !self.aiming.is_empty() {
             self.layout_dirty = true;
         }
@@ -2361,6 +2369,7 @@ impl Ui {
                     }
                 }
                 Some(Kind::Icon(i)) => i.image = None,
+                Some(Kind::Numbers(n)) => n.unrasterize(),
                 _ => {}
             }
         }
@@ -2599,6 +2608,15 @@ impl Ui {
                     && at == px
                 {
                     push(out, Instance::glyph(icon_quad(p, i.size, scale), uv, i.color).rotated(i.rotation));
+                }
+            }
+            Kind::Numbers(n) => {
+                // Cut to its box: the first and last lines may show in part.
+                let own = clip.map_or(r, |c| c.intersect(&r));
+                for q in n.quads(r).map(|q| q.clipped(own)) {
+                    if q.bounds().intersects(scissor) && !own.is_empty() {
+                        out.push(Instance { color: [q.color[0], q.color[1], q.color[2], q.color[3] * alpha], ..q });
+                    }
                 }
             }
             Kind::Strokes(strokes) => {

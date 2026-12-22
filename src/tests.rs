@@ -2476,6 +2476,160 @@ fn a_text_changed_while_moved_and_put_back_is_damaged_where_it_shows() {
     check_damage(before, &d, "every line moved down");
 }
 
+/// A code editor of `text` in a window of 500x400, its value and its control.
+fn code_driver(text: &str, wrap: bool) -> (Driver, Signal<String>, crate::FieldControl, Signal<bool>) {
+    let mut out = None;
+    let d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let (v, c, w) = (cx.signal(text.to_owned()), crate::FieldControl::new(), cx.signal(wrap));
+        out = Some((v, c.clone(), w));
+        column((crate::code_editor(v).control(c).wrap(w).grow(1.0),))
+    });
+    let (v, c, w) = out.unwrap();
+    d.ui.borrow_mut().take_damage();
+    (d, v, c, w)
+}
+
+/// The numbers a window's line numbers show.
+fn numbers(d: &Driver) -> Vec<(i32, u32, bool)> {
+    let ui = d.ui.borrow();
+    ui.ids().map(|id| ui.numbers_shown(id)).find(|n| !n.is_empty()).unwrap_or_default()
+}
+
+#[test]
+fn a_code_editor_numbers_the_lines_that_show() {
+    let text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+    let (mut d, _, c, _) = code_driver(&text, false);
+    let n = numbers(&d);
+    assert_eq!((n[0].1, n[0].2, n[1].1), (1, true, 2), "from the first, the caret's marked");
+    assert!(n.len() < 30, "only those that show: {}", n.len());
+    let line = n[1].0 - n[0].0;
+    // Scrolled, they go with their lines.
+    d.pointer_move(200.0, 200.0);
+    assert!(d.scroll(100.0 * line as f32));
+    d.update();
+    let m = numbers(&d);
+    assert!(m.iter().any(|r| r.1 == 101 && r.0 == n[0].0), "{m:?}");
+    assert!(!m.iter().any(|r| r.2), "the caret's line is out of view");
+    // A line gone to is marked, and shows with what is around it.
+    let at = text.find("line 250").unwrap();
+    c.select(at..at);
+    d.update();
+    let m = numbers(&d);
+    let here = m.iter().position(|r| r.2).expect("the caret's line shows");
+    assert_eq!(m[here].1, 250);
+    assert!(here > 3 && here + 4 < m.len(), "around the middle: {here} of {}", m.len());
+}
+
+#[test]
+fn a_wrapped_line_has_one_number_and_wrapping_goes_on_and_off() {
+    let text = format!("one\n{}\nthree", "many words ".repeat(20));
+    let (mut d, _, c, wrap) = code_driver(&text, true);
+    let n = numbers(&d);
+    assert_eq!(n.iter().map(|r| r.1).collect::<Vec<_>>(), [1, 2, 3]);
+    let line = n[1].0 - n[0].0;
+    assert!(n[2].0 - n[1].0 >= 3 * line, "the second is several lines tall: {n:?}");
+    wrap.set(false);
+    d.update();
+    let m = numbers(&d);
+    assert_eq!(m[2].0 - m[1].0, line, "one line, unwrapped: {m:?}");
+    // The caret at its end is brought into view sideways, and back.
+    let id = node(&d, &text);
+    let end = 4 + "many words ".len() * 20;
+    c.select(end..end);
+    d.update();
+    let r = d.ui.borrow().caret_rect(id).unwrap();
+    assert!(r.x > 100.0 && r.x < 500.0, "{r:?}");
+    c.select(0..0);
+    d.update();
+    let r = d.ui.borrow().caret_rect(id).unwrap();
+    assert!(r.x > 20.0 && r.x < 100.0, "{r:?}");
+    c.select(end..end);
+    wrap.set(true);
+    d.update();
+    let r = d.ui.borrow().caret_rect(id).unwrap();
+    assert!(r.x > 20.0 && r.x < 500.0, "wrapped, nothing is off to the side: {r:?}");
+}
+
+#[test]
+fn page_down_moves_the_caret_by_what_shows() {
+    let text = "a line\n".repeat(200);
+    let (mut d, _, c, _) = code_driver(&text, false);
+    c.select(3..3);
+    d.update();
+    let shows = numbers(&d).len() as i64;
+    let line_of = |at: usize| text[..at].matches('\n').count() as i64;
+    d.key(&KeyEvent::key(Key::PageDown));
+    d.update();
+    let at = c.selection().unwrap();
+    assert!(at.is_empty() && (line_of(at.end) - shows).abs() <= 3, "line {} of {shows} shown", line_of(at.end));
+    assert_eq!(at.end % 7, 3, "in the same column");
+    d.key(&KeyEvent::key(Key::PageDown).shift());
+    d.update();
+    assert!(c.selection().unwrap().len() > 7 * 10, "Shift selects");
+    d.key(&KeyEvent::key(Key::PageUp));
+    d.key(&KeyEvent::key(Key::PageUp));
+    d.key(&KeyEvent::key(Key::PageUp));
+    d.update();
+    assert_eq!(c.selection().unwrap(), 0..0, "past the first line, its start");
+    for _ in 0..40 {
+        d.key(&KeyEvent::key(Key::PageDown));
+    }
+    d.update();
+    assert_eq!(c.selection().unwrap(), text.len()..text.len());
+}
+
+#[test]
+fn tab_and_enter_indent_and_are_undone_in_a_step() {
+    let (mut d, v, c, _) = code_driver("a\nb", false);
+    c.select(0..3);
+    d.update();
+    d.key(&KeyEvent::key(Key::Tab));
+    d.update();
+    assert_eq!(v.get_untracked(), "    a\n    b");
+    d.key(&KeyEvent::key(Key::Tab).shift());
+    assert_eq!(v.get_untracked(), "a\nb");
+    d.key(&KeyEvent { key: Key::Char('z'), mods: crate::Mods::CTRL, text: None, repeat: false });
+    assert_eq!(v.get_untracked(), "    a\n    b");
+    c.select(5..5);
+    d.key(&KeyEvent::key(Key::Enter));
+    typed(&mut d, "x");
+    assert_eq!(v.get_untracked(), "    a\n    x\n    b");
+}
+
+#[test]
+fn a_code_editors_changes_are_damaged_its_numbers_with_them() {
+    let text = "fn a() { (one\ntwo) }\n\tthree, a line as long as it takes to go out of the window's side, and then some\n".repeat(40);
+    for wrap in [false, true] {
+        let (mut d, v, c, w) = code_driver(&text, wrap);
+        d.pointer_move(200.0, 200.0);
+        let mut n = 7u64;
+        for step in 0..150 {
+            n = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let k = (n >> 33) as usize;
+            let before = shown(&d);
+            let at = v.with_untracked(|t| t.floor_char_boundary(k / 16 % 900));
+            match k % 10 {
+                0 => c.replace(at..at, "\n"),
+                1 => c.replace(at..at + 60, ""),
+                2 => c.select(at..at + 90),
+                3 => {
+                    d.key(&KeyEvent::key(Key::PageDown));
+                }
+                4 => {
+                    d.scroll((k / 16 % 300) as f32 - 150.0);
+                }
+                5 => {
+                    d.key(&KeyEvent::key(Key::Down));
+                }
+                6 if step % 3 == 0 => w.update(|w| *w = !*w),
+                _ => c.replace(at..at, "x"),
+            }
+            d.update();
+            check_damage(before, &d, &format!("wrapped {wrap}, step {step}"));
+        }
+    }
+}
+
 /// The cost of a typed key hardly grows with the text: what isn't near the change or the view
 /// isn't gone to.
 #[test]

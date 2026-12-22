@@ -81,8 +81,8 @@ pub use ui::{Align, Click, Color, CursorShape, Drag, DragPhase, DropKind, Droppe
 pub use theme::{Controls, MenuStyle, Motion, Radii, Shadow, Theme, ToggleStyle, TypeScale, TypeSize, oklch, radius, space};
 pub use view::{AnyView, Clipboard, Cx, IntoProp, Prop, Styled, View, ViewExt, ViewSeq, WindowControl, Selected};
 pub use motion::{Ease, Transition};
-pub use text::{Span, SpanStyle, span};
-pub use components::{Cover, FieldControl, MenuItem, PanelPart, PickList, Screen, Screens, pick_list, screen, screens, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};
+pub use text::{LineStyler, Span, SpanStyle, span};
+pub use components::{Cover, FieldControl, MenuItem, PanelPart, PickList, Screen, Screens, pick_list, screen, screens, Status, Suggestion, Suggestions, Tone, badge, banner, button, chip, code_block, code_editor, disclosure, markdown, elapsed, icon_button, item, panel, segmented, select, selectable, separator, state_mark, suggestion, text_area, text_input, toggle};
 pub use widgets::{Editor, Empty, ImageView, Popup, Rows, ScrollControl, Strokes, Switch, column, editor, empty, for_each, for_rows, icon, image, rich, row, scroll, spinner, strokes, switch, text};
 pub use images::{Fit, ImageData, clamp_center, fit_zoom};
 

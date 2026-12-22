@@ -275,22 +275,60 @@ pub(super) struct Gesture {
     on: [Option<NodeId>; 2],
 }
 
+/// Lays an area's content out for the axes it scrolls.
+fn flow(layout: &mut taffy::Style, axes: Axes) {
+    let overflow = |on: bool| if on { taffy::Overflow::Scroll } else { taffy::Overflow::Visible };
+    layout.overflow = taffy::Point { x: overflow(axes.x), y: overflow(axes.y) };
+    (layout.flex_direction, layout.align_items) = if axes.x {
+        // Its content keeps its own width, as wide as it needs to be: along a row it takes its
+        // max-content width (a column would fit it to the area's, wrapping its text).
+        (taffy::FlexDirection::Row, taffy::AlignItems::START)
+    } else {
+        (taffy::FlexDirection::Column, <taffy::Style>::default().align_items)
+    };
+}
+
 impl Ui {
     /// A scroll area: it shows its children clipped to its box, moved by its offsets along
     /// `axes`. Give it a size (or let it grow); its content keeps its own.
     pub fn new_scroll(&mut self, mut layout: taffy::Style, axes: Axes) -> NodeId {
-        let overflow = |on: bool| if on { taffy::Overflow::Scroll } else { taffy::Overflow::Visible };
-        layout.overflow = taffy::Point { x: overflow(axes.x), y: overflow(axes.y) };
-        layout.flex_direction = taffy::FlexDirection::Column;
-        if axes.x {
-            // Its content keeps its own width, as wide as it needs to be: along a row it takes its
-            // max-content width (a column would fit it to the area's, wrapping its text).
-            layout.flex_direction = taffy::FlexDirection::Row;
-            layout.align_items = taffy::AlignItems::START;
-        }
+        flow(&mut layout, axes);
         let id = self.insert(super::Kind::Box, layout);
         self.node_mut(id).scroll = Some(Box::new(ScrollState::new(axes)));
         id
+    }
+
+    /// Changes which way it scrolls: an axis given up goes back to its start.
+    pub fn set_scroll_axes(&mut self, id: NodeId, axes: Axes) {
+        let Some(state) = self.state_mut(id) else { return };
+        for axis in Axis::BOTH {
+            if !axes.has(axis) {
+                let s = state.scroller_mut(axis);
+                s.jump(-s.position());
+            }
+        }
+        state.axes = axes;
+        self.update_style(id, |s| flow(s, axes));
+    }
+
+    /// The nearest scroll area `id` is in that scrolls `axis`.
+    pub(super) fn area_of(&self, id: NodeId, axis: Axis) -> Option<NodeId> {
+        let mut at = self.node(id).parent;
+        while let Some(a) = at {
+            if self.node(a).scroll.as_deref().is_some_and(|s| s.axes.has(axis)) {
+                return Some(a);
+            }
+            at = self.node(a).parent;
+        }
+        None
+    }
+
+    /// The area `id` scrolls up and down in, and how much of it shows at a time (logical), if not
+    /// all of it does.
+    pub(super) fn paged_in(&self, id: NodeId) -> Option<(NodeId, f32)> {
+        let area = self.area_of(id, Axis::Y)?;
+        let s = self.state(area)?;
+        (s.content.1 - s.viewport > 0.5).then_some((area, s.viewport))
     }
 
     /// Tells `into` whether it is within half its height of its end.

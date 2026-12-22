@@ -269,7 +269,7 @@ fn make_selectable(cx: &Cx, id: NodeId) {
 /// the type scale's line height for that size (a size off the scale: the font's own).
 fn text_style(theme: &Theme, size: Option<f32>, color: Color) -> TextStyle {
     let size = size.unwrap_or(theme.type_scale.body.size);
-    TextStyle { family: theme.ui_font.clone(), mono_family: theme.mono_font.clone(), size, line: theme.type_scale.line_for(size), color }
+    TextStyle { family: theme.ui_font.clone(), mono_family: theme.mono_font.clone(), size, line: theme.type_scale.line_for(size), color, code: None }
 }
 
 impl View for Text {
@@ -672,6 +672,8 @@ pub struct Editor {
     pub(crate) placeholder: Prop<String>,
     pub(crate) size: Option<TypeSize>,
     pub(crate) styling: Option<StyleHook>,
+    /// Code, with tab stops so many characters apart (`TextStyle::code`).
+    pub(crate) code: Option<u8>,
 }
 
 /// Text the user edits, two-way with `value`: typing sets it, setting it replaces the text. One
@@ -679,7 +681,7 @@ pub struct Editor {
 /// (a form's submit). The caret is the accent, the selection `accent_soft`; the caret blinks
 /// only while it has the focus and the window has the keyboard.
 pub fn editor(value: Signal<String>) -> Editor {
-    Editor { value, multiline: false, placeholder: Prop::Const(String::new()), size: None, styling: None }
+    Editor { value, multiline: false, placeholder: Prop::Const(String::new()), size: None, styling: None, code: None }
 }
 
 impl Editor {
@@ -803,7 +805,7 @@ impl Editor {
     pub(crate) fn build_parts(self, cx: &mut Cx) -> (NodeId, NodeId, Signal<bool>) {
         let theme = cx.theme.clone();
         let size = self.size.unwrap_or(theme.type_scale.body);
-        let style = TextStyle { line: Some(size.line), ..text_style(&theme, Some(size.size), theme.text) };
+        let style = TextStyle { line: Some(size.line), code: self.code, ..text_style(&theme, Some(size.size), theme.text) };
         let value = self.value;
         let (id, holder) = {
             let mut ui = cx.ui.borrow_mut();

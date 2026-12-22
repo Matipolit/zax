@@ -7,9 +7,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::caret::{self, Pos, Sel};
-use super::{Color, CursorShape, Kind, NodeId, Placed, Ui, INVISIBLE};
+use super::{Axis, Color, CursorShape, Kind, NodeId, Placed, Ui, INVISIBLE};
 use crate::reactive::Signal;
-use crate::text::{SpanStyle, TextSystem};
+use crate::text::{LineStyler, SpanStyle, TextSystem};
 use crate::geom::{LRect, Rect};
 use crate::keys::{Key, KeyEvent, Mods};
 use crate::render::Instance;
@@ -45,6 +45,10 @@ pub(super) struct EditState {
     /// them for.
     styler: Option<Styler>,
     pub(super) styled_line: Option<Range<usize>>,
+    /// Styles it line by line, instead of `styler`.
+    pub(super) lines: Option<LineStyler>,
+    /// Its selection shows, and is brought into view, without the focus too (`set_keep`).
+    keep: bool,
     /// It shows a part of a group's selection (`groups.rs`): its marks show without the focus.
     pub(super) grouped: bool,
     /// Told where its caret is (a byte of its text) when that changes.
@@ -86,6 +90,9 @@ enum EditKind {
 /// The most steps kept: older ones are dropped.
 const HISTORY: usize = 1000;
 
+/// How much of what is beside a caret shows with it, logical pixels, in a text scrolled sideways.
+const ASIDE: f32 = 24.0;
+
 /// What a password shows for each character.
 const DOT: &str = "•";
 
@@ -122,7 +129,7 @@ impl Ui {
     /// and the focus, and shows the text cursor.
     pub fn set_editing(&mut self, id: NodeId, mode: EditMode, caret: Color, selection: Color) {
         let Kind::Text(t) = &mut self.node_mut(id).kind else { return };
-        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, grouped: false, caret: None, secret: None, undo: Vec::new(), redo: Vec::new(), open: false, select_on_focus: false }));
+        t.edit = Some(Box::new(EditState { mode, selection: Sel::default(), caret_color: caret, selection_color: selection, caret_on: true, under: Vec::new(), over: Vec::new(), dragging: false, held: None, value: None, activity: None, styler: None, styled_line: None, lines: None, keep: false, grouped: false, caret: None, secret: None, undo: Vec::new(), redo: Vec::new(), open: false, select_on_focus: false }));
         if matches!(mode, EditMode::Edit { .. }) {
             self.default_tab_stop(id, true);
         }
@@ -329,7 +336,9 @@ impl Ui {
             self.copy_request = self.group_text();
             return true;
         }
-        let Some(b) = self.block_of(id) else { return false };
+        if self.block_of(id).is_none() {
+            return false;
+        }
         let m = ev.mods;
         let shift = m.shift;
         if ev.is(Key::Char('a'), Mods::CTRL) {
@@ -365,6 +374,14 @@ impl Ui {
         if m.alt || m.logo {
             return false;
         }
+        if let Key::PageUp | Key::PageDown = ev.key
+            && multiline
+            && !m.ctrl
+            && let Some((area, view)) = self.paged_in(id)
+        {
+            return self.edit_page(id, area, view, ev.key == Key::PageDown, shift);
+        }
+        let Some(b) = self.block_of(id) else { return false };
         let range = sel.range();
         let focus = sel.focus;
         // A selection that a plain arrow collapses goes to its side.
@@ -415,6 +432,33 @@ impl Ui {
             // Backspace at the start, Delete at the end: used, though nothing changes.
             None => matches!(ev.key, Key::Backspace | Key::Delete),
         }
+    }
+
+    /// Page Up or Down: the caret goes as far as `area` shows at a time (`view`, logical) less a
+    /// line, and what shows with it.
+    fn edit_page(&mut self, id: NodeId, area: NodeId, view: f32, down: bool, shift: bool) -> bool {
+        let (Some(b), Some(p)) = (self.block_of(id), self.placed_of(id)) else { return false };
+        let sel = self.edit_state(id).unwrap().selection;
+        let g = caret::geometry(b, sel.focus, 0.0);
+        let to_physical = self.scale * p.zoom;
+        let line = (g.y1 - g.y0) as f32 / to_physical;
+        let page = (view - line).max(line) * if down { 1.0 } else { -1.0 };
+        let x = sel.h.unwrap_or(g.x0 as f32);
+        let y = (g.y0 + g.y1) as f32 / 2.0 + page * to_physical;
+        let to = if y < 0.0 {
+            Pos { at: 0, aff: parley::Affinity::Downstream }
+        } else if y >= b.size.1 {
+            Pos::at(b.text_len())
+        } else {
+            caret::from_point(b, x, y)
+        };
+        self.select(id, Sel { h: Some(x), ..sel.moved(to, shift) });
+        self.scroll_by(area, page);
+        self.edit_activity(id);
+        if shift {
+            self.select_primary(id);
+        }
+        true
     }
 
     /// Replaces `range` of its text with `insert`, the caret after it: the text is shaped at once
@@ -691,7 +735,8 @@ impl Ui {
     /// caret's line (the view).
     pub(super) fn reveal_caret(&mut self) {
         let Some(id) = self.reveal.take() else { return };
-        if self.focused != Some(id) || !self.is_alive(id) || !self.node(id).placed {
+        let keep = self.is_alive(id) && self.edit_state(id).is_some_and(|e| e.keep);
+        if (self.focused != Some(id) && !keep) || !self.is_alive(id) || !self.node(id).placed {
             return;
         }
         // A text's caret; a view Tab came to, whole.
@@ -700,23 +745,27 @@ impl Ui {
             None => Some(self.bounds(id)),
         };
         let Some(caret) = caret else { return };
-        let mut at = self.node(id).parent;
-        while let Some(a) = at {
-            if self.node(a).scroll.as_deref().is_some_and(|s| s.axes.has(super::scrolling::Axis::Y)) {
-                break;
+        // How far to move for `at`, `size` long, to be within `from`, `view` long.
+        let least = |at: f32, size: f32, from: f32, view: f32| if at < from { at - from } else { (at + size - from - view).max(0.0) };
+        let mut moved = false;
+        if let Some(area) = self.area_of(id, Axis::Y) {
+            let b = self.bounds(area);
+            let mut d = least(caret.y, caret.h, b.y, b.h);
+            if keep && d.abs() > 2.0 * caret.h {
+                // Gone to from afar (a match, a line): with what is around it.
+                d = caret.y + caret.h / 2.0 - b.y - b.h / 2.0;
             }
-            at = self.node(a).parent;
+            moved |= d != 0.0 && self.scroll_by(area, d);
         }
-        let Some(area) = at else { return };
-        let b = self.bounds(area);
-        let d = if caret.y < b.y {
-            caret.y - b.y
-        } else if caret.y + caret.h > b.y + b.h {
-            caret.y + caret.h - (b.y + b.h)
-        } else {
-            return;
-        };
-        if self.scroll_by(area, d) {
+        // Sideways with a little of what is beyond it, to see what is typed towards.
+        if self.is_editing(id)
+            && let Some(area) = self.area_of(id, Axis::X)
+        {
+            let b = self.bounds(area);
+            let d = least(caret.x - ASIDE, caret.w + 2.0 * ASIDE, b.x, b.w);
+            moved |= d != 0.0 && self.scroll_axis_by(area, Axis::X, d);
+        }
+        if moved {
             if self.views_dirty {
                 self.update_views();
             }
@@ -933,6 +982,31 @@ impl Ui {
         self.restyle(id);
     }
 
+    /// Styles its text line by line with `styler` (or not), now and as it changes.
+    pub fn set_line_styler(&mut self, id: NodeId, styler: Option<LineStyler>) {
+        let wrap = self.block_of(id).and_then(|b| b.broken_at);
+        let Some(e) = self.edit_state_mut(id) else { return };
+        if e.lines.is_none() && styler.is_none() {
+            return;
+        }
+        e.lines = styler;
+        // Every line may look otherwise: shaped from nothing, and drawn again.
+        if let Kind::Text(t) = &mut self.node_mut(id).kind {
+            (t.block, t.stale, t.change) = (None, None, None);
+        }
+        self.shape_now(id, wrap);
+        self.layout_changed(id);
+        self.damage_all();
+    }
+
+    /// Its selection shows without the focus too, and is brought into view when it is changed from
+    /// outside: a text searched from a field of its own.
+    pub fn set_keep_selection(&mut self, id: NodeId, on: bool) {
+        if let Some(e) = self.edit_state_mut(id) {
+            e.keep = on;
+        }
+    }
+
     /// Its glyph quads as made (relative to its text's origin), for tests and tools.
     pub fn text_glyphs(&self, id: NodeId) -> Vec<Instance> {
         match &self.node(id).kind {
@@ -951,11 +1025,11 @@ impl Ui {
             let (Some(e), Some(block)) = (t.edit.as_deref(), t.block.as_ref()) else { return };
             let mut under = Vec::new();
             let mut over = Vec::new();
-            if focused || e.grouped {
+            if focused || e.grouped || e.keep {
                 for r in caret::rects(block, &e.selection) {
                     under.push(Instance::quad(r, e.selection_color, 0.0, 0.0));
                 }
-                if e.caret_on && matches!(e.mode, EditMode::Edit { .. }) {
+                if (focused || e.grouped) && e.caret_on && matches!(e.mode, EditMode::Edit { .. }) {
                     let w = (2.0 * scale).round().max(1.0);
                     let g = caret::geometry(block, e.selection.focus, w);
                     let x0 = g.x0.round() as i32;

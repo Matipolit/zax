@@ -105,6 +105,14 @@ fn main() {
     Backspace or a paste at a time; Shift+Insert pastes, Ctrl+Insert copies, Shift+Delete cuts.
     The caret blinks at Plasma's rate and rests, lit, after 10 s without typing.
     A right press on a field opens its editing menu (Undo, Redo, Cut, Copy, Paste, Select all).
+  - `code_editor(value)` (`.control()`, `.wrap()`, `.lines()`, `.indent()`, `.caret()`,
+    `.tab_stops()`, `.numbers()`): an editor of code that scrolls both ways or wraps, its lines
+    numbered (`src/ui/numbers.rs`: drawn for the lines in view alone). `.lines()` takes a
+    `LineStyler`, given a line and the state the one before ended in: a key colours its line, and
+    those below only while that state is another. Tab and Shift+Tab indent, Enter keeps the
+    indentation, Page Up and Down move the caret (in any editor that scrolls). Its selection shows
+    without the keyboard too, for a find field; `FieldControl` reads it (`selection()`) and
+    changes the text (`replace(range, text)`). zeditor is made of it.
   - Tab and Shift+Tab move the keyboard through the fields and what takes a click
     (`.tab_stop(bool)` to say otherwise): what Tab came to shows a ring, and Space or Enter
     clicks it.

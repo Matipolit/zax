@@ -38,11 +38,13 @@ pub struct TextStyle {
     pub size: f32,
     pub line: Option<f32>,
     pub color: [f32; 4],
+    /// Code: monospace all through, with a tab stop every so many characters.
+    pub code: Option<u8>,
 }
 
 impl TextStyle {
     pub fn plain(size: f32, color: [f32; 4]) -> TextStyle {
-        TextStyle { family: String::new(), mono_family: String::new(), size, line: None, color }
+        TextStyle { family: String::new(), mono_family: String::new(), size, line: None, color, code: None }
     }
 }
 
@@ -157,6 +159,12 @@ impl Span {
         self
     }
 }
+
+/// Styles a text line by line: given a line (without its break) and the state the line before it
+/// ended in (0 for the first), the line's spans (bytes of it) and the state it ends in: inside a
+/// block comment, say. A change styles its lines again, and those below only as long as the state
+/// they start in is another. Its spans keep the text's size, and hold no links.
+pub type LineStyler = std::rc::Rc<dyn Fn(&str, u32) -> (Vec<(Range<usize>, SpanStyle)>, u32)>;
 
 /// Spans laid end to end: their text, and each style with the bytes it covers.
 pub fn join_spans(spans: &[Span]) -> (String, Vec<(Range<usize>, SpanStyle)>) {
@@ -601,6 +609,8 @@ pub struct TextBlock {
     /// Where each paragraph starts in the text, and the text's length.
     starts: Vec<usize>,
     len: usize,
+    /// The state each one ends in, for a text styled line by line (`LineStyler`).
+    ends: Vec<u32>,
     /// Each one's top, physical pixels below the text's origin, before rounding: right for the
     /// width `tops_at`, but for the stale ones and what they move below them.
     tops: Vec<f32>,
@@ -660,6 +670,7 @@ impl TextBlock {
             paras: Vec::new(),
             starts: Vec::new(),
             len: 0,
+            ends: Vec::new(),
             tops: Vec::new(),
             tops_at: None,
             tops_stale: Stale::default(),
@@ -734,15 +745,16 @@ impl TextBlock {
         first..count_while(n, |i| self.tops[i] - m <= band.y1).max(first)
     }
 
-    /// Puts `paras`, starting at `starts`, in place of its paragraphs `at`, in a text of `len`
-    /// bytes now. What follows from its paragraphs is stale until its lines are broken.
+    /// Puts `paras`, starting at `starts` and ending in the states `ends`, in place of its
+    /// paragraphs `at`, in a text of `len` bytes now. What follows from its paragraphs is stale until its lines are broken.
     #[allow(clippy::vec_box)]
-    fn splice(&mut self, at: Range<usize>, paras: Vec<Box<Para>>, starts: Vec<usize>, len: usize) {
+    fn splice(&mut self, at: Range<usize>, paras: Vec<Box<Para>>, starts: Vec<usize>, ends: Vec<u32>, len: usize) {
         let n = paras.len();
         let linked = |paras: &[Box<Para>]| paras.iter().filter(|p| !p.span_ids.is_empty()).count();
         self.linked = self.linked + linked(&paras) - linked(&self.paras[at.clone()]);
         self.paras.splice(at.clone(), paras);
         self.starts.splice(at.clone(), starts);
+        self.ends.splice(at.clone(), ends);
         let by = len.wrapping_sub(self.len);
         for s in &mut self.starts[at.start + n..] {
             *s = s.wrapping_add(by);
@@ -836,6 +848,23 @@ pub struct TextSystem {
     /// Paragraphs shaped so far: for measuring and tests.
     pub shaped: usize,
     next_para: u64,
+    /// For the code style last measured (its family, size and scale): how wide a character and a
+    /// tab are, physical pixels.
+    cell: Option<((String, f32, f32), (f32, f32))>,
+}
+
+/// What a text is shaped anew from (`TextSystem::reshape`).
+#[derive(Default)]
+pub struct Last<'a> {
+    /// The same text's last shape: its paragraphs that are the same in the new text, those before
+    /// and after what changed, stay where they are in it.
+    pub block: Option<TextBlock>,
+    /// Where to look for what changed; without it, everywhere.
+    pub change: Option<Change>,
+    /// Where to say what the old text painted, for damage.
+    pub band: Option<Band>,
+    /// Styles it line by line, instead of by its spans.
+    pub lines: Option<&'a LineStyler>,
 }
 
 impl Default for TextSystem {
@@ -919,7 +948,7 @@ pub(crate) fn preload_fonts(families: Vec<String>) {
 impl TextSystem {
     pub fn new() -> TextSystem {
         let preloaded = PRELOADED.lock().unwrap().take().and_then(|receiver| receiver.recv().ok());
-        TextSystem { font_cx: preloaded.unwrap_or_default(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0, next_para: 0 }
+        TextSystem { font_cx: preloaded.unwrap_or_default(), layout_cx: LayoutContext::new(), scale_cx: ScaleContext::new(), atlas: Atlas::new(), shaped: 0, next_para: 0, cell: None }
     }
 
     /// Finds, on a thread of its own, the fonts that the symbols and emoji a chat often shows
@@ -936,17 +965,15 @@ impl TextSystem {
     /// Shapes `text` once, set as `style` says with `spans` (byte ranges of it) styled their own
     /// way, a paragraph at a time; its lines are broken later, as often as the width changes.
     pub fn shape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32) -> TextBlock {
-        let mut block = self.reshape(text, style, spans, scale, None, None, None).0;
+        let mut block = self.reshape(text, style, spans, scale, Last::default()).0;
         Self::break_lines(&mut block, None);
         block
     }
 
-    /// As `shape`, from `old`, the same text's last shape: its paragraphs that are the same in the
-    /// new text, those before and after what changed, stay where they are in it. `change` says
-    /// where to look for what changed; without it, everywhere. With `band`, also returns what the
-    /// old text painted there, for damage.
-    #[allow(clippy::too_many_arguments)]
-    pub fn reshape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32, old: Option<TextBlock>, change: Option<Change>, band: Option<Band>) -> (TextBlock, Option<Painted>) {
+    /// As `shape`, from what `last` says of the text before it changed. Also returns what that
+    /// painted in the band asked for.
+    pub fn reshape(&mut self, text: &str, style: &TextStyle, spans: &[(Range<usize>, SpanStyle)], scale: f32, last: Last) -> (TextBlock, Option<Painted>) {
+        let Last { block: old, change, band, lines } = last;
         let serial = self.next_para;
         let mut painted = band.map(|band| Painted { ghosts: Vec::new(), band, bounds: Rect::EMPTY, serial });
         let mut block = match old {
@@ -970,7 +997,7 @@ impl TextSystem {
             None => (0..n, 0..text.len()),
         };
         let mut wanted = split_paras(text, part, spans);
-        let same = |p: &Para, w: &Wanted| p.text == text[w.0.clone()] && p.spans == w.1;
+        let same = |p: &Para, w: &Wanted| p.text == text[w.0.clone()] && (lines.is_some() || p.spans == w.1);
         let most = wanted.len().min(looked.len());
         let prefix = (0..most).take_while(|&i| same(&block.paras[looked.start + i], &wanted[i])).count();
         let suffix = (0..most - prefix).take_while(|&i| same(&block.paras[looked.end - 1 - i], &wanted[wanted.len() - 1 - i])).count();
@@ -990,11 +1017,34 @@ impl TextSystem {
                 }
             }
         }
-        let replaced = looked.start + prefix..looked.end - suffix;
+        wanted.truncate(wanted.len() - suffix);
+        let mut replaced = looked.start + prefix..looked.end - suffix;
+        let mut ends = vec![0; wanted.len() - prefix];
+        if let Some(style_line) = lines {
+            let into = |ends: &[u32], i: usize| if i == 0 { 0 } else { ends[i - 1] };
+            let mut state = into(&block.ends, replaced.start);
+            for (w, end) in wanted[prefix..].iter_mut().zip(&mut ends) {
+                (w.1, state) = style_line(&text[w.0.clone()], state);
+                *end = state;
+            }
+            // Those below start in another state than they did, until one ends as it did.
+            let mut was = into(&block.ends, replaced.end);
+            while replaced.end < n && state != was {
+                let i = replaced.end;
+                was = block.ends[i];
+                let r = block.range(i);
+                let moved = |at: usize| at + text.len() - block.len;
+                let r = moved(r.start)..moved(r.end);
+                let (spans, end) = style_line(&text[r.clone()], state);
+                state = end;
+                wanted.push((r, spans, Vec::new()));
+                ends.push(end);
+                replaced.end += 1;
+            }
+        }
         if let Some(band) = band.filter(|_| n > 0) {
             painted = Some(block.painted(band, &replaced, serial));
         }
-        wanted.truncate(wanted.len() - suffix);
         let mut starts = Vec::with_capacity(wanted.len() - prefix);
         let mut paras = Vec::with_capacity(wanted.len() - prefix);
         for w in wanted.into_iter().skip(prefix) {
@@ -1002,10 +1052,30 @@ impl TextSystem {
             paras.push(Box::new(self.shape_para(text, w, style, scale)));
         }
         // Not broken yet: kept paragraphs stay as they are broken until the layout pass says.
-        block.splice(replaced, paras, starts, text.len());
+        block.splice(replaced, paras, starts, ends, text.len());
         let em = spans.iter().filter_map(|(_, s)| s.size).fold(style.size, f32::max);
         block.em = (em * scale).ceil() as i32;
         (block, painted)
+    }
+
+    /// How wide a character of a code text is, and a tab as its font has it, physical pixels.
+    fn code_cell(&mut self, style: &TextStyle, scale: f32) -> (f32, f32) {
+        let key = (style.mono_family.clone(), style.size, scale);
+        if let Some((_, cell)) = self.cell.as_ref().filter(|(k, _)| *k == key) {
+            return *cell;
+        }
+        let mut width = |s: &str| {
+            let family = if style.mono_family.is_empty() { GenericFamily::Monospace.into() } else { FontFamily::List(Cow::Owned(vec![FontFamilyName::named(&style.mono_family), GenericFamily::Monospace.into()])) };
+            let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, s, scale, true);
+            builder.push_default(StyleProperty::FontFamily(family));
+            builder.push_default(StyleProperty::FontSize(style.size));
+            let mut layout: Layout<Brush> = builder.build(s);
+            layout.break_all_lines(None);
+            layout.full_width()
+        };
+        let cell = (width("0"), width("\t"));
+        self.cell = Some((key, cell));
+        cell
     }
 
     /// Shapes one paragraph.
@@ -1014,8 +1084,10 @@ impl TextSystem {
             if name.is_empty() { generic.into() } else { FontFamily::List(Cow::Owned(vec![FontFamilyName::named(name), generic.into()])) }
         }
         let para_text = &text[range.clone()];
+        let cell = style.code.filter(|_| para_text.contains('\t')).map(|tab| (tab.max(1) as usize, self.code_cell(style, scale)));
+        let base = if style.code.is_some() { family(&style.mono_family, GenericFamily::Monospace) } else { family(&style.family, GenericFamily::SansSerif) };
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, para_text, scale, true);
-        builder.push_default(StyleProperty::FontFamily(family(&style.family, GenericFamily::SansSerif)));
+        builder.push_default(StyleProperty::FontFamily(base));
         builder.push_default(StyleProperty::FontSize(style.size));
         builder.push_default(StyleProperty::Brush(Brush { color: style.color, span: NO_SPAN, hidden: false }));
         if let Some(line) = style.line {
@@ -1070,6 +1142,19 @@ impl TextSystem {
             if s.background.is_some() || s.link.is_some() {
                 marks.resize(i + 1, (None, false));
                 marks[i] = (s.background, s.link.is_some());
+            }
+        }
+        if let Some((tab, (cell, own))) = cell {
+            // Each tab as wide as it takes to come to its stop, and drawing nothing (fonts have a
+            // box for it, if anything).
+            let mut column = 0;
+            for (i, c) in para_text.char_indices() {
+                let wide = if c == '\t' { tab - column % tab } else { 1 };
+                if c == '\t' {
+                    builder.push(StyleProperty::LetterSpacing((wide as f32 * cell - own) / scale), i..i + 1);
+                    builder.push(StyleProperty::Brush(Brush { color: style.color, span: NO_SPAN, hidden: true }), i..i + 1);
+                }
+                column += wide;
             }
         }
         let layout = builder.build(para_text);
@@ -1352,7 +1437,7 @@ mod tests {
         ts.rasterize(&mut old);
         let ids: Vec<u64> = old.paras.iter().map(|p| p.id).collect();
         let before = ts.shaped;
-        let (mut new, painted) = ts.reshape("one\ntwo!\nthree", &style, &[], 1.0, Some(old), None, Some(Band::ALL));
+        let (mut new, painted) = ts.reshape("one\ntwo!\nthree", &style, &[], 1.0, Last { block: Some(old), band: Some(Band::ALL), ..Last::default() });
         assert_eq!(ts.shaped - before, 1, "the middle paragraph only");
         assert_eq!((new.paras[0].id, new.paras[2].id), (ids[0], ids[2]), "the others are kept");
         assert_ne!(new.paras[1].id, ids[1]);
@@ -1373,7 +1458,7 @@ mod tests {
         TextSystem::break_lines(&mut old, None);
         let ids: Vec<u64> = old.paras.iter().map(|p| p.id).collect();
         let before = ts.shaped;
-        let (mut new, _) = ts.reshape("a\nnew\nb", &style, &[], 1.0, Some(old), None, None);
+        let (mut new, _) = ts.reshape("a\nnew\nb", &style, &[], 1.0, Last { block: Some(old), ..Last::default() });
         TextSystem::break_lines(&mut new, None);
         assert_eq!(ts.shaped - before, 1);
         assert_eq!((new.paras[0].id, new.paras[2].id), (ids[0], ids[1]));
@@ -1435,7 +1520,7 @@ mod tests {
                 }
                 let (range, len) = if dice.below(2) == 0 { text_change(&text, &now) } else { (old.clone(), piece.len()) };
                 let change = (dice.below(8) > 0).then(|| Change::new(range, len, &spans, &then));
-                block = ts.reshape(&now, &style, &then, 1.0, Some(block), change, None).0;
+                block = ts.reshape(&now, &style, &then, 1.0, Last { block: Some(block), change, ..Last::default() }).0;
                 (text, spans) = (now, then);
                 // Several changes may come before it is laid out.
                 if dice.below(4) == 0 {
@@ -1468,6 +1553,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A line's `"…"` in one colour, what is between `(` and `)`, over lines, in another.
+    fn paint_line(line: &str, state: u32) -> (Vec<(Range<usize>, SpanStyle)>, u32) {
+        let colored = |c: f32| SpanStyle { color: Some([c; 4]), ..SpanStyle::default() };
+        let (mut spans, mut state, mut from) = (Vec::new(), state, 0);
+        for (i, c) in line.char_indices() {
+            match c {
+                '(' if state == 0 => (state, from) = (1, i),
+                ')' if state == 1 => {
+                    spans.push((from..i + 1, colored(0.5)));
+                    state = 0;
+                }
+                _ => {}
+            }
+        }
+        if state == 1 && from < line.len() {
+            spans.push((from..line.len(), colored(0.5)));
+        }
+        (spans, state)
+    }
+
+    #[test]
+    fn a_text_styled_by_line_and_changed_in_place_is_as_one_styled_anew() {
+        const PIECES: [&str; 8] = ["(", ")", "\n", "a(b\nc)d", "word ", "\t", "", ")\n("];
+        let mut ts = TextSystem::new();
+        let style = TextStyle { line: Some(20.0), code: Some(4), ..TextStyle::plain(15.0, [1.0; 4]) };
+        let lines: LineStyler = std::rc::Rc::new(paint_line);
+        for seed in 0..40 {
+            let mut dice = Dice(seed);
+            let mut text = "one (two\nthree\nfour) five\nsix\n\nseven".to_owned();
+            let mut block = ts.reshape(&text, &style, &[], 1.0, Last { lines: Some(&lines), ..Last::default() }).0;
+            for step in 0..60 {
+                let mut now = text.clone();
+                let (a, b) = (dice.place(&text), dice.place(&text));
+                let old = a.min(b)..if dice.below(4) == 0 { a.max(b) } else { a.min(b) };
+                let piece = PIECES[dice.below(PIECES.len())];
+                now.replace_range(old.clone(), piece);
+                let change = (dice.below(6) > 0).then(|| Change::new(old, piece.len(), &[], &[]));
+                block = ts.reshape(&now, &style, &[], 1.0, Last { block: Some(block), change, lines: Some(&lines), ..Last::default() }).0;
+                text = now;
+                let mut anew = ts.reshape(&text, &style, &[], 1.0, Last { lines: Some(&lines), ..Last::default() }).0;
+                for b in [&mut block, &mut anew] {
+                    TextSystem::break_lines(b, Some(120.0));
+                    ts.rasterize(b);
+                }
+                assert_eq!((&block.ends, block.size, block.paras.len()), (&anew.ends, anew.size, anew.paras.len()), "seed {seed}, step {step}: {text:?}");
+                for (i, (p, q)) in block.paras.iter().zip(&anew.paras).enumerate() {
+                    assert!(block.range(i) == anew.range(i) && p.spans == q.spans && p.glyphs == q.glyphs, "paragraph {i}, seed {seed}, step {step}: {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_changed_styles_those_below_only_while_they_start_otherwise() {
+        let mut ts = TextSystem::new();
+        let style = TextStyle::plain(15.0, [1.0; 4]);
+        let lines: LineStyler = std::rc::Rc::new(paint_line);
+        let old = ts.reshape("a\nb\nc)\nd\ne", &style, &[], 1.0, Last { lines: Some(&lines), ..Last::default() }).0;
+        let before = ts.shaped;
+        let change = Some(Change::new(0..0, 1, &[], &[]));
+        let new = ts.reshape("(a\nb\nc)\nd\ne", &style, &[], 1.0, Last { block: Some(old), change, lines: Some(&lines), ..Last::default() }).0;
+        assert_eq!(ts.shaped - before, 3, "down to the line that closes it");
+        assert_eq!(new.ends, [1, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn tabs_in_code_come_to_their_stops_and_draw_nothing() {
+        let mut ts = TextSystem::new();
+        let style = TextStyle { code: Some(4), ..TextStyle::plain(15.0, [1.0; 4]) };
+        let mut x_of_last = |text: &str| {
+            let mut b = ts.shape(text, &style, &[], 1.25);
+            ts.rasterize(&mut b);
+            let glyphs = &b.paras[0].glyphs;
+            (glyphs.last().unwrap().rect[0], glyphs.len())
+        };
+        assert_eq!(x_of_last("\tb"), (x_of_last("    b").0, 1));
+        assert_eq!(x_of_last("abc\tb"), (x_of_last("abc b").0, 4));
+        assert_eq!(x_of_last("a\t\tb"), (x_of_last("a       b").0, 2));
     }
 
     #[test]

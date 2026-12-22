@@ -85,6 +85,17 @@ impl FieldControl {
     pub fn insert(&self, text: &str) {
         self.with(|ui, id| ui.edit_insert(id, text));
     }
+
+    /// What is selected of its text (bytes); empty: where the caret is. `None` until it is built.
+    pub fn selection(&self) -> Option<std::ops::Range<usize>> {
+        self.with(|ui, id| ui.selection(id)).flatten()
+    }
+
+    /// Puts `text` in place of `range` of its text (bytes), the caret after it (Ctrl+Z takes it
+    /// back).
+    pub fn replace(&self, range: std::ops::Range<usize>, text: &str) {
+        self.with(|ui, id| ui.edit_replace(id, range, text));
+    }
 }
 
 impl Default for FieldControl {
@@ -93,21 +104,21 @@ impl Default for FieldControl {
     }
 }
 
-type FocusFn = Box<dyn FnMut()>;
+pub(super) type FocusFn = Box<dyn FnMut()>;
 
 /// What both kinds of field take besides their own.
 #[derive(Default)]
-struct FieldExtras {
-    control: Option<FieldControl>,
-    on_focus: Option<FocusFn>,
-    on_blur: Option<FocusFn>,
-    select_on_focus: bool,
-    size: Option<TypeSize>,
+pub(super) struct FieldExtras {
+    pub(super) control: Option<FieldControl>,
+    pub(super) on_focus: Option<FocusFn>,
+    pub(super) on_blur: Option<FocusFn>,
+    pub(super) select_on_focus: bool,
+    pub(super) size: Option<TypeSize>,
 }
 
 /// Ties `extras` to a field's text node: its control, its focus handlers (run when the focus
 /// comes or goes, not at first), selecting all on focus.
-fn extras(cx: &Cx, text: NodeId, focus: Signal<bool>, extras: FieldExtras) {
+pub(super) fn extras(cx: &Cx, text: NodeId, focus: Signal<bool>, extras: FieldExtras) {
     if extras.select_on_focus {
         cx.ui.borrow_mut().set_select_on_focus(text, true);
     }
@@ -184,7 +195,7 @@ field_extras!(TextArea);
 /// What every field does around its editor: a press anywhere in it focuses the text, its
 /// border eases to the accent with the focus (unless `bare`), and disabled it fades and takes no
 /// focus.
-fn dress(cx: &Cx, field: NodeId, text: NodeId, focus: Signal<bool>, enabled: Prop<bool>, autofocus: Prop<bool>, bare: bool) {
+pub(super) fn dress(cx: &Cx, field: NodeId, text: NodeId, focus: Signal<bool>, enabled: Prop<bool>, autofocus: Prop<bool>, bare: bool) {
     let theme = cx.theme.clone();
     // A right press: the editing menu (Undo, Redo, Cut, Copy, Paste, Select all), as Qt's fields
     // have it; the press gives the field the keyboard, and leaves its selection.
@@ -312,7 +323,7 @@ impl View for TextInput {
         };
         let field = field_box(cx, style);
         let value = self.value.unwrap_or_else(|| reactive::signal(String::new()));
-        let editor = Editor { value, multiline: false, placeholder: self.placeholder, size: self.extras.size, styling: None };
+        let editor = Editor { value, multiline: false, placeholder: self.placeholder, size: self.extras.size, styling: None, code: None };
         let (holder, text, focus) = editor.build_parts(cx);
         {
             let mut ui = cx.ui.borrow_mut();
@@ -415,7 +426,7 @@ impl View for TextArea {
         };
         let field = if self.bare { cx.ui.borrow_mut().new_box(BoxStyle::default(), field_style) } else { field_box(cx, field_style) };
         let value = self.value.unwrap_or_else(|| reactive::signal(String::new()));
-        let editor = Editor { value, multiline: true, placeholder: self.placeholder, size: self.extras.size, styling: self.styling };
+        let editor = Editor { value, multiline: true, placeholder: self.placeholder, size: self.extras.size, styling: self.styling, code: None };
         let (holder, text, focus) = editor.build_parts(cx);
         let zero = LengthPercentageAuto::length(0.0);
         let area = cx.ui.borrow_mut().new_scroll(Style { flex_grow: 1.0, min_size: taffy::Size { width: zero, height: zero }, ..Style::default() }, Axes::VERTICAL);

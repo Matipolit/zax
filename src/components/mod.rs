@@ -4,6 +4,7 @@
 mod blocks;
 mod buttons;
 mod chips;
+mod code;
 mod controls;
 mod fields;
 pub(crate) mod markdown;
@@ -18,6 +19,7 @@ pub use blocks::{CodeBlock, Disclosure, Panel, PanelPart, code_block, disclosure
 pub(crate) use blocks::apply_panel_part;
 pub use buttons::{Button, IconButton, button, icon_button};
 pub use chips::{Badge, Chip, Separator, badge, chip, separator};
+pub use code::{CodeEditor, code_editor};
 pub use controls::{Segmented, Toggle, segmented, toggle};
 pub use fields::{FieldControl, TextArea, TextInput, selectable, text_area, text_input};
 pub use menus::{MenuItem, Select, item, select};
