@@ -60,21 +60,20 @@ impl Sel {
 /// Its paragraph, and the cursor there.
 fn local(b: &TextBlock, p: Pos) -> (usize, Cursor) {
     let i = b.para_at(p.at);
-    let para = &b.paras[i];
-    let at = p.at.clamp(para.range.start, para.range.end) - para.range.start;
-    (i, Cursor::from_byte_index(&para.layout, at, p.aff))
+    let r = b.range(i);
+    (i, Cursor::from_byte_index(&b.paras[i].layout, p.at.clamp(r.start, r.end) - r.start, p.aff))
 }
 
 fn global(b: &TextBlock, i: usize, c: Cursor) -> Pos {
-    Pos { at: b.paras[i].range.start + c.index(), aff: c.affinity() }
+    Pos { at: b.range(i).start + c.index(), aff: c.affinity() }
 }
 
 fn para_start(b: &TextBlock, i: usize) -> Pos {
-    Pos { at: b.paras[i].range.start, aff: Affinity::Downstream }
+    Pos { at: b.range(i).start, aff: Affinity::Downstream }
 }
 
 fn para_end(b: &TextBlock, i: usize) -> Pos {
-    Pos { at: b.paras[i].range.end, aff: Affinity::Upstream }
+    Pos { at: b.range(i).end, aff: Affinity::Upstream }
 }
 
 /// The same place on a cluster's edge of the text as it is now (after a change).
@@ -86,16 +85,15 @@ pub(crate) fn snap(b: &TextBlock, p: Pos) -> Pos {
 /// The place nearest a point.
 pub(crate) fn from_point(b: &TextBlock, x: f32, y: f32) -> Pos {
     let i = b.para_at_y(y);
-    let para = &b.paras[i];
-    global(b, i, Cursor::from_point(&para.layout, x, y - para.y))
+    global(b, i, Cursor::from_point(&b.paras[i].layout, x, y - b.y(i)))
 }
 
 /// A caret `w` wide at a place.
 pub(crate) fn geometry(b: &TextBlock, p: Pos, w: f32) -> BoundingBox {
     let (i, c) = local(b, p);
-    let para = &b.paras[i];
-    let g = c.geometry(&para.layout, w);
-    BoundingBox::new(g.x0, g.y0 + para.y as f64, g.x1, g.y1 + para.y as f64)
+    let g = c.geometry(&b.paras[i].layout, w);
+    let y = b.y(i) as f64;
+    BoundingBox::new(g.x0, g.y0 + y, g.x1, g.y1 + y)
 }
 
 /// A character (or word) to the left; at a paragraph's start, the end of the one before. (Within
@@ -113,7 +111,7 @@ pub(crate) fn left(b: &TextBlock, p: Pos, word: bool) -> Pos {
 /// A character (or word) to the right; at a paragraph's end, the start of the next.
 pub(crate) fn right(b: &TextBlock, p: Pos, word: bool) -> Pos {
     let (i, c) = local(b, p);
-    if c.index() >= b.paras[i].range.len() && i + 1 < b.paras.len() {
+    if c.index() >= b.range(i).len() && i + 1 < b.paras.len() {
         return para_start(b, i + 1);
     }
     let layout = &b.paras[i].layout;
@@ -128,7 +126,7 @@ pub(crate) fn vertical(b: &TextBlock, p: Pos, x: f32, down: bool) -> Pos {
     if y < 0.0 {
         Pos::at(0)
     } else if y >= b.size.1 {
-        Pos::at(b.paras.last().map_or(0, |p| p.range.end))
+        Pos::at(b.text_len())
     } else {
         from_point(b, x, y)
     }
@@ -146,8 +144,7 @@ pub(crate) fn line_edge(b: &TextBlock, p: Pos, end: bool) -> Pos {
 /// The word at a point.
 pub(crate) fn word_at(b: &TextBlock, x: f32, y: f32) -> Sel {
     let i = b.para_at_y(y);
-    let para = &b.paras[i];
-    let s = Selection::word_from_point(&para.layout, x, y - para.y);
+    let s = Selection::word_from_point(&b.paras[i].layout, x, y - b.y(i));
     Sel { anchor: global(b, i, s.anchor()), focus: global(b, i, s.focus()), h: None }
 }
 
@@ -179,13 +176,14 @@ pub(crate) fn rects(b: &TextBlock, sel: &Sel) -> Vec<Rect> {
         return out;
     }
     let first = b.para_at(r.start);
-    for para in &b.paras[first..] {
-        if para.range.start > r.end {
+    for (i, para) in b.paras.iter().enumerate().skip(first) {
+        let range = b.range(i);
+        if range.start > r.end {
             break;
         }
         let layout = &para.layout;
-        let (ls, le) = (r.start.max(para.range.start) - para.range.start, r.end.min(para.range.end) - para.range.start);
-        let dy = para.y;
+        let (ls, le) = (r.start.max(range.start) - range.start, r.end.min(range.end) - range.start);
+        let dy = b.y(i);
         let push = |out: &mut Vec<Rect>, g: BoundingBox| out.push(Rect { x0: g.x0.floor() as i32, y0: (g.y0 + dy as f64).floor() as i32, x1: g.x1.ceil() as i32, y1: (g.y1 + dy as f64).ceil() as i32 });
         if ls < le {
             let s = Selection::new(Cursor::from_byte_index(layout, ls, Affinity::Downstream), Cursor::from_byte_index(layout, le, Affinity::Upstream));
@@ -193,8 +191,8 @@ pub(crate) fn rects(b: &TextBlock, sel: &Sel) -> Vec<Rect> {
                 push(&mut out, g);
             }
         }
-        if r.start <= para.range.end && r.end > para.range.end {
-            let g = Cursor::from_byte_index(layout, para.range.len(), Affinity::Upstream).geometry(layout, 0.0);
+        if r.start <= range.end && r.end > range.end {
+            let g = Cursor::from_byte_index(layout, range.len(), Affinity::Upstream).geometry(layout, 0.0);
             let w = ((g.y1 - g.y0) * 0.25).max(1.0);
             push(&mut out, BoundingBox::new(g.x0, g.y0, g.x0 + w, g.y1));
         }
@@ -206,12 +204,11 @@ pub(crate) fn rects(b: &TextBlock, sel: &Sel) -> Vec<Rect> {
 /// at a paragraph's start the line break before it; `None` at the text's start.
 pub(crate) fn back_range(b: &TextBlock, text: &str, p: Pos, word: bool) -> Option<Range<usize>> {
     let (i, c) = local(b, p);
-    let para = &b.paras[i];
-    let start = para.range.start;
+    let start = b.range(i).start;
     if c.index() == 0 {
         return (i > 0).then(|| start - 1..start);
     }
-    let layout = &para.layout;
+    let layout = &b.paras[i].layout;
     if word {
         return Some(start + c.previous_logical_word(layout).index()..p.at);
     }
@@ -228,12 +225,11 @@ pub(crate) fn back_range(b: &TextBlock, text: &str, p: Pos, word: bool) -> Optio
 /// line break after it; `None` at the text's end.
 pub(crate) fn forward_range(b: &TextBlock, p: Pos, word: bool) -> Option<Range<usize>> {
     let (i, c) = local(b, p);
-    let para = &b.paras[i];
-    let start = para.range.start;
-    if c.index() >= para.range.len() {
-        return (i + 1 < b.paras.len()).then(|| para.range.end..para.range.end + 1);
+    let Range { start, end } = b.range(i);
+    if c.index() >= end - start {
+        return (i + 1 < b.paras.len()).then_some(end..end + 1);
     }
-    let layout = &para.layout;
+    let layout = &b.paras[i].layout;
     if word {
         return Some(p.at..start + c.next_logical_word(layout).index());
     }

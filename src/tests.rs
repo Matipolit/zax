@@ -2350,6 +2350,161 @@ fn the_text_input_types_and_hides_its_placeholder() {
     assert_eq!(d.cursor(), crate::CursorShape::Text);
 }
 
+/// Whether `rects` cover all of `r`.
+fn covered(r: Rect, rects: &[Rect]) -> bool {
+    if r.is_empty() {
+        return true;
+    }
+    let Some((c, rest)) = rects.split_first() else { return false };
+    let c = c.intersect(&r);
+    if c.is_empty() {
+        return covered(r, rest);
+    }
+    [Rect { y1: c.y0, ..r }, Rect { y0: c.y1, ..r }, Rect { x1: c.x0, y0: c.y0, y1: c.y1, ..r }, Rect { x0: c.x1, y0: c.y0, y1: c.y1, ..r }].iter().all(|&r| covered(r, rest))
+}
+
+/// Everything a window of 500x400 shows: each quad, with the pixels of it that show.
+fn shown(d: &Driver) -> Vec<(crate::render::Instance, Rect)> {
+    let window = Rect::new(0, 0, 500, 400);
+    let batches = d.ui.borrow().batches(&Region::from_rect(window));
+    let clip = |c: [f32; 4]| Rect { x0: c[0].floor() as i32, y0: c[1].floor() as i32, x1: c[2].ceil() as i32, y1: c[3].ceil() as i32 };
+    batches.iter().flat_map(|b| &b.instances).map(|q| (*q, q.bounds().intersect(&clip(q.clip)).intersect(&window))).collect()
+}
+
+/// Takes the damage, and checks that it holds every pixel of what shows now and didn't `before`,
+/// or did and doesn't.
+fn check_damage(mut before: Vec<(crate::render::Instance, Rect)>, d: &Driver, what: &str) {
+    let damage = d.ui.borrow_mut().take_damage();
+    let mut came = Vec::new();
+    for q in shown(d) {
+        match before.iter().position(|b| *b == q) {
+            Some(i) => {
+                before.swap_remove(i);
+            }
+            None => came.push(q),
+        }
+    }
+    for (q, r) in before.iter().chain(&came) {
+        assert!(covered(*r, damage.rects()), "{what}: {r:?} changed, outside {:?}: {q:?}", damage.rects());
+    }
+}
+
+#[test]
+fn whatever_an_edit_of_a_long_text_changes_on_screen_is_damaged() {
+    let line = "a **bold** line of the text, some of them long enough to be wrapped where the window ends\nshort\n\n";
+    for seed in 0..12u64 {
+        let mut n = seed + 1;
+        let mut below = |k: usize| {
+            n = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (n >> 33) as usize % k
+        };
+        let initial = line.repeat(60);
+        let mut value = None;
+        let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+            let v = cx.signal(initial.clone());
+            value = Some(v);
+            let e = editor(v).multiline();
+            scroll(if seed % 2 == 0 { e } else { e.styling(bold_runs) })
+        });
+        d.update();
+        let id = node(&d, &initial);
+        d.pointer_move(100.0, 100.0);
+        if seed % 3 == 0 {
+            d.ui.borrow_mut().set_focus(Some(id));
+            d.update();
+        }
+        d.ui.borrow_mut().take_damage();
+        for step in 0..60 {
+            let before = shown(&d);
+            // Several changes may come in one go.
+            for _ in 0..1 + below(3) / 2 {
+                let text = value.unwrap().get_untracked();
+                // Near what shows, or anywhere.
+                let at = text.floor_char_boundary(if below(4) > 0 { below(900.min(text.len() + 1)) } else { below(text.len() + 1) });
+                match below(8) {
+                    0 => d.ui.borrow_mut().edit_replace(id, at..at, "\n"),
+                    1 => d.ui.borrow_mut().edit_replace(id, at..at + below(120), ""),
+                    2 => d.ui.borrow_mut().edit_replace(id, at..at, "two\nmore **lines**\n"),
+                    3 => {
+                        d.ui.borrow_mut().undo(id, false);
+                    }
+                    4 => {
+                        d.scroll(below(120) as f32 - 60.0);
+                    }
+                    5 => value.unwrap().update(|v| v.insert_str(at, "set ")),
+                    _ => d.ui.borrow_mut().edit_replace(id, at..at, "x"),
+                }
+            }
+            d.update();
+            check_damage(before, &d, &format!("seed {seed}, step {step}"));
+        }
+    }
+}
+
+/// A driver showing the start of 400 numbered lines in an editor, nothing damaged.
+fn long_editor() -> (Driver, NodeId, String) {
+    let initial: String = (0..400).map(|i| format!("line {i}\n")).collect();
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| scroll(editor(cx.signal(initial.clone())).multiline()));
+    d.update();
+    let id = node(&d, &initial);
+    d.ui.borrow_mut().take_damage();
+    (d, id, initial)
+}
+
+#[test]
+fn lines_brought_into_view_from_far_below_are_damaged() {
+    let (mut d, id, text) = long_editor();
+    // All but the first line and the last hundred: what shows now was screens away.
+    let far = text.find("line 300").unwrap();
+    let before = shown(&d);
+    d.ui.borrow_mut().edit_replace(id, 7..far, "");
+    d.update();
+    check_damage(before, &d, "lines 300 on after line 0");
+}
+
+#[test]
+fn a_text_changed_while_moved_and_put_back_is_damaged_where_it_shows() {
+    let (mut d, id, text) = long_editor();
+    // Changed while its far lines show, then back at its start.
+    let before = shown(&d);
+    d.pointer_move(100.0, 100.0);
+    assert!(d.scroll(5000.0));
+    d.ui.borrow_mut().edit_replace(id, text.len()..text.len(), "end");
+    d.ui.borrow_mut().edit_replace(id, 0..0, "x\n");
+    assert!(d.scroll(-5000.0));
+    d.update();
+    check_damage(before, &d, "every line moved down");
+}
+
+/// The cost of a typed key hardly grows with the text: what isn't near the change or the view
+/// isn't gone to.
+#[test]
+fn a_key_typed_into_a_long_text_looks_only_at_what_shows() {
+    let initial = "a line\n".repeat(20_000);
+    let mut value = None;
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let v = cx.signal(initial.clone());
+        value = Some(v);
+        scroll(editor(v).multiline())
+    });
+    d.update();
+    let id = node(&d, &initial);
+    d.ui.borrow_mut().set_focus(Some(id));
+    d.ui.borrow_mut().set_selection(id, 0..0);
+    d.update();
+    d.paint();
+    let shaped = d.ui.borrow().text.shaped;
+    typed(&mut d, "x");
+    let p = d.paint();
+    assert_eq!(d.ui.borrow().text.shaped - shaped, 1);
+    assert!(p.instances < 40, "the line typed into, not the others: {p:?}");
+    // A line more moves those below, of which only those in view are damaged.
+    d.key(&KeyEvent::key(Key::Enter));
+    d.update();
+    assert!(d.ui.borrow_mut().take_damage().rects().len() < 100);
+    assert_eq!(value.unwrap().get_untracked(), format!("x\n{initial}"));
+}
+
 /// The CPU cost of a typed key in a Markdown draft: the key, the layout pass and the frame's paint
 /// list, at the draft's end and at its start (where every glyph after it moves).
 ///
@@ -2395,6 +2550,36 @@ fn typing_cost() {
             times.sort();
             let ms = |d: Duration| d.as_secs_f64() * 1000.0;
             eprintln!("typing into {kb} KB at its {place}: median {:.3} ms, p90 {:.3} ms, max {:.3} ms", ms(times[times.len() / 2]), ms(times[times.len() * 9 / 10]), ms(times[times.len() - 1]));
+        }
+    }
+}
+
+/// The same in a plain text of many lines, as a text editor's.
+///
+///   taskset -c 9 cargo test --release --lib long_text_cost -- --ignored --nocapture
+#[test]
+#[ignore]
+fn long_text_cost() {
+    for lines in [1_000usize, 5_000, 20_000, 100_000] {
+        let initial = "    let ink = r.union(&shift(p.ink, p.y));\n".repeat(lines);
+        let mut d = Driver::new(1.25, (1200, 900), Theme::default(), |cx| scroll(editor(cx.signal(initial.clone())).multiline()));
+        d.update();
+        d.paint();
+        let id = node(&d, &initial);
+        d.ui.borrow_mut().set_focus(Some(id));
+        d.ui.borrow_mut().set_selection(id, 200..200);
+        for (what, key) in [("a character", KeyEvent::typed("x")), ("Enter", KeyEvent::key(Key::Enter))] {
+            let mut times: Vec<Duration> = (0..60)
+                .map(|_| {
+                    let t = Instant::now();
+                    d.key(&key);
+                    d.update();
+                    d.paint();
+                    t.elapsed()
+                })
+                .collect();
+            times.sort();
+            eprintln!("{lines} lines, {what}: median {:.3} ms, max {:.3} ms", times[30].as_secs_f64() * 1000.0, times[59].as_secs_f64() * 1000.0);
         }
     }
 }

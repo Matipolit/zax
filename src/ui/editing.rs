@@ -449,33 +449,32 @@ impl Ui {
     /// Replaces `range` of its text with `insert` and selects `selection` (on the new text):
     /// shaped at once, its value told, its caret shown.
     fn replace(&mut self, id: NodeId, range: Range<usize>, insert: &str, selection: Sel) {
-        let text = match &self.node(id).kind {
-            Kind::Text(t) => {
-                let mut s = String::with_capacity(t.text.len() + insert.len());
-                s.push_str(&t.text[..range.start]);
-                s.push_str(insert);
-                s.push_str(&t.text[range.end..]);
-                s
-            }
+        // Changed where it is: copying it, or looking for what changed, would go through all of it.
+        let wrap = self.block_of(id).and_then(|b| b.broken_at);
+        let mut text = match &mut self.node_mut(id).kind {
+            Kind::Text(t) => std::mem::take(&mut t.text),
             _ => return,
         };
+        text.replace_range(range.clone(), insert);
         let spans = self.spans_for(id, &text, selection.focus.at);
-        self.change_text(id, text, spans, Some(selection.focus.at));
+        if let Kind::Text(t) = &mut self.node_mut(id).kind {
+            t.text = text;
+        }
+        self.text_replaced(id, Some((range, insert.len())), spans);
+        self.reshape_edited(id, wrap, Some(selection.focus.at));
         if !selection.is_collapsed()
             && let Some(b) = self.block_of(id)
         {
-            let len = b.paras.last().map_or(0, |p| p.range.end);
-            let anchor = caret::snap(b, Pos { at: selection.anchor.at.min(len), ..selection.anchor });
+            let anchor = caret::snap(b, Pos { at: selection.anchor.at.min(b.text_len()), ..selection.anchor });
             let e = self.edit_state_mut(id).unwrap();
             e.selection.anchor = anchor;
         }
-        let value = self.edit_state(id).and_then(|e| e.value);
-        let now = match &self.node(id).kind {
-            Kind::Text(t) => t.text.clone(),
-            _ => return,
-        };
-        if let Some(v) = value {
-            v.set(now);
+        if let Kind::Text(t) = &self.node(id).kind
+            && let Some(v) = t.edit.as_deref().and_then(|e| e.value)
+            && v.with_untracked(|v| *v != t.text)
+        {
+            // Into the string it has: a new one as long would cost its pages.
+            v.update(|v| v.clone_from(&t.text));
         }
         self.edit_activity(id);
     }
@@ -648,6 +647,12 @@ impl Ui {
             _ => return,
         };
         self.replace_text(id, text, spans);
+        self.reshape_edited(id, wrap, caret);
+    }
+
+    /// Its text was replaced: shaped now, broken at `wrap` as before, its selection kept within
+    /// it, or put at `caret`.
+    fn reshape_edited(&mut self, id: NodeId, wrap: Option<f32>, caret: Option<usize>) {
         self.shape_now(id, wrap);
         let Some(b) = self.block_of(id) else { return };
         let len = match &self.node(id).kind {
@@ -931,7 +936,7 @@ impl Ui {
     /// Its glyph quads as made (relative to its text's origin), for tests and tools.
     pub fn text_glyphs(&self, id: NodeId) -> Vec<Instance> {
         match &self.node(id).kind {
-            Kind::Text(t) => t.block.as_ref().map_or(Vec::new(), |b| b.paras.iter().flat_map(|p| p.glyphs.iter().map(|g| g.offset(0, p.y as i32))).collect()),
+            Kind::Text(t) => t.block.as_ref().map_or(Vec::new(), |b| b.paras.iter().enumerate().flat_map(|(i, p)| p.glyphs.iter().map(move |g| g.offset(0, b.y(i) as i32))).collect()),
             _ => Vec::new(),
         }
     }

@@ -312,3 +312,31 @@ fonts: loaded on a thread at `run`'s start (first frame 76.7 → 61.1 ms, median
   fallback fonts for symbols and emoji found on a thread once the window shows (a streaming
   reply's first word waited 94 ms on `FcFontSort`, now 2.6 ms at worst)
 `ZAX_STATS`: how long each step of starting took (window, GPU, views, first frame)
+
+## 25. A long text is changed in place (2026-12-22)
+workload: one key in a plain multi-line editor of source lines, in a scroll area (key, layout pass,
+  paint list); `taskset -c 9 cargo test --release --lib long_text_cost -- --ignored --nocapture`
+  is the same kind of thing kept in the tests
+found: a key's cost grew with the text: 1.3 ms at 5,000 lines, 7.2 at 20,000, 60 at 100,000. At
+  100,000: `reshape` 36 ms (every `Para` moved into a new Vec twice, a `Wanted` and a `Ghost` made
+  for each), damage 8.8 ms (two hash tables of every paragraph), sizes, line breaks and quads
+  2.5-4 ms each (a visit to every `Para`). Copying the text itself was about 1% of it
+change: `TextBlock` keeps its paragraphs boxed and splices in those that changed; starts, tops,
+  sizes per width and inks are flat arrays beside them; an edit says where it is, any other new
+  text is compared by bytes, and spans as a list, before any paragraph is looked at; ghosts are
+  made, and damage and painting look, only within the band that shows
+result (P-core p50, two runs each, interleaved, before → after):
+  | lines | a character | Enter | scroll 3 px |
+  |---|---|---|---|
+  | 1,000 | 0.24 → 0.05 | 0.37 → 0.04 | 0.03 → 0.02 |
+  | 5,000 | 1.27 → 0.09 | 2.15 → 0.10 | 0.06 → 0.02 |
+  | 20,000 | 7.25 → 0.25 | 11.4 → 0.27 | 0.18 → 0.02 |
+  | 100,000 | 60.5 → 1.26 | 66.4 → 1.59 | 1.82 → 0.02 |
+  styled drafts (`typing_cost`, E-core p50): 20 KB 0.27 → 0.16 ms at the end, 0.34 → 0.22 at the
+  start; 2 KB 0.095 → 0.079, 0.157 → 0.138. The chat scene (`heavy --bench`): unchanged
+checked: `a_text_changed_in_place_is_as_one_shaped_anew` (random edits and spans against a shape
+  from nothing), `whatever_an_edit_of_a_long_text_changes_on_screen_is_damaged` (every quad that
+  changed is in the damage); the damage tests pass on the code before as well
+left: opening shapes and rasterizes every line (100,000: 1.7 s, 880 MB), and a new width breaks
+  them all; both need lines laid out only near the view. A styling hook still gets the whole text
+  on each key

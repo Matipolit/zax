@@ -329,9 +329,10 @@ fn main() {
   losing the keyboard drops it. `cx.window_active()` says whether the window has the keyboard:
   the caret blinks only then.
 - **Text is its paragraphs** (`src/text.rs`): each shaped, broken, rasterized, painted (only those
-  in the damage) and damaged on its own. A new text keeps the paragraphs before and after what
-  changed, so a key typed into a 20 KB draft shapes one paragraph: 0.24 ms on an E-core, 0.08 ms
-  in 2 KB.
+  in the damage) and damaged on its own. A change is made in place: the paragraphs before and
+  after it stay where they are in memory, what says where each one is on the screen and in the
+  text is in flat arrays, and only the paragraphs that changed or show are gone to. A key typed
+  into 20,000 lines costs 0.25 ms, into 100,000 lines 1.3 ms (P-core).
 - **Selecting and editing** (`src/ui/editing.rs`, `src/ui/caret.rs`): an edit state on a text
   node, moving through its paragraphs' Parley layouts and stepping over the line break between
   two. `text(…).selectable()` and `rich(…).selectable()`: drag, double click
