@@ -292,7 +292,7 @@ impl View for CodeBlock {
         let body: AnyView = if self.wrap {
             AnyView::new(column((tinted,)).padding(pad))
         } else {
-            AnyView::new(scroll(column((tinted,)).padding(pad)).horizontal())
+            AnyView::new(scroll(column((tinted,)).padding(pad).grow(1.0)).horizontal())
         };
         if self.bare {
             return body.build(cx);

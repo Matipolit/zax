@@ -106,7 +106,7 @@ fn main() {
     The caret blinks at Plasma's rate and rests, lit, after 10 s without typing.
     A right press on a field opens its editing menu (Undo, Redo, Cut, Copy, Paste, Select all).
   - `code_editor(value)` (`.control()`, `.wrap()`, `.lines()`, `.indent()`, `.caret()`,
-    `.tab_stops()`, `.numbers()`): an editor of code that scrolls both ways or wraps, its lines
+    `.tab_stops()`, `.numbers()`, `.tints()`): an editor of code that scrolls both ways or wraps, its lines
     numbered (`src/ui/numbers.rs`: drawn for the lines in view alone). `.lines()` takes a
     `LineStyler`, given a line and the state the one before ended in: a key colours its line, and
     those below only while that state is another. Tab and Shift+Tab indent, Enter keeps the

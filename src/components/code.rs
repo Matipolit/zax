@@ -13,7 +13,7 @@ use crate::keys::{Key, KeyEvent, Mods};
 use crate::reactive::{Scope, Signal};
 use crate::text::{LineStyler, TextStyle};
 use crate::theme::{TypeSize, space};
-use crate::ui::{Axes, BoxStyle, NodeId};
+use crate::ui::{Axes, BoxStyle, LineTint, NodeId};
 use crate::view::{Cx, IntoProp, Prop, View};
 use crate::widgets::Editor;
 
@@ -27,12 +27,13 @@ pub struct CodeEditor {
     size: Option<TypeSize>,
     tab: u8,
     numbers: bool,
+    tints: Prop<Vec<LineTint>>,
 }
 
 /// Edits `value` (two-way) as code: it fills what it is given (`.grow(1.0)`), scrolls, and numbers
 /// its lines. Setting `value` starts its undo history again; a change through its control doesn't.
 pub fn code_editor(value: Signal<String>) -> CodeEditor {
-    CodeEditor { value, control: FieldControl::new(), wrap: Prop::Const(false), lines: Prop::Const(None), indent: Prop::Const("    ".into()), caret: None, size: None, tab: 4, numbers: true }
+    CodeEditor { value, control: FieldControl::new(), wrap: Prop::Const(false), lines: Prop::Const(None), indent: Prop::Const("    ".into()), caret: None, size: None, tab: 4, numbers: true, tints: Prop::Const(Vec::new()) }
 }
 
 impl CodeEditor {
@@ -74,6 +75,12 @@ impl CodeEditor {
     /// How many characters apart its tab stops are (four unless told).
     pub fn tab_stops(mut self, every: u8) -> CodeEditor {
         self.tab = every.max(1);
+        self
+    }
+
+    /// Runs of its lines tinted behind the text, across its width (the lines a change put in).
+    pub fn tints(mut self, tints: impl IntoProp<Vec<LineTint>>) -> CodeEditor {
+        self.tints = tints.into_prop();
         self
     }
 
@@ -122,6 +129,8 @@ impl View for CodeEditor {
         self.wrap.bind(move |on| ui.borrow_mut().set_scroll_axes(area, if on { Axes::VERTICAL } else { Axes::BOTH }));
         let ui = cx.ui.clone();
         self.lines.bind(move |styler| ui.borrow_mut().set_line_styler(text, styler));
+        let ui = cx.ui.clone();
+        self.tints.bind(move |tints| ui.borrow_mut().set_line_tints(text, tints));
         let (value, control, indent) = (self.value, self.control, self.indent);
         let keys = move |ev: &KeyEvent| {
             let Some(sel) = control.selection() else { return false };

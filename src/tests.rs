@@ -2578,6 +2578,42 @@ fn page_down_moves_the_caret_by_what_shows() {
     assert_eq!(c.selection().unwrap(), text.len()..text.len());
 }
 
+/// The bounds of what shows in `color`.
+fn tinted(d: &Driver, color: [f32; 4]) -> Vec<Rect> {
+    shown(d).into_iter().filter(|(q, _)| q.color == color).map(|(_, r)| r).collect()
+}
+
+#[test]
+fn a_code_editors_tints_follow_what_they_are_given() {
+    const TINT: [f32; 4] = [0.25, 0.5, 0.125, 1.0];
+    let line = |first| crate::LineTint { first, count: 1, color: TINT };
+    let mut tints = None;
+    let mut d = Driver::new(1.0, (500, 400), Theme::default(), |cx| {
+        let s = cx.signal(vec![line(1)]);
+        tints = Some(s);
+        column((crate::code_editor(cx.signal("a\nb\nc".to_owned())).tints(s).grow(1.0),))
+    });
+    let tints = tints.unwrap();
+    d.ui.borrow_mut().take_damage();
+    let n = numbers(&d);
+    assert_eq!(tinted(&d, TINT).iter().map(|r| r.y0).collect::<Vec<_>>(), [n[1].0], "level with line 2");
+    for (given, at) in [(vec![line(2)], vec![n[2].0]), (Vec::new(), Vec::new())] {
+        let before = shown(&d);
+        tints.set(given);
+        d.update();
+        assert_eq!(tinted(&d, TINT).iter().map(|r| r.y0).collect::<Vec<_>>(), at);
+        check_damage(before, &d, "tints changed");
+    }
+}
+
+#[test]
+fn a_code_blocks_tint_goes_across_its_box() {
+    const TINT: [f32; 4] = [0.25, 0.5, 0.125, 1.0];
+    let d = Driver::new(1.0, (500, 400), Theme::default(), |_| column((crate::code_block("a\nb").bare().tints(vec![crate::LineTint { first: 0, count: 1, color: TINT }]),)));
+    let r = tinted(&d, TINT)[0];
+    assert_eq!((r.x0, r.x1), (0, 500));
+}
+
 #[test]
 fn tab_and_enter_indent_and_are_undone_in_a_step() {
     let (mut d, v, c, _) = code_driver("a\nb", false);
