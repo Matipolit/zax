@@ -57,6 +57,7 @@ mod keys;
 mod mail;
 mod xkb;
 pub mod motion;
+mod platform;
 pub mod reactive;
 mod render;
 mod scroll;

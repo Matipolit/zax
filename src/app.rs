@@ -13,7 +13,7 @@
 //! nothing of the damage.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -23,10 +23,10 @@ use crate::geom::Rect;
 use crate::reactive::{self, Scope};
 use crate::render::{Batch, FrameDraw, Gpu, Instance, Target};
 use crate::keys::{Key, KeyEvent, KeyHandler, Mods};
+use crate::platform::{Input, LayerPlacement, LayerSurface, PopupEvent, PopupSurface, SurfaceId, Window};
 use crate::ui::{CursorShape, MouseButton, NodeId, Ui, Wheel};
 use crate::theme::Theme;
 use crate::view::{Cx, View};
-use crate::wayland::{Input, LayerPlacement, LayerSurface, PopupEvent, PopupSurface, Window};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -627,19 +627,22 @@ impl Painted {
         Ok(())
     }
 
+    /// All of it, physical pixels.
+    fn whole(&self) -> Rect {
+        let (w, h) = self.target.size();
+        Rect::new(0, 0, w as i32, h as i32)
+    }
+
     /// Draws a frame whose damage is `damage` (plus what the image acquired lacks), with the
     /// primitives `batches` gives for a region, and presents it with that damage.
     fn frame(&mut self, gpu: &Gpu, damage: &Region, force_full: bool, background: [f32; 4], batches: impl Fn(&Region) -> Vec<Batch>, textures: impl FnOnce() -> crate::images::TextureWork) -> Result<Drawn> {
         let image = loop {
             match self.target.acquire(gpu)? {
                 Some(i) => break i,
-                None => {
-                    let e = self.target.extent;
-                    self.resize(gpu, (e.width, e.height))?;
-                }
+                None => self.resize(gpu, self.target.size())?,
             }
         };
-        let whole = Rect::new(0, 0, self.target.extent.width as i32, self.target.extent.height as i32);
+        let whole = self.whole();
         let age = self.history.age(image as usize);
         let mut repaint = self.history.begin(image as usize, damage);
         if force_full {
@@ -652,8 +655,7 @@ impl Painted {
         let textures = textures();
         let presented = self.target.draw(gpu, &FrameDraw { image, full, batches: &batches, background, present_damage: Some(damage.rects()), textures: &textures })?;
         if !presented {
-            let e = self.target.extent;
-            self.resize(gpu, (e.width, e.height))?;
+            self.resize(gpu, self.target.size())?;
         }
         Ok(Drawn { image, age, full, painted, presented })
     }
@@ -674,19 +676,6 @@ struct PopupWin {
     ready: bool,
 }
 
-/// A present mode's name as Vulkan spells it (ash's `Debug`, without compiling ash's `Debug` for
-/// every Vulkan type).
-fn present_mode_name(mode: ash::vk::PresentModeKHR) -> &'static str {
-    use ash::vk::PresentModeKHR as M;
-    match mode {
-        M::MAILBOX => "MAILBOX",
-        M::FIFO => "FIFO",
-        M::FIFO_RELAXED => "FIFO_RELAXED",
-        M::IMMEDIATE => "IMMEDIATE",
-        _ => "another present mode",
-    }
-}
-
 /// Whether another thread sent something since the loop last looked.
 #[cfg(test)]
 pub(crate) fn woken() -> bool {
@@ -698,213 +687,329 @@ pub fn run<V: View>(options: Options, build: impl FnOnce(&mut Cx) -> V) -> Resul
     run_erased(options, Box::new(|cx: &mut Cx| build(cx).build(cx)))
 }
 
+/// When each step of starting was done, for `ZAX_STATS`.
+struct Started {
+    at: Instant,
+    connected: Duration,
+    gpu: Duration,
+    views: Duration,
+}
+
+/// What the loop does after a step.
+enum Next {
+    /// Sleeps until something comes, or this long if it says how long.
+    Sleep(Option<Duration>),
+    Quit,
+}
+
+/// An app running in its window: what the loop's steps share.
+struct App {
+    popups: HashMap<NodeId, PopupWin>,
+    layers: HashMap<NodeId, Layer>,
+    driver: Driver,
+    /// The window's own surface.
+    main: Painted,
+    gpu: Gpu,
+    win: Window,
+    /// The window's size, logical pixels, and its scale.
+    logical: (u32, u32),
+    scale: f32,
+    families: Vec<String>,
+    /// The popup the pointer is in (`None`: the window): positions come relative to its surface.
+    pointer_in: Option<NodeId>,
+    /// Whether the window has shown a frame: before, the compositor doesn't know where it is, and
+    /// places popups against nothing (KWin flips them for no reason).
+    window_shown: bool,
+    /// Whether the window is mapped (`WindowControl::hide` unmaps it); and a token to ask for the
+    /// focus with once a frame shows: from the launcher that started us, or a later `show`.
+    mapped: bool,
+    activate_with: Option<String>,
+    last_cursor: Option<CursorShape>,
+    clock: FrameClock,
+    /// Input that a person waits to see (a key, a click, a paste): its frame is drawn at once, even
+    /// with a frame callback pending; with mailbox presentation the compositor shows the newest
+    /// buffer at its next refresh, so the wait for the callback would only add up to a refresh.
+    /// ZAX_STATS=1 also says how long each such input took to reach the screen.
+    /// ZAX_PACED_INPUT=1 waits for the callback as everything else does, for comparing.
+    /// Under FIFO a present while a frame is queued can block: there, input waits too.
+    paced_input: bool,
+    /// Frames drawn for such input and not on the screen yet: when committed, and the input's time.
+    in_flight: Vec<(Instant, Instant)>,
+    waited_on: Option<Instant>,
+    /// ZAX_LINT=1: the design lint's findings, each once.
+    lint: bool,
+    linted: HashSet<String>,
+    debug_damage: bool,
+    /// For measuring what partial redraw saves: every frame drawn whole, its damage still told.
+    force_full: bool,
+    overlays: Vec<(Rect, Instant)>,
+    stats: Stats,
+    started: Started,
+}
+
 /// `run`, not generic: the event loop is compiled once, not in every app.
 fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Result<()> {
-    // When each step of starting was done, for `ZAX_STATS`.
-    let started = Instant::now();
-    let families = vec![options.theme.ui_font.clone(), options.theme.mono_font.clone()];
-    crate::text::preload_fonts(families.clone());
-    let mut win = Window::new(&options.title, &options.app_id)?;
-    let connected = started.elapsed();
-    let mut logical = choose_size(win.state.configured_size, options.size);
-    let mut scale = win.scale();
-    win.state.reconfigured = false;
-    win.state.rescaled = false;
+    let mut app = App::open(options, build)?;
+    while let Next::Sleep(timeout) = app.step()? {
+        app.win.wait(timeout)?;
+    }
+    app.close();
+    Ok(())
+}
 
-    let (mut gpu, target) = unsafe { Gpu::new(win.display_ptr(), win.surface_ptr())? };
-    let mut main = Painted::new(&gpu, target, physical(logical, scale))?;
-    win.set_logical_size(logical.0, logical.1);
-    let extent = main.target.extent;
-    let gpu_ready = started.elapsed();
-    let mut driver = Driver::new_erased(scale, (extent.width, extent.height), options.theme, build);
-    let built = started.elapsed();
-    // The keyboard comes with the compositor's enter.
-    driver.keyboard_focus(false);
-    let mut layers: HashMap<NodeId, Layer> = HashMap::new();
-    let mut popups: HashMap<NodeId, PopupWin> = HashMap::new();
-    // The popup the pointer is in (`None`: the window): positions come relative to its surface.
-    let mut pointer_in: Option<NodeId> = None;
-    // Whether the window has shown a frame: before, the compositor doesn't know where it is, and
-    // places popups against nothing (KWin flips them for no reason).
-    let mut window_shown = false;
-    // ZAX_LINT=1: the design lint's findings, each once.
-    let lint = std::env::var_os("ZAX_LINT").is_some();
-    let mut linted: std::collections::HashSet<String> = std::collections::HashSet::new();
+impl App {
+    fn open(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) -> Result<App> {
+        let started = Instant::now();
+        let families = vec![options.theme.ui_font.clone(), options.theme.mono_font.clone()];
+        crate::text::preload_fonts(families.clone());
+        let mut win = Window::new(&options.title, &options.app_id)?;
+        let connected = started.elapsed();
+        let logical = choose_size(win.state.configured_size, options.size);
+        let scale = win.scale();
+        win.state.reconfigured = false;
+        win.state.rescaled = false;
 
-    let debug_damage = std::env::var_os("ZAX_DEBUG_DAMAGE").is_some();
-    // For measuring what partial redraw saves: every frame drawn whole, its damage still told.
-    let force_full = std::env::var("ZAX_REDRAW").is_ok_and(|v| v == "full");
-    let mut overlays: Vec<(Rect, Instant)> = Vec::new();
-    let mut last_cursor: Option<CursorShape> = None;
-    let mut clock = FrameClock::default();
-    let mut stats = Stats { enabled: std::env::var_os("ZAX_STATS").is_some(), ..Stats::default() };
-    if stats.enabled {
-        eprintln!(
-            "zax: {} on {}, {} with {} images, incremental present {}, {}x{} at scale {}",
-            options.title,
-            gpu.device_name,
-            present_mode_name(main.target.present_mode),
-            main.target.image_count(),
-            gpu.incremental_present,
-            extent.width,
-            extent.height,
-            scale
-        );
+        let (gpu, target) = unsafe { Gpu::new(win.display_ptr(), win.surface_ptr())? };
+        let main = Painted::new(&gpu, target, physical(logical, scale))?;
+        win.set_logical_size(logical.0, logical.1);
+        let gpu_ready = started.elapsed();
+        let mut driver = Driver::new_erased(scale, main.target.size(), options.theme, build);
+        let built = started.elapsed();
+        // The keyboard comes with the compositor's enter.
+        driver.keyboard_focus(false);
+        let stats = Stats { enabled: std::env::var_os("ZAX_STATS").is_some(), ..Stats::default() };
+        if stats.enabled {
+            let (w, h) = main.target.size();
+            eprintln!(
+                "zax: {} on {}, {} with {} images, incremental present {}, {w}x{h} at scale {scale}",
+                options.title,
+                gpu.device_name,
+                main.target.present_mode_name(),
+                main.target.image_count(),
+                gpu.incremental_present,
+            );
+        }
+        Ok(App {
+            popups: HashMap::new(),
+            layers: HashMap::new(),
+            pointer_in: None,
+            window_shown: false,
+            mapped: true,
+            // The token is used once; it stays in the environment (other threads may be reading
+            // it, and a used token does nothing).
+            activate_with: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()),
+            last_cursor: None,
+            clock: FrameClock::default(),
+            paced_input: std::env::var_os("ZAX_PACED_INPUT").is_some() || !main.target.replaces_waiting(),
+            in_flight: Vec::new(),
+            waited_on: None,
+            lint: std::env::var_os("ZAX_LINT").is_some(),
+            linted: HashSet::new(),
+            debug_damage: std::env::var_os("ZAX_DEBUG_DAMAGE").is_some(),
+            force_full: std::env::var("ZAX_REDRAW").is_ok_and(|v| v == "full"),
+            overlays: Vec::new(),
+            stats,
+            started: Started { at: started, connected, gpu: gpu_ready, views: built },
+            driver,
+            main,
+            gpu,
+            win,
+            logical,
+            scale,
+            families,
+        })
     }
 
-    // Input that a person waits to see (a key, a click, a paste): its frame is drawn at once, even
-    // with a frame callback pending; with mailbox presentation the compositor shows the newest
-    // buffer at its next refresh, so the wait for the callback would only add up to a refresh.
-    // ZAX_STATS=1 also says how long each such input took to reach the screen.
-    // ZAX_PACED_INPUT=1 waits for the callback as everything else does, for comparing.
-    // Under FIFO a present while a frame is queued can block: there, input waits too.
-    let paced_input = std::env::var_os("ZAX_PACED_INPUT").is_some() || main.target.present_mode != ash::vk::PresentModeKHR::MAILBOX;
-    let mut in_flight: Vec<(Instant, Instant)> = Vec::new();
-    let mut waited_on: Option<Instant> = None;
-    // Whether the window is mapped (`WindowControl::hide` unmaps it); and a token to ask for the
-    // focus with once a frame shows: from the launcher that started us, or a later `show`.
-    let mut mapped = true;
-    // The token is used once; it stays in the environment (other threads may be reading it, and
-    // a used token does nothing).
-    let mut activate_with: Option<String> = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty());
-    loop {
+    /// One turn of the loop: what came since the last is handled, and a frame drawn if one is
+    /// due. It never waits, so whoever owns the loop may call it: `run_erased`, or a window
+    /// system that runs a loop of its own (Windows does while a window is moved or resized).
+    fn step(&mut self) -> Result<Next> {
+        let urgent = self.take_input();
+        self.exchange_clipboard();
+        self.take_popup_events();
+        // A close request: the app's handler decides (it may hide to a tray instead).
+        if std::mem::take(&mut self.win.state.close) && self.driver.close_requested() {
+            return Ok(Next::Quit);
+        }
+        // Entering, the pointer took the default shape.
+        if std::mem::take(&mut self.win.state.cursor_reset) {
+            self.last_cursor = Some(CursorShape::Default);
+        }
+        if let Some(shape) = cursor_change(&mut self.last_cursor, self.driver.cursor()) {
+            self.win.set_cursor(shape);
+        }
+        self.follow_configure()?;
+        self.take_presented();
+        let now = Instant::now();
+        let erase = self.run_timers(now);
+        self.driver.update();
+        if self.carry_out_requests()? {
+            return Ok(Next::Quit);
+        }
+        if self.lint {
+            for line in self.driver.design_lint() {
+                if self.linted.insert(line.clone()) {
+                    eprintln!("zax lint: {line}");
+                }
+            }
+        }
+        self.draw(urgent, now, &erase)?;
+        // Shown, with a frame on screen: the focus asked for.
+        if self.mapped
+            && self.window_shown
+            && let Some(token) = self.activate_with.take()
+        {
+            self.win.activate(&token);
+        }
+        Ok(Next::Sleep(self.timeout()))
+    }
+
+    /// Hands the window's input to the driver; returns whether a person waits to see its effect.
+    fn take_input(&mut self) -> bool {
         let mut urgent = false;
-        for input in std::mem::take(&mut win.state.input) {
+        for input in std::mem::take(&mut self.win.state.input) {
             if matches!(input, Input::Key { .. } | Input::Press(_) | Input::Release(_) | Input::Paste(_)) {
                 urgent = true;
-                // When it happened, by the compositor's clock (CLOCK_MONOTONIC milliseconds).
-                let at = event_instant(win.state.input_time);
-                waited_on = Some(waited_on.map_or(at, |w: Instant| w.min(at)));
+                let at = self.win.state.input_at();
+                self.waited_on = Some(self.waited_on.map_or(at, |w: Instant| w.min(at)));
             }
             match input {
                 Input::Enter { surface, x, y } => {
-                    pointer_in = popups.iter().find(|(_, p)| wayland_client::Proxy::id(&p.surface.surface) == surface).map(|(id, _)| *id);
-                    driver.pointer_surface(pointer_in);
-                    let o = pointer_in.map_or((0.0, 0.0), |p| driver.ui.borrow().popup_origin(p));
-                    driver.pointer_move(x + o.0, y + o.1);
+                    self.pointer_in = match surface {
+                        SurfaceId::Popup(id) if self.popups.contains_key(&id) => Some(id),
+                        _ => None,
+                    };
+                    self.driver.pointer_surface(self.pointer_in);
+                    let o = self.pointer_in.map_or((0.0, 0.0), |p| self.driver.ui.borrow().popup_origin(p));
+                    self.driver.pointer_move(x + o.0, y + o.1);
                 }
                 Input::Motion(x, y) => {
-                    let o = pointer_in.map_or((0.0, 0.0), |p| driver.ui.borrow().popup_origin(p));
-                    driver.pointer_move(x + o.0, y + o.1);
+                    let o = self.pointer_in.map_or((0.0, 0.0), |p| self.driver.ui.borrow().popup_origin(p));
+                    self.driver.pointer_move(x + o.0, y + o.1);
                 }
-                Input::Leave => driver.pointer_leave(),
+                Input::Leave => self.driver.pointer_leave(),
                 Input::Press(code) => {
                     // A middle press on a field pastes the primary selection there; elsewhere it
                     // goes to the views that take the middle button.
                     match MouseButton::from_code(code) {
-                        Some(MouseButton::Middle) if driver.middle_press() => {}
-                        Some(b) => driver.press_button(b),
+                        Some(MouseButton::Middle) if self.driver.middle_press() => {}
+                        Some(b) => self.driver.press_button(b),
                         None => {}
                     }
                 }
                 Input::Release(code) => {
                     if let Some(b) = MouseButton::from_code(code) {
-                        driver.release_button(b);
+                        self.driver.release_button(b);
                     }
                 }
-                Input::ScrollFinger { dx, dy, time } => driver.scroll_finger_xy(dx, dy, time),
-                Input::ScrollStop { time } => driver.scroll_stop(time, Instant::now()),
+                Input::ScrollFinger { dx, dy, time } => self.driver.scroll_finger_xy(dx, dy, time),
+                Input::ScrollStop { time } => self.driver.scroll_stop(time, Instant::now()),
                 Input::ScrollWheel { nx, ny } => {
-                    driver.wheel(nx, ny, Instant::now());
+                    self.driver.wheel(nx, ny, Instant::now());
                 }
                 Input::ScrollJump { dx, dy } => {
-                    driver.scroll_jump(dx, dy);
+                    self.driver.scroll_jump(dx, dy);
                 }
-                Input::HoldBegin => driver.hold(Instant::now()),
+                Input::HoldBegin => self.driver.hold(Instant::now()),
                 // Cancelled: the fingers went on to scroll, and the scroll's own lift ends it.
-                Input::HoldEnd { cancelled: false } => driver.hold_end(Instant::now()),
+                Input::HoldEnd { cancelled: false } => self.driver.hold_end(Instant::now()),
                 Input::HoldEnd { cancelled: true } => {}
                 Input::Key { code, event, repeats } => {
-                    driver.key_down(code, event, repeats, Instant::now());
+                    self.driver.key_down(code, event, repeats, Instant::now());
                 }
-                Input::KeyRelease(code) => driver.key_up(code),
-                Input::Modifiers(mods) => driver.modifiers(mods),
-                Input::KeyboardFocus(on) => driver.keyboard_focus(on),
-                Input::RepeatInfo { rate, delay } => driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
-                Input::Paste(text) => driver.paste(&text),
-                Input::PasteImage(mime, bytes) => driver.paste_image(&mime, bytes),
+                Input::KeyRelease(code) => self.driver.key_up(code),
+                Input::Modifiers(mods) => self.driver.modifiers(mods),
+                Input::KeyboardFocus(on) => self.driver.keyboard_focus(on),
+                Input::RepeatInfo { rate, delay } => self.driver.set_key_repeat(rate, Duration::from_millis(delay as u64)),
+                Input::Paste(text) => self.driver.paste(&text),
+                Input::PasteImage(mime, bytes) => self.driver.paste_image(&mime, bytes),
                 // A drag from another window: taken by the view under it that takes drops, over
                 // the window's own surface only.
                 Input::DragEnter { surface, x, y, kind } => {
-                    let kind = kind.filter(|_| surface == wayland_client::Proxy::id(&win.surface));
-                    let take = driver.drag_enter(x, y, kind);
-                    win.drag_accept(take);
+                    let kind = kind.filter(|_| surface == SurfaceId::Window);
+                    let take = self.driver.drag_enter(x, y, kind);
+                    self.win.drag_accept(take);
                 }
                 Input::DragMotion(x, y) => {
-                    let take = driver.drag_motion(x, y);
-                    win.drag_accept(take);
+                    let take = self.driver.drag_motion(x, y);
+                    self.win.drag_accept(take);
                 }
-                Input::DragLeave => driver.drag_leave(),
+                Input::DragLeave => self.driver.drag_leave(),
                 Input::Drop => {
-                    let take = driver.drag_drop();
-                    win.take_drop(take);
+                    let take = self.driver.drag_drop();
+                    self.win.take_drop(take);
                 }
-                Input::Dropped(d) => driver.dropped(d),
+                Input::Dropped(d) => self.driver.dropped(d),
             }
         }
-        if let Some(text) = driver.take_copy() {
-            win.set_clipboard(text);
+        urgent
+    }
+
+    /// What handlers copied goes to the clipboard, and what they paste is asked for.
+    fn exchange_clipboard(&mut self) {
+        if let Some(text) = self.driver.take_copy() {
+            self.win.set_clipboard(text);
         }
-        if driver.wants_paste() {
-            win.request_paste(driver.paste_takes_images());
+        if self.driver.wants_paste() {
+            self.win.request_paste(self.driver.paste_takes_images());
         }
-        if let Some(text) = driver.take_primary() {
-            win.set_primary(text);
+        if let Some(text) = self.driver.take_primary() {
+            self.win.set_primary(text);
         }
-        if driver.wants_primary_paste() {
-            win.request_primary_paste();
+        if self.driver.wants_primary_paste() {
+            self.win.request_primary_paste();
         }
-        for (id, event) in std::mem::take(&mut win.state.popup_events) {
+    }
+
+    /// What the window system said of popups.
+    fn take_popup_events(&mut self) {
+        for (id, event) in std::mem::take(&mut self.win.state.popup_events) {
             match event {
-                PopupEvent::Configure(x, y) => driver.ui.borrow_mut().popup_configured(id, x, y),
+                PopupEvent::Configure(x, y) => self.driver.ui.borrow_mut().popup_configured(id, x, y),
                 PopupEvent::Ready => {
-                    if let Some(p) = popups.get_mut(&id) {
+                    if let Some(p) = self.popups.get_mut(&id) {
                         p.ready = true;
                     }
                 }
                 PopupEvent::Done => {
                     // Unmapped by the compositor: nothing more is drawn into it until it goes.
-                    if let Some(p) = popups.get_mut(&id) {
+                    if let Some(p) = self.popups.get_mut(&id) {
                         p.ready = false;
                     }
-                    driver.popup_dismissed(id);
+                    self.driver.popup_dismissed(id);
                 }
             }
         }
-        // A close request: the app's handler decides (it may hide to a tray instead).
-        if std::mem::take(&mut win.state.close) && driver.close_requested() {
-            break;
-        }
-        // Entering, the pointer took the default shape.
-        if std::mem::take(&mut win.state.cursor_reset) {
-            last_cursor = Some(CursorShape::Default);
-        }
-        if let Some(shape) = cursor_change(&mut last_cursor, driver.cursor()) {
-            win.set_cursor(shape);
-        }
-        if win.state.reconfigured || win.state.rescaled {
-            win.state.reconfigured = false;
-            win.state.rescaled = false;
-            driver.window_modes(win.state.fullscreen, win.state.maximized);
-            let new_logical = choose_size(win.state.configured_size, logical);
-            let new_scale = win.scale();
-            if new_logical != logical || new_scale != scale {
-                if stats.enabled {
-                    eprintln!("zax: now {}x{} at scale {} (was {}x{} at {})", new_logical.0, new_logical.1, new_scale, logical.0, logical.1, scale);
-                }
-                logical = new_logical;
-                scale = new_scale;
-                main.resize(&gpu, physical(logical, scale))?;
-                win.set_logical_size(logical.0, logical.1);
-                let e = main.target.extent;
-                driver.resize(scale, (e.width, e.height));
-            }
-        }
+    }
 
-        for (committed, shown, refresh) in std::mem::take(&mut win.state.presented) {
-            if let Some(k) = in_flight.iter().position(|(c, _)| *c == committed) {
-                let (_, input) = in_flight.swap_remove(k);
-                if stats.enabled {
+    /// The window's size, scale and state, if they changed.
+    fn follow_configure(&mut self) -> Result<()> {
+        if self.win.state.reconfigured || self.win.state.rescaled {
+            self.win.state.reconfigured = false;
+            self.win.state.rescaled = false;
+            self.driver.window_modes(self.win.state.fullscreen, self.win.state.maximized);
+            let new_logical = choose_size(self.win.state.configured_size, self.logical);
+            let new_scale = self.win.scale();
+            if new_logical != self.logical || new_scale != self.scale {
+                if self.stats.enabled {
+                    eprintln!("zax: now {}x{} at scale {} (was {}x{} at {})", new_logical.0, new_logical.1, new_scale, self.logical.0, self.logical.1, self.scale);
+                }
+                self.logical = new_logical;
+                self.scale = new_scale;
+                self.main.resize(&self.gpu, physical(self.logical, self.scale))?;
+                self.win.set_logical_size(self.logical.0, self.logical.1);
+                self.driver.resize(self.scale, self.main.target.size());
+            }
+        }
+        Ok(())
+    }
+
+    /// Frames that reached the screen.
+    fn take_presented(&mut self) {
+        for (committed, shown, refresh) in std::mem::take(&mut self.win.state.presented) {
+            if let Some(k) = self.in_flight.iter().position(|(c, _)| *c == committed) {
+                let (_, input) = self.in_flight.swap_remove(k);
+                if self.stats.enabled {
                     eprintln!(
                         "zax: input to screen {:.1} ms (input to commit {:.1} ms)",
                         shown.saturating_duration_since(input).as_secs_f64() * 1000.0,
@@ -912,16 +1017,19 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                     );
                 }
             }
-            clock.presented(committed, shown, refresh);
+            self.clock.presented(committed, shown, refresh);
         }
-        let now = Instant::now();
+    }
+
+    /// Due timers and animations, unless a frame is pending. Returns where tints are to be erased.
+    fn run_timers(&mut self, now: Instant) -> Region {
         let mut erase = Region::new();
-        if !win.state.frame_pending {
-            driver.run_timers(now);
+        if !self.win.state.frame_pending {
+            self.driver.run_timers(now);
             // Animations step once per frame callback, to where they will be when this frame is
             // on the screen.
-            driver.animate(clock.predict(now));
-            overlays.retain(|&(r, until)| {
+            self.driver.animate(self.clock.predict(now));
+            self.overlays.retain(|&(r, until)| {
                 if until <= now {
                     erase.add(r);
                     false
@@ -930,72 +1038,98 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
                 }
             });
         }
+        erase
+    }
 
-        driver.update();
-        // What handlers asked of the window, in this turn (a timer's, a click's, another
-        // thread's): done before drawing, and before the loop sleeps.
+    /// What handlers asked of the window, in this turn (a timer's, a click's, another thread's):
+    /// done before drawing, and before the loop sleeps. Returns whether to quit.
+    fn carry_out_requests(&mut self) -> Result<bool> {
         let mut quit = false;
-        for request in driver.take_window_requests() {
+        for request in self.driver.take_window_requests() {
             match request {
                 crate::ui::WindowRequest::Quit => quit = true,
-                crate::ui::WindowRequest::Hide if mapped => {
+                crate::ui::WindowRequest::Hide if self.mapped => {
                     // Its popups go first: they belong to what is unmapped.
-                    for id in driver.ui.borrow().popups() {
-                        driver.ui.borrow_mut().popup_dismissed(id);
+                    for id in self.driver.ui.borrow().popups() {
+                        self.driver.ui.borrow_mut().popup_dismissed(id);
                     }
-                    win.unmap();
-                    mapped = false;
-                    window_shown = false;
+                    self.win.unmap();
+                    self.mapped = false;
+                    self.window_shown = false;
                 }
                 crate::ui::WindowRequest::Hide => {}
-                crate::ui::WindowRequest::Title(title) => win.set_title(&title),
-                crate::ui::WindowRequest::Fullscreen(on) => win.set_fullscreen(on),
-                crate::ui::WindowRequest::Maximized(on) => win.set_maximized(on),
+                crate::ui::WindowRequest::Title(title) => self.win.set_title(&title),
+                crate::ui::WindowRequest::Fullscreen(on) => self.win.set_fullscreen(on),
+                crate::ui::WindowRequest::Maximized(on) => self.win.set_maximized(on),
                 crate::ui::WindowRequest::Screenshot(path) => {
-                    let result = screenshot(&mut gpu, &mut driver.ui.borrow_mut(), &path);
-                    driver.screenshot_taken(result);
+                    let result = screenshot(&mut self.gpu, &mut self.driver.ui.borrow_mut(), &path);
+                    self.driver.screenshot_taken(result);
                 }
                 crate::ui::WindowRequest::Show(token) => {
-                    if !mapped {
-                        win.remap()?;
-                        mapped = true;
+                    if !self.mapped {
+                        self.win.remap()?;
+                        self.mapped = true;
                         // What the images hold was the compositor's while unmapped: all of it
                         // is drawn again.
-                        main.history.reset(main.target.image_count());
-                        driver.ui.borrow_mut().damage_all();
+                        self.main.history.reset(self.main.target.image_count());
+                        self.driver.ui.borrow_mut().damage_all();
                     }
                     if token.is_some() {
-                        activate_with = token;
+                        self.activate_with = token;
                     }
                 }
             }
         }
-        if quit {
-            break;
+        Ok(quit)
+    }
+
+    /// Draws a frame if something changed and one may be drawn now.
+    fn draw(&mut self, urgent: bool, now: Instant, erase: &Region) -> Result<()> {
+        let ui = self.driver.ui.clone();
+        let ui = &mut *ui.borrow_mut();
+        let (ids, popup_ids) = self.follow_tree(ui);
+        let popup_work = popup_ids.iter().any(|id| self.popups.get(id).is_some_and(|p| p.ready) && ui.layer_pending(*id));
+        let layer_work = ids.iter().any(|&id| self.layers.contains_key(&id) && ui.layer_pending(id));
+        let work = ui.has_damage() || !erase.is_empty() || layer_work || popup_work;
+        let draw = self.mapped && (!self.win.state.frame_pending || (urgent && !self.paced_input)) && work;
+        if urgent && !draw && !self.win.state.frame_pending {
+            // The input changed nothing on screen: nothing to time.
+            self.waited_on = None;
         }
-        if lint {
-            for line in driver.design_lint() {
-                if linted.insert(line.clone()) {
-                    eprintln!("zax lint: {line}");
-                }
-            }
+        if !draw {
+            return Ok(());
         }
-        let mut ui = driver.ui.borrow_mut();
+        self.gpu.upload_atlas(&mut ui.text.atlas)?;
+        // The frame callback and the presentation feedback ride on the window's commit.
+        self.win.request_frame();
+        let committed = Instant::now();
+        self.win.request_presentation(committed);
+        if let Some(input) = self.waited_on.take() {
+            self.in_flight.push((committed, input));
+            self.in_flight.retain(|(c, _)| committed.duration_since(*c) < Duration::from_secs(2));
+        }
+        self.draw_layers(ui, &ids)?;
+        self.draw_popups(ui, &popup_ids)?;
+        self.draw_window(ui, now, erase)
+    }
+
+    /// Surfaces for the tree's layers and popups, as it has them now. Returns both, bottom up.
+    fn follow_tree(&mut self, ui: &mut Ui) -> (Vec<NodeId>, Vec<NodeId>) {
         // Layer surfaces follow the tree.
         for id in ui.take_removed_layers() {
-            if let Some(mut layer) = layers.remove(&id) {
+            if let Some(mut layer) = self.layers.remove(&id) {
                 if let Some(p) = layer.painted.as_mut() {
-                    p.target.destroy(&gpu);
+                    p.target.destroy(&self.gpu);
                 }
                 layer.surface.destroy();
             }
-            if let Some(mut popup) = popups.remove(&id) {
+            if let Some(mut popup) = self.popups.remove(&id) {
                 if let Some(p) = popup.painted.as_mut() {
-                    p.target.destroy(&gpu);
+                    p.target.destroy(&self.gpu);
                 }
                 popup.surface.destroy();
-                if pointer_in == Some(id) {
-                    pointer_in = None;
+                if self.pointer_in == Some(id) {
+                    self.pointer_in = None;
                 }
             }
         }
@@ -1003,217 +1137,203 @@ fn run_erased(options: Options, build: Box<dyn FnOnce(&mut Cx) -> NodeId + '_>) 
         let popup_ids = ui.popups();
         for &id in &popup_ids {
             let Some(info) = ui.popup_info(id) else { continue };
-            match popups.get_mut(&id) {
-                None if !window_shown => {}
+            match self.popups.get_mut(&id) {
+                None if !self.window_shown => {}
                 None => {
-                    if let Some(surface) = win.new_popup(&info) {
-                        popups.insert(id, PopupWin { surface, painted: None, buffer: (0, 0), ready: false });
+                    if let Some(surface) = self.win.new_popup(&info) {
+                        self.popups.insert(id, PopupWin { surface, painted: None, buffer: (0, 0), ready: false });
                     }
                 }
-                Some(p) if p.ready && p.surface.info != info => win.reposition_popup(&mut p.surface, &info),
+                Some(p) if p.ready && p.surface.info != info => self.win.reposition_popup(&mut p.surface, &info),
                 Some(_) => {}
             }
         }
-        let popup_work = popup_ids.iter().any(|id| popups.get(id).is_some_and(|p| p.ready) && ui.layer_pending(*id));
         let ids = ui.layers();
         for &id in &ids {
-            if !layers.contains_key(&id)
-                && let Some(surface) = win.new_layer()
+            if !self.layers.contains_key(&id)
+                && let Some(surface) = self.win.new_layer()
             {
-                layers.insert(id, Layer { surface, painted: None, buffer: (0, 0) });
+                self.layers.insert(id, Layer { surface, painted: None, buffer: (0, 0) });
             }
         }
-        let layer_work = ids.iter().any(|&id| layers.contains_key(&id) && ui.layer_pending(id));
-        let work = ui.has_damage() || !erase.is_empty() || layer_work || popup_work;
-        let draw = mapped && (!win.state.frame_pending || (urgent && !paced_input)) && work;
-        if urgent && !draw && !win.state.frame_pending {
-            // The input changed nothing on screen: nothing to time.
-            waited_on = None;
-        }
-        if draw {
-            gpu.upload_atlas(&mut ui.text.atlas)?;
-            // The frame callback and the presentation feedback ride on the window's commit.
-            win.request_frame();
-            let committed = Instant::now();
-            win.request_presentation(committed);
-            if let Some(input) = waited_on.take() {
-                in_flight.push((committed, input));
-                in_flight.retain(|(c, _)| committed.duration_since(*c) < Duration::from_secs(2));
-            }
+        (ids, popup_ids)
+    }
 
-            // Layers first, bottom up: each is placed, then drawn if its content changed.
-            let mut below = win.surface.clone();
-            for &id in &ids {
-                let (Some(layer), Some(info)) = (layers.get_mut(&id), ui.layer_info(id)) else { continue };
-                ui.take_layer_changed(id);
-                let placement = LayerPlacement { position: info.position, size: info.size, source: info.source, alpha: info.alpha };
-                let own_changed = layer.surface.apply(placement, &below);
-                below = layer.surface.surface.clone();
-                if layer.buffer != info.buffer {
-                    match layer.painted.as_mut() {
-                        Some(p) => p.resize(&gpu, info.buffer)?,
-                        None => layer.painted = Some(Painted::new(&gpu, unsafe { gpu.layer_target(layer.surface.ptr())? }, info.buffer)?),
-                    }
-                    layer.buffer = info.buffer;
-                    ui.damage_layer_all(id);
+    /// Layers, bottom up: each is placed, then drawn if its content changed.
+    fn draw_layers(&mut self, ui: &mut Ui, ids: &[NodeId]) -> Result<()> {
+        let mut below = self.win.surface.clone();
+        for &id in ids {
+            let (Some(layer), Some(info)) = (self.layers.get_mut(&id), ui.layer_info(id)) else { continue };
+            ui.take_layer_changed(id);
+            let placement = LayerPlacement { position: info.position, size: info.size, source: info.source, alpha: info.alpha };
+            let own_changed = layer.surface.apply(placement, &below);
+            below = layer.surface.surface.clone();
+            if layer.buffer != info.buffer {
+                match layer.painted.as_mut() {
+                    Some(p) => p.resize(&self.gpu, info.buffer)?,
+                    None => layer.painted = Some(Painted::new(&self.gpu, unsafe { self.gpu.layer_target(layer.surface.ptr())? }, info.buffer)?),
                 }
-                // Hidden, it keeps its damage for when it shows again.
-                let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
-                let painted = layer.painted.as_mut().unwrap();
-                if !damage.is_empty() {
-                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r), || ui.images.borrow_mut().take_work())?;
-                    if !drawn.presented {
-                        ui.damage_layer_all(id);
-                    }
-                    if stats.enabled {
-                        eprintln!("zax: layer {id:?} image {} age {}: {} {} px, at {:?}", drawn.image, drawn.age, if drawn.full { "drew whole," } else { "redrew" }, drawn.painted.area(), info.position);
-                    }
-                } else if own_changed {
-                    layer.surface.commit();
-                }
+                layer.buffer = info.buffer;
+                ui.damage_layer_all(id);
             }
-
-            // Popups, once configured: each drawn into its own surface, which isn't synced to the
-            // window's.
-            for &id in &popup_ids {
-                let (Some(p), Some(info)) = (popups.get_mut(&id), ui.layer_info(id)) else { continue };
-                if !p.ready {
-                    continue;
-                }
-                ui.take_layer_changed(id);
-                let alpha_changed = p.surface.set_alpha(info.alpha);
-                if p.buffer != info.buffer {
-                    match p.painted.as_mut() {
-                        Some(painted) => painted.resize(&gpu, info.buffer)?,
-                        None => p.painted = Some(Painted::new(&gpu, unsafe { gpu.layer_target(p.surface.ptr())? }, info.buffer)?),
-                    }
-                    p.buffer = info.buffer;
-                    ui.damage_layer_all(id);
-                }
-                let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
-                let painted = p.painted.as_mut().unwrap();
-                if !damage.is_empty() {
-                    let drawn = painted.frame(&gpu, &damage, force_full, [0.0; 4], |r| ui.batches_for(Some(id), r), || ui.images.borrow_mut().take_work())?;
-                    if !drawn.presented {
-                        ui.damage_layer_all(id);
-                    }
-                } else if alpha_changed {
-                    p.surface.commit();
-                }
-            }
-
-            // The window: drawn if damaged, else committed as it is, which shows the layers' moves.
-            if ui.has_damage() || !erase.is_empty() {
-                let app_damage = ui.take_damage();
-                let mut damage = app_damage.clone();
-                damage.add_region(&erase);
-                if debug_damage {
-                    overlays.extend(app_damage.rects().iter().map(|&r| (r, now + OVERLAY_TIME)));
-                }
-                let background = ui.background;
-                let drawn = main.frame(&gpu, &damage, force_full, background, |r| {
-                    let mut batches = ui.batches(r);
-                    if debug_damage {
-                        add_overlays(&mut batches, &overlays);
-                    }
-                    batches
-                }, || ui.images.borrow_mut().take_work())?;
-                // Shown: the fonts a chat's symbols fall back to are found meanwhile.
-                if drawn.presented && !window_shown {
-                    ui.text.warm_fallbacks(families.clone());
-                }
-                window_shown |= drawn.presented;
+            // Hidden, it keeps its damage for when it shows again.
+            let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
+            let painted = layer.painted.as_mut().unwrap();
+            if !damage.is_empty() {
+                let drawn = painted.frame(&self.gpu, &damage, self.force_full, [0.0; 4], |r| ui.batches_for(Some(id), r), || ui.images.borrow_mut().take_work())?;
                 if !drawn.presented {
-                    // Nothing was committed, so no frame callback will come.
-                    if stats.enabled {
-                        eprintln!("zax: the swapchain is out of date at present; made again");
-                    }
-                    win.state.frame_pending = false;
-                    let e = main.target.extent;
-                    ui.resize(scale, (e.width, e.height));
-                    ui.layout();
+                    ui.damage_layer_all(id);
                 }
-                if stats.enabled {
-                    let whole = Rect::new(0, 0, main.target.extent.width as i32, main.target.extent.height as i32);
-                    stats.frames += 1;
-                    if stats.frames == 1 {
-                        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-                        eprintln!(
-                            "zax: started: window {:.1} ms, GPU {:.1} ms, views {:.1} ms, first frame {:.1} ms",
-                            ms(connected),
-                            ms(gpu_ready),
-                            ms(built),
-                            ms(started.elapsed())
-                        );
-                    }
-                    stats.full += drawn.full as u64;
-                    stats.painted += drawn.painted.area();
-                    stats.presented += damage.area();
-                    stats.window = whole.area();
+                if self.stats.enabled {
+                    eprintln!("zax: layer {id:?} image {} age {}: {} {} px, at {:?}", drawn.image, drawn.age, if drawn.full { "drew whole," } else { "redrew" }, drawn.painted.area(), info.position);
+                }
+            } else if own_changed {
+                layer.surface.commit();
+            }
+        }
+        Ok(())
+    }
+
+    /// Popups, once configured: each drawn into its own surface, which isn't synced to the window's.
+    fn draw_popups(&mut self, ui: &mut Ui, ids: &[NodeId]) -> Result<()> {
+        for &id in ids {
+            let (Some(p), Some(info)) = (self.popups.get_mut(&id), ui.layer_info(id)) else { continue };
+            if !p.ready {
+                continue;
+            }
+            ui.take_layer_changed(id);
+            let alpha_changed = p.surface.set_alpha(info.alpha);
+            if p.buffer != info.buffer {
+                match p.painted.as_mut() {
+                    Some(painted) => painted.resize(&self.gpu, info.buffer)?,
+                    None => p.painted = Some(Painted::new(&self.gpu, unsafe { self.gpu.layer_target(p.surface.ptr())? }, info.buffer)?),
+                }
+                p.buffer = info.buffer;
+                ui.damage_layer_all(id);
+            }
+            let damage = if info.alpha > 0.0 { ui.take_layer_damage(id) } else { Region::new() };
+            let painted = p.painted.as_mut().unwrap();
+            if !damage.is_empty() {
+                let drawn = painted.frame(&self.gpu, &damage, self.force_full, [0.0; 4], |r| ui.batches_for(Some(id), r), || ui.images.borrow_mut().take_work())?;
+                if !drawn.presented {
+                    ui.damage_layer_all(id);
+                }
+            } else if alpha_changed {
+                p.surface.commit();
+            }
+        }
+        Ok(())
+    }
+
+    /// The window: drawn if damaged, else committed as it is, which shows the layers' moves.
+    fn draw_window(&mut self, ui: &mut Ui, now: Instant, erase: &Region) -> Result<()> {
+        if ui.has_damage() || !erase.is_empty() {
+            let app_damage = ui.take_damage();
+            let mut damage = app_damage.clone();
+            damage.add_region(erase);
+            if self.debug_damage {
+                self.overlays.extend(app_damage.rects().iter().map(|&r| (r, now + OVERLAY_TIME)));
+            }
+            let background = ui.background;
+            let drawn = self.main.frame(&self.gpu, &damage, self.force_full, background, |r| {
+                let mut batches = ui.batches(r);
+                if self.debug_damage {
+                    add_overlays(&mut batches, &self.overlays);
+                }
+                batches
+            }, || ui.images.borrow_mut().take_work())?;
+            // Shown: the fonts a chat's symbols fall back to are found meanwhile.
+            if drawn.presented && !self.window_shown {
+                ui.text.warm_fallbacks(self.families.clone());
+            }
+            self.window_shown |= drawn.presented;
+            if !drawn.presented {
+                // Nothing was committed, so no frame callback will come.
+                if self.stats.enabled {
+                    eprintln!("zax: the swapchain is out of date at present; made again");
+                }
+                self.win.state.frame_pending = false;
+                ui.resize(self.scale, self.main.target.size());
+                ui.layout();
+            }
+            if self.stats.enabled {
+                let whole = self.main.whole();
+                self.stats.frames += 1;
+                if self.stats.frames == 1 {
+                    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
                     eprintln!(
-                        "zax: frame {} image {} age {}: {} {} rect(s) {} px ({:.2}% of the window), presented {} rect(s) {:?}, commit-to-screen {}",
-                        stats.frames,
-                        drawn.image,
-                        drawn.age,
-                        if drawn.full { "drew whole," } else { "redrew" },
-                        drawn.painted.rects().len(),
-                        drawn.painted.area(),
-                        100.0 * drawn.painted.area() as f64 / whole.area() as f64,
-                        damage.rects().len(),
-                        damage.rects().iter().map(|r| (r.x0, r.y0, r.width(), r.height())).collect::<Vec<_>>(),
-                        clock.lag().map_or("unknown".to_owned(), |l| format!("{:.1} ms", l.as_secs_f64() * 1000.0)),
+                        "zax: started: window {:.1} ms, GPU {:.1} ms, views {:.1} ms, first frame {:.1} ms",
+                        ms(self.started.connected),
+                        ms(self.started.gpu),
+                        ms(self.started.views),
+                        ms(self.started.at.elapsed())
                     );
                 }
-            } else {
-                win.commit();
-                if stats.enabled {
-                    eprintln!("zax: window committed as it is (only layers changed)");
-                }
+                self.stats.full += drawn.full as u64;
+                self.stats.painted += drawn.painted.area();
+                self.stats.presented += damage.area();
+                self.stats.window = whole.area();
+                eprintln!(
+                    "zax: frame {} image {} age {}: {} {} rect(s) {} px ({:.2}% of the window), presented {} rect(s) {:?}, commit-to-screen {}",
+                    self.stats.frames,
+                    drawn.image,
+                    drawn.age,
+                    if drawn.full { "drew whole," } else { "redrew" },
+                    drawn.painted.rects().len(),
+                    drawn.painted.area(),
+                    100.0 * drawn.painted.area() as f64 / whole.area() as f64,
+                    damage.rects().len(),
+                    damage.rects().iter().map(|r| (r.x0, r.y0, r.width(), r.height())).collect::<Vec<_>>(),
+                    self.clock.lag().map_or("unknown".to_owned(), |l| format!("{:.1} ms", l.as_secs_f64() * 1000.0)),
+                );
+            }
+        } else {
+            self.win.commit();
+            if self.stats.enabled {
+                eprintln!("zax: window committed as it is (only layers changed)");
             }
         }
+        Ok(())
+    }
 
-        drop(ui);
-        // Shown, with a frame on screen: the focus asked for.
-        if mapped
-            && window_shown
-            && let Some(token) = activate_with.take()
-        {
-            win.activate(&token);
-        }
-        let timeout = if win.state.frame_pending {
+    /// How long the loop may sleep (`None`: until something comes).
+    fn timeout(&self) -> Option<Duration> {
+        if self.win.state.frame_pending {
             None
-        } else if mapped && driver.animating() {
+        } else if self.mapped && self.driver.animating() {
             // Moving, but this step changed no pixel (a slow tail): look again in a frame.
-            Some(clock.refresh())
+            Some(self.clock.refresh())
         } else {
-            let next = [driver.next_deadline(), overlays.iter().map(|o| o.1).min()].into_iter().flatten().min();
+            let next = [self.driver.next_deadline(), self.overlays.iter().map(|o| o.1).min()].into_iter().flatten().min();
             next.map(|d| d.saturating_duration_since(Instant::now()))
-        };
-        win.wait(timeout)?;
-    }
-    for (_, mut layer) in layers.drain() {
-        if let Some(p) = layer.painted.as_mut() {
-            p.target.destroy(&gpu);
         }
-        layer.surface.destroy();
     }
-    for (_, mut popup) in popups.drain() {
-        if let Some(p) = popup.painted.as_mut() {
-            p.target.destroy(&gpu);
+
+    /// Lets go of the surfaces and says what the frames came to.
+    fn close(mut self) {
+        for (_, mut layer) in self.layers.drain() {
+            if let Some(p) = layer.painted.as_mut() {
+                p.target.destroy(&self.gpu);
+            }
+            layer.surface.destroy();
         }
-        popup.surface.destroy();
+        for (_, mut popup) in self.popups.drain() {
+            if let Some(p) = popup.painted.as_mut() {
+                p.target.destroy(&self.gpu);
+            }
+            popup.surface.destroy();
+        }
+        self.main.target.destroy(&self.gpu);
+        if self.stats.enabled && self.stats.frames > 0 {
+            eprintln!(
+                "zax: {} frames ({} whole); painted {:.2} windows' worth of pixels in all, presented {:.2}",
+                self.stats.frames,
+                self.stats.full,
+                self.stats.painted as f64 / self.stats.window as f64,
+                self.stats.presented as f64 / self.stats.window as f64
+            );
+        }
     }
-    main.target.destroy(&gpu);
-    if stats.enabled && stats.frames > 0 {
-        eprintln!(
-            "zax: {} frames ({} whole); painted {:.2} windows' worth of pixels in all, presented {:.2}",
-            stats.frames,
-            stats.full,
-            stats.painted as f64 / stats.window as f64,
-            stats.presented as f64 / stats.window as f64
-        );
-    }
-    Ok(())
 }
 
 /// Draws the window as it is now, with its layers and popups, apart from the screen, and writes
@@ -1235,16 +1355,6 @@ fn add_overlays(batches: &mut [Batch], overlays: &[(Rect, Instant)]) {
             }
         }
     }
-}
-
-/// An input event's time (the compositor's, CLOCK_MONOTONIC milliseconds) as an `Instant`; now
-/// if it can't be (no time, another clock).
-fn event_instant(ms: u32) -> Instant {
-    let now = Instant::now();
-    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let now_ms = (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32;
-    let age = now_ms.wrapping_sub(ms);
-    if ms == 0 || age > 10_000 { now } else { now.checked_sub(Duration::from_millis(age as u64)).unwrap_or(now) }
 }
 
 /// The shape to set, if it differs from the one set last (`last`, which it updates).

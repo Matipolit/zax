@@ -21,58 +21,11 @@ use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use crate::keys::{KeyEvent, Mods};
+use crate::platform::{Input, LayerPlacement, PopupEvent, SurfaceId};
 use crate::ui::{Align, DropKind, Dropped, NodeId, PopupInfo, Side};
 use crate::xkb::Keyboard;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// Pointer input, logical pixels.
-#[derive(Clone, Debug)]
-pub enum Input {
-    /// The pointer came into one of our surfaces, at a position in it.
-    Enter { surface: wayland_client::backend::ObjectId, x: f32, y: f32 },
-    /// A position in the surface the pointer is in.
-    Motion(f32, f32),
-    Leave,
-    Press(u32),
-    Release(u32),
-    /// Touchpad fingers moved the content by `dx`, `dy` logical pixels (right and down when
-    /// positive) at the compositor's `time` (ms).
-    ScrollFinger { dx: f32, dy: f32, time: u32 },
-    /// The fingers lifted (`axis_stop`).
-    ScrollStop { time: u32 },
-    /// A wheel turned (or tilted, sideways): by how many notches (fractions from a
-    /// high-resolution wheel), right and down when positive.
-    ScrollWheel { nx: f32, ny: f32 },
-    /// Scrolling with no gesture to it (a trackpoint, or a source not said): moved at once.
-    ScrollJump { dx: f32, dy: f32 },
-    /// Fingers touched the touchpad, or lifted from it (`cancelled`: they went on to scroll).
-    HoldBegin,
-    HoldEnd { cancelled: bool },
-    /// A key pressed (`code`: the keyboard's), as the keymap reads it, and whether it repeats.
-    Key { code: u32, event: KeyEvent, repeats: bool },
-    KeyRelease(u32),
-    Modifiers(Mods),
-    /// The window gained or lost the keyboard.
-    KeyboardFocus(bool),
-    /// How held keys repeat: per second (0: never), after how many ms.
-    RepeatInfo { rate: u32, delay: u32 },
-    /// The clipboard's text, asked for by `request_paste`.
-    Paste(String),
-    /// An image off the clipboard, asked for by `request_paste`: its type and bytes.
-    PasteImage(String, Vec<u8>),
-    /// A drag came over one of our surfaces, at a position in it: what it holds that views
-    /// take (`None`: nothing they take).
-    DragEnter { surface: wayland_client::backend::ObjectId, x: f32, y: f32, kind: Option<DropKind> },
-    /// Where in the surface the drag is now.
-    DragMotion(f32, f32),
-    DragLeave,
-    /// The drag was let go where it last was.
-    Drop,
-    /// What a drop held, read once `take_drop` took it.
-    Dropped(Dropped),
-}
 
 /// A wheel's `axis` value per notch on KWin (libinput's click angle), for wheels that send no
 /// `axis_value120`.
@@ -114,7 +67,7 @@ pub struct State {
     /// The serial of the latest key or button press: what the clipboard and a popup's grab ask.
     pub serial: u32,
     /// When the latest key or button event happened, the compositor's milliseconds.
-    pub input_time: u32,
+    input_time: u32,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard_device: Option<wl_keyboard::WlKeyboard>,
     /// The keymap, once the compositor sent it.
@@ -135,17 +88,6 @@ pub struct State {
     pub maximized: bool,
     /// What the compositor said of popups since the loop last looked.
     pub popup_events: Vec<(NodeId, PopupEvent)>,
-}
-
-/// What the compositor says of a popup.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PopupEvent {
-    /// Its card is at `x`, `y` (the window's logical pixels).
-    Configure(i32, i32),
-    /// Configured and acknowledged: it may be drawn.
-    Ready,
-    /// Dismissed: a click outside it, while it held the grab.
-    Done,
 }
 
 /// A drag's offer, the serial of its entering, what of it views would take (its type, and what
@@ -216,7 +158,7 @@ impl Window {
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
         let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ())?;
         let wm = wm_base.clone();
-        let surface = compositor.create_surface(&qh, ());
+        let surface = compositor.create_surface(&qh, SurfaceId::Window);
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surface.get_toplevel(&qh, ());
         toplevel.set_title(title.to_owned());
@@ -377,7 +319,7 @@ impl Window {
     /// crop it, and an alpha modifier to fade it. `None` without subsurfaces or a viewporter.
     pub fn new_layer(&self) -> Option<LayerSurface> {
         let (sub, viewporter) = (self.subcompositor.as_ref()?, self.viewporter.as_ref()?);
-        let surface = self.compositor.create_surface(&self.qh, ());
+        let surface = self.compositor.create_surface(&self.qh, SurfaceId::Layer);
         let subsurface = sub.get_subsurface(&surface, &self.surface, &self.qh, ());
         subsurface.set_sync();
         let nothing = self.compositor.create_region(&self.qh, ());
@@ -392,7 +334,7 @@ impl Window {
     /// be drawn once it is configured (`PopupEvent::Ready`). `None` without a viewporter.
     pub fn new_popup(&self, info: &PopupInfo) -> Option<PopupSurface> {
         let viewporter = self.viewporter.as_ref()?;
-        let surface = self.compositor.create_surface(&self.qh, ());
+        let surface = self.compositor.create_surface(&self.qh, SurfaceId::Popup(info.id));
         let xdg = self.wm_base.get_xdg_surface(&surface, &self.qh, info.id);
         let positioner = self.positioner(info);
         let popup = xdg.get_popup(Some(&self.xdg_surface), &positioner, &self.qh, info.id);
@@ -692,6 +634,11 @@ fn axis_index(axis: wl_pointer::Axis) -> usize {
 }
 
 impl State {
+    /// When the latest key or button event happened.
+    pub fn input_at(&self) -> Instant {
+        event_instant(self.input_time)
+    }
+
     /// The scrolling a pointer frame carried, as input: a touchpad's push or lift, a wheel's
     /// notches, or a plain jump.
     fn flush_axis(&mut self) {
@@ -794,15 +741,6 @@ pub struct LayerSurface {
     applied: Option<LayerPlacement>,
 }
 
-/// Where a layer is, what of its buffer shows, and how opaque it is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LayerPlacement {
-    pub position: (i32, i32),
-    pub size: (i32, i32),
-    pub source: Option<(f64, f64, f64, f64)>,
-    pub alpha: f32,
-}
-
 impl LayerSurface {
     pub fn ptr(&self) -> *mut std::ffi::c_void {
         self.surface.id().as_ptr().cast()
@@ -844,6 +782,16 @@ impl LayerSurface {
         self.subsurface.destroy();
         self.surface.destroy();
     }
+}
+
+/// Which of our surfaces it is: each was made with its `SurfaceId`. One destroyed since the
+/// compositor named it has lost it.
+fn which(surface: &wl_surface::WlSurface) -> SurfaceId {
+    surface.data().copied().unwrap_or(SurfaceId::Layer)
+}
+
+impl Dispatch<wl_surface::WlSurface, SurfaceId> for State {
+    fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &SurfaceId, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -957,6 +905,16 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Instant> for Sta
     }
 }
 
+/// An input event's time (the compositor's, CLOCK_MONOTONIC milliseconds) as an `Instant`; now
+/// if it can't be (no time, another clock).
+fn event_instant(ms: u32) -> Instant {
+    let now = Instant::now();
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let now_ms = (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32;
+    let age = now_ms.wrapping_sub(ms);
+    if ms == 0 || age > 10_000 { now } else { now.checked_sub(Duration::from_millis(age as u64)).unwrap_or(now) }
+}
+
 /// A presentation timestamp as an `Instant`, which on Linux is `CLOCK_MONOTONIC` too: through
 /// the distance from the clock's now.
 fn to_instant(clock: u32, secs: u64, nanos: u32) -> Option<Instant> {
@@ -994,7 +952,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 }
                 state.enter_serial = serial;
                 state.cursor_reset = true;
-                state.input.push(Input::Enter { surface: surface.id(), x: surface_x as f32, y: surface_y as f32 });
+                state.input.push(Input::Enter { surface: which(&surface), x: surface_x as f32, y: surface_y as f32 });
             }
             wl_pointer::Event::Leave { .. } => state.input.push(Input::Leave),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.input.push(Input::Motion(surface_x as f32, surface_y as f32)),
@@ -1082,7 +1040,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                     }
                     state.drag = Some(Drag { offer, serial, kind, accepted: None });
                 }
-                state.input.push(Input::DragEnter { surface: surface.id(), x: x as f32, y: y as f32, kind: kind.map(|k| k.1) });
+                state.input.push(Input::DragEnter { surface: which(&surface), x: x as f32, y: y as f32, kind: kind.map(|k| k.1) });
             }
             wl_data_device::Event::Motion { x, y, .. } => state.input.push(Input::DragMotion(x as f32, y as f32)),
             wl_data_device::Event::Leave => {
@@ -1200,7 +1158,6 @@ delegate_noop!(State: ignore wl_region::WlRegion);
 delegate_noop!(State: ignore wp_alpha_modifier_v1::WpAlphaModifierV1);
 delegate_noop!(State: ignore wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1);
 delegate_noop!(State: ignore zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
-delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
 delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);

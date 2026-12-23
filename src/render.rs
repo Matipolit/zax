@@ -258,8 +258,8 @@ pub struct Target {
     /// A layer's buffer is see-through where nothing is drawn; the window's is opaque.
     transparent: bool,
     swapchain: vk::SwapchainKHR,
-    pub extent: vk::Extent2D,
-    pub present_mode: vk::PresentModeKHR,
+    extent: vk::Extent2D,
+    present_mode: vk::PresentModeKHR,
     images: Vec<vk::Image>,
     views: Vec<vk::ImageView>,
     render_done: Vec<vk::Semaphore>,
@@ -912,7 +912,35 @@ impl Drop for Gpu {
     }
 }
 
+/// A present mode's name as Vulkan spells it (ash's `Debug`, without compiling ash's `Debug` for
+/// every Vulkan type).
+fn present_mode_name(mode: vk::PresentModeKHR) -> &'static str {
+    use vk::PresentModeKHR as M;
+    match mode {
+        M::MAILBOX => "MAILBOX",
+        M::FIFO => "FIFO",
+        M::FIFO_RELAXED => "FIFO_RELAXED",
+        M::IMMEDIATE => "IMMEDIATE",
+        _ => "another present mode",
+    }
+}
+
 impl Target {
+    /// Its size, physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.extent.width, self.extent.height)
+    }
+
+    /// Whether a present shows its frame at the next refresh in place of one still waiting: then
+    /// presenting never waits for the screen.
+    pub fn replaces_waiting(&self) -> bool {
+        self.present_mode == vk::PresentModeKHR::MAILBOX
+    }
+
+    pub fn present_mode_name(&self) -> &'static str {
+        present_mode_name(self.present_mode)
+    }
+
     pub fn image_count(&self) -> usize {
         self.images.len()
     }
