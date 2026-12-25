@@ -167,11 +167,25 @@ impl View for AnyView {
     fn build(self, cx: &mut Cx) -> NodeId {
         (self.0)(cx)
     }
+
+    fn into_styled(self) -> Styled {
+        Styled { inner: self.0, modifiers: Vec::new() }
+    }
 }
 
 /// Something that builds nodes, once.
 pub trait View {
     fn build(self, cx: &mut Cx) -> NodeId;
+
+    /// It with its type erased and no modifiers yet, for `ViewExt`'s methods to add theirs to;
+    /// one that has some is given back as it is.
+    #[doc(hidden)]
+    fn into_styled(self) -> Styled
+    where
+        Self: Sized + 'static,
+    {
+        Styled { inner: Box::new(move |cx: &mut Cx| self.build(cx)), modifiers: Vec::new() }
+    }
 }
 
 /// Children: a tuple of views, or a `Vec` of one kind.
@@ -401,22 +415,28 @@ pub(crate) enum Modifier {
     TabStop(bool),
 }
 
-/// A view with one modifier applied after it's built.
-pub struct Styled<V> {
-    inner: V,
-    modifier: Modifier,
+/// A view with the modifiers applied, in order, after it's built. Not generic over the view:
+/// each modifier of each view would be a type of its own, compiled again (an app has hundreds).
+pub struct Styled {
+    inner: Box<dyn FnOnce(&mut Cx) -> NodeId>,
+    modifiers: Vec<Modifier>,
 }
 
-impl<V: View> View for Styled<V> {
+impl View for Styled {
     fn build(self, cx: &mut Cx) -> NodeId {
-        let id = self.inner.build(cx);
-        apply(cx, id, self.modifier);
+        let id = (self.inner)(cx);
+        for modifier in self.modifiers {
+            apply(cx, id, modifier);
+        }
         id
+    }
+
+    fn into_styled(self) -> Styled {
+        self
     }
 }
 
-/// Applies a modifier to a built node. Not generic: what `Styled<V>` adds is compiled once, not
-/// once per type of view it wraps (an app has hundreds).
+/// Applies a modifier to a built node.
 fn apply(cx: &mut Cx, id: NodeId, modifier: Modifier) {
     let ui = cx.ui.clone();
     match modifier {
@@ -467,8 +487,9 @@ fn lp(v: f32) -> LengthPercentage {
     LengthPercentage::length(v)
 }
 
-fn styled<V>(inner: V, modifier: Modifier) -> Styled<V> {
-    Styled { inner, modifier }
+fn styled(mut view: Styled, modifier: Modifier) -> Styled {
+    view.modifiers.push(modifier);
+    view
 }
 
 /// The app's window (`Cx::window`).
@@ -544,75 +565,75 @@ impl WindowControl {
 }
 
 /// Builder methods for every view.
-pub trait ViewExt: View + Sized {
-    fn layout(self, f: impl FnOnce(&mut Style) + 'static) -> Styled<Self> {
-        styled(self, Modifier::Layout(Box::new(f)))
+pub trait ViewExt: View + Sized + 'static {
+    fn layout(self, f: impl FnOnce(&mut Style) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::Layout(Box::new(f)))
     }
 
-    fn padding(self, all: f32) -> Styled<Self> {
+    fn padding(self, all: f32) -> Styled {
         self.layout(move |s| s.padding = taffy::Rect { left: lp(all), right: lp(all), top: lp(all), bottom: lp(all) })
     }
 
-    fn padding_xy(self, x: f32, y: f32) -> Styled<Self> {
+    fn padding_xy(self, x: f32, y: f32) -> Styled {
         self.layout(move |s| s.padding = taffy::Rect { left: lp(x), right: lp(x), top: lp(y), bottom: lp(y) })
     }
 
-    fn gap(self, gap: f32) -> Styled<Self> {
+    fn gap(self, gap: f32) -> Styled {
         self.layout(move |s| s.gap = taffy::Size { width: lp(gap), height: lp(gap) })
     }
 
-    fn size(self, w: f32, h: f32) -> Styled<Self> {
+    fn size(self, w: f32, h: f32) -> Styled {
         self.layout(move |s| s.size = taffy::Size { width: Dimension::length(w), height: Dimension::length(h) })
     }
 
     /// Its width, logical pixels: a value, or a signal or closure (an animated width).
-    fn width(self, w: impl IntoProp<f32>) -> Styled<Self> {
-        styled(self, Modifier::Width(w.into_prop()))
+    fn width(self, w: impl IntoProp<f32>) -> Styled {
+        styled(self.into_styled(), Modifier::Width(w.into_prop()))
     }
 
     /// Its height, logical pixels: a value, or a signal or closure (a panel growing open).
-    fn height(self, h: impl IntoProp<f32>) -> Styled<Self> {
-        styled(self, Modifier::Height(h.into_prop()))
+    fn height(self, h: impl IntoProp<f32>) -> Styled {
+        styled(self.into_styled(), Modifier::Height(h.into_prop()))
     }
 
-    fn min_width(self, w: f32) -> Styled<Self> {
+    fn min_width(self, w: f32) -> Styled {
         self.layout(move |s| s.min_size.width = taffy::LengthPercentageAuto::length(w))
     }
 
-    fn min_height(self, h: f32) -> Styled<Self> {
+    fn min_height(self, h: f32) -> Styled {
         self.layout(move |s| s.min_size.height = taffy::LengthPercentageAuto::length(h))
     }
 
-    fn max_width(self, w: f32) -> Styled<Self> {
+    fn max_width(self, w: f32) -> Styled {
         self.layout(move |s| s.max_size.width = taffy::LengthPercentageAuto::length(w))
     }
 
-    fn max_height(self, h: f32) -> Styled<Self> {
+    fn max_height(self, h: f32) -> Styled {
         self.layout(move |s| s.max_size.height = taffy::LengthPercentageAuto::length(h))
     }
 
     /// Takes this share of the space left in its row or column, and may be smaller than what it
     /// holds that way when there is less (a scroll area inside it then scrolls). Without it, a box
     /// is at least as large as what it holds, as in CSS.
-    fn grow(self, factor: f32) -> Styled<Self> {
+    fn grow(self, factor: f32) -> Styled {
         self.layout(move |s| s.flex_grow = factor)
     }
 
     /// Children centered across the main axis (vertically in a row).
-    fn align_center(self) -> Styled<Self> {
+    fn align_center(self) -> Styled {
         self.layout(|s| s.align_items = AlignItems::CENTER)
     }
 
     /// Children kept at the start across the main axis instead of stretched.
-    fn align_start(self) -> Styled<Self> {
+    fn align_start(self) -> Styled {
         self.layout(|s| s.align_items = AlignItems::START)
     }
 
-    fn justify_center(self) -> Styled<Self> {
+    fn justify_center(self) -> Styled {
         self.layout(|s| s.justify_content = JustifyContent::CENTER)
     }
 
-    fn justify_between(self) -> Styled<Self> {
+    fn justify_between(self) -> Styled {
         self.layout(|s| s.justify_content = JustifyContent::SPACE_BETWEEN)
     }
 
@@ -620,160 +641,160 @@ pub trait ViewExt: View + Sized {
     /// between them and between the lines; its lines keep to the start across. It wraps at its
     /// own width: let it stretch across its column, or give it one (in an `align_start` column a
     /// row is as wide as all its children, and never wraps).
-    fn wrap(self) -> Styled<Self> {
+    fn wrap(self) -> Styled {
         self.layout(|s| {
             s.flex_wrap = taffy::FlexWrap::Wrap;
             s.align_content = taffy::AlignContent::START;
         })
     }
 
-    fn background(self, color: impl IntoProp<Color>) -> Styled<Self> {
-        styled(self, Modifier::Background(color.into_prop()))
+    fn background(self, color: impl IntoProp<Color>) -> Styled {
+        styled(self.into_styled(), Modifier::Background(color.into_prop()))
     }
 
     /// A fill from the first colour at its top to the second at its bottom, over its background
     /// and within its radius (a fade under a button floating over text).
-    fn background_gradient(self, colors: impl IntoProp<(Color, Color)>) -> Styled<Self> {
-        styled(self, Modifier::Gradient(colors.into_prop()))
+    fn background_gradient(self, colors: impl IntoProp<(Color, Color)>) -> Styled {
+        styled(self.into_styled(), Modifier::Gradient(colors.into_prop()))
     }
 
     /// A border drawn inside the box; it takes no space.
-    fn border(self, width: f32, color: impl IntoProp<Color>) -> Styled<Self> {
-        styled(self, Modifier::Border(width, color.into_prop()))
+    fn border(self, width: f32, color: impl IntoProp<Color>) -> Styled {
+        styled(self.into_styled(), Modifier::Border(width, color.into_prop()))
     }
 
-    fn radius(self, radius: f32) -> Styled<Self> {
-        styled(self, Modifier::Radius(radius))
+    fn radius(self, radius: f32) -> Styled {
+        styled(self.into_styled(), Modifier::Radius(radius))
     }
 
     /// A radius per corner: top-left, top-right, bottom-right, bottom-left (a panel's part,
     /// rounded only at the panel's ends).
-    fn corners(self, corners: [f32; 4]) -> Styled<Self> {
-        styled(self, Modifier::Corners(corners))
+    fn corners(self, corners: [f32; 4]) -> Styled {
+        styled(self.into_styled(), Modifier::Corners(corners))
     }
 
     /// That part of a panel spread over a list's rows: `sunken`, rounded only at the panel's
     /// ends (see `components::panel`).
-    fn panel_part(self, part: crate::components::PanelPart) -> Styled<Self> {
-        styled(self, Modifier::PanelPart(part))
+    fn panel_part(self, part: crate::components::PanelPart) -> Styled {
+        styled(self.into_styled(), Modifier::PanelPart(part))
     }
 
     /// A 3 px bar down its left side, inside its box: a quote's, a speaker's. Give it room with
     /// padding.
-    fn stripe(self, color: impl IntoProp<Color>) -> Styled<Self> {
-        styled(self, Modifier::Stripe(color.into_prop()))
+    fn stripe(self, color: impl IntoProp<Color>) -> Styled {
+        styled(self.into_styled(), Modifier::Stripe(color.into_prop()))
     }
 
     /// A shadow under it (the theme has `shadow_rest` and `shadow_float`), following its
     /// corners. It paints past the box and takes no space.
-    fn shadow(self, shadow: impl IntoProp<Option<Shadow>>) -> Styled<Self> {
-        styled(self, Modifier::Shadow(shadow.into_prop()))
+    fn shadow(self, shadow: impl IntoProp<Option<Shadow>>) -> Styled {
+        styled(self.into_styled(), Modifier::Shadow(shadow.into_prop()))
     }
 
     /// Hidden, it keeps its space and paints nothing, nor does anything under it.
-    fn visible(self, visible: impl IntoProp<bool>) -> Styled<Self> {
-        styled(self, Modifier::Visible(visible.into_prop()))
+    fn visible(self, visible: impl IntoProp<bool>) -> Styled {
+        styled(self.into_styled(), Modifier::Visible(visible.into_prop()))
     }
 
     /// Inert, it shows but takes no pointer, focus or keys, nor does anything under it (what a
     /// dialog or a page covers). `screens` makes what its screens cover inert.
-    fn inert(self, on: impl IntoProp<bool>) -> Styled<Self> {
-        styled(self, Modifier::Inert(on.into_prop()))
+    fn inert(self, on: impl IntoProp<bool>) -> Styled {
+        styled(self.into_styled(), Modifier::Inert(on.into_prop()))
     }
 
     /// Moves it (and what it holds) by `dx`, `dy` logical pixels, without taking or giving up
     /// layout space: nothing is laid out again. Animate it with `cx.animated`. On a `.layer()`
     /// the compositor moves it, in whole logical pixels, with nothing redrawn.
-    fn offset(self, offset: impl IntoProp<(f32, f32)>) -> Styled<Self> {
-        styled(self, Modifier::Offset(offset.into_prop()))
+    fn offset(self, offset: impl IntoProp<(f32, f32)>) -> Styled {
+        styled(self.into_styled(), Modifier::Offset(offset.into_prop()))
     }
 
     /// Scales it, and what it holds, about its centre, without taking or giving up layout space:
     /// nothing is laid out again; text is drawn stretched, so keep scales near 1 or brief (a
     /// press, something appearing). Animate it with `cx.animated`. A `.layer()` under it is
     /// placed by the scale but not drawn scaled.
-    fn scale(self, scale: impl IntoProp<f32>) -> Styled<Self> {
-        styled(self, Modifier::Scale(scale.into_prop()))
+    fn scale(self, scale: impl IntoProp<f32>) -> Styled {
+        styled(self.into_styled(), Modifier::Scale(scale.into_prop()))
     }
 
     /// Its opacity, 0 to 1, multiplied into what it holds. Fully transparent, it paints nothing
     /// (but still takes pointer input). On a `.layer()` the compositor applies it.
-    fn opacity(self, opacity: impl IntoProp<f32>) -> Styled<Self> {
-        styled(self, Modifier::Opacity(opacity.into_prop()))
+    fn opacity(self, opacity: impl IntoProp<f32>) -> Styled {
+        styled(self.into_styled(), Modifier::Opacity(opacity.into_prop()))
     }
 
     /// Renders it, and what it holds, into a surface of its own that the compositor places,
     /// fades and crops: moving or fading it then redraws nothing. It floats above everything
     /// that isn't in a layer, and costs a swapchain; use it for large things that move.
-    fn layer(self) -> Styled<Self> {
-        styled(self, Modifier::Layer)
+    fn layer(self) -> Styled {
+        styled(self.into_styled(), Modifier::Layer)
     }
 
     /// Sets `into` while the pointer is over it (and over nothing above it that takes the
     /// pointer).
-    fn hovered(self, into: Signal<bool>) -> Styled<Self> {
-        styled(self, Modifier::Hovered(into))
+    fn hovered(self, into: Signal<bool>) -> Styled {
+        styled(self.into_styled(), Modifier::Hovered(into))
     }
 
     /// Sets `into` while the pointer is anywhere within it, over what it holds too (a button in a
     /// row): what shows on a row's hover stays while the pointer goes on to it. Unlike `hovered`,
     /// it doesn't make it take the pointer: a click goes on to what it would.
-    fn hover_within(self, into: Signal<bool>) -> Styled<Self> {
-        styled(self, Modifier::HoverWithin(into))
+    fn hover_within(self, into: Signal<bool>) -> Styled {
+        styled(self.into_styled(), Modifier::HoverWithin(into))
     }
 
     /// Sets `into` while a press that went down on it is held.
-    fn pressed(self, into: Signal<bool>) -> Styled<Self> {
-        styled(self, Modifier::Pressed(into))
+    fn pressed(self, into: Signal<bool>) -> Styled {
+        styled(self.into_styled(), Modifier::Pressed(into))
     }
 
     /// The pointer's look over it, and over what it holds that has none of its own: `Text` over
     /// text to select, `Pointer` over something to click.
-    fn cursor(self, shape: CursorShape) -> Styled<Self> {
-        styled(self, Modifier::Cursor(shape))
+    fn cursor(self, shape: CursorShape) -> Styled {
+        styled(self.into_styled(), Modifier::Cursor(shape))
     }
 
     /// Whether Tab stops on it (what takes a click does, unless told otherwise): focused by
     /// Tab, it shows a ring, and Space or Enter clicks it.
-    fn tab_stop(self, on: bool) -> Styled<Self> {
-        styled(self, Modifier::TabStop(on))
+    fn tab_stop(self, on: bool) -> Styled {
+        styled(self.into_styled(), Modifier::TabStop(on))
     }
 
     /// Cuts what it holds to its box: it paints and takes the pointer only inside.
-    fn clip(self) -> Styled<Self> {
-        styled(self, Modifier::Clip)
+    fn clip(self) -> Styled {
+        styled(self.into_styled(), Modifier::Clip)
     }
 
     /// Tells `into` its laid-out size, logical (before any offset or scale), after each layout
     /// pass that changes it. What reads it runs after that pass; if that changes layout (a box
     /// taking the height its content measured), one more pass follows in the same update,
     /// never a loop. In a list, a row far from the view isn't laid out and tells nothing.
-    fn measure(self, into: Signal<(f32, f32)>) -> Styled<Self> {
-        styled(self, Modifier::Measure(into))
+    fn measure(self, into: Signal<(f32, f32)>) -> Styled {
+        styled(self.into_styled(), Modifier::Measure(into))
     }
 
     /// Runs `f` on a click: pressed and released over it.
-    fn on_click(self, f: impl FnMut() + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnClick(Rc::new(RefCell::new(f))))
+    fn on_click(self, f: impl FnMut() + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnClick(Rc::new(RefCell::new(f))))
     }
 
     /// Runs `f` on a click of the secondary (right) button: pressed and released over it, or
     /// over what it holds unless that takes the button itself. It moves no focus and leaves any
     /// selection as it is. `f` gets where, from its top-left: open a popup there with
     /// `Popup::at`.
-    fn on_secondary_click(self, f: impl FnMut(Click) + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnButton(MouseButton::Secondary, On::Click, Rc::new(RefCell::new(f))))
+    fn on_secondary_click(self, f: impl FnMut(Click) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnButton(MouseButton::Secondary, On::Click, Rc::new(RefCell::new(f))))
     }
 
     /// Runs `f` on a click of the middle button (the wheel's press), as `on_secondary_click`.
-    fn on_middle_click(self, f: impl FnMut(Click) + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnButton(MouseButton::Middle, On::Click, Rc::new(RefCell::new(f))))
+    fn on_middle_click(self, f: impl FnMut(Click) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnButton(MouseButton::Middle, On::Click, Rc::new(RefCell::new(f))))
     }
 
     /// Runs `f` when `button` (secondary or middle) goes down over it, or over what it holds
     /// unless that takes the button itself; the release clicks nothing then.
-    fn on_button_press(self, button: MouseButton, f: impl FnMut(Click) + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnButton(button, On::Press, Rc::new(RefCell::new(f))))
+    fn on_button_press(self, button: MouseButton, f: impl FnMut(Click) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnButton(button, On::Press, Rc::new(RefCell::new(f))))
     }
 
     /// A menu of what `items` makes, at the pointer, when the secondary (right) button goes down
@@ -781,8 +802,8 @@ pub trait ViewExt: View + Sized {
     /// opens, so it can read what is selected then: the press moves no focus and leaves the
     /// selection be (`cx.clipboard().copy_selection()` for a Copy item). The menu takes the
     /// keyboard as `.menu` does; the compositor flips it to stay on screen.
-    fn context_menu(self, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled<Self> {
-        styled(self, Modifier::ContextMenu(Rc::new(items)))
+    fn context_menu(self, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::ContextMenu(Rc::new(items)))
     }
 
     /// Makes it draggable with the primary button: `f` is told the drag's start (the press),
@@ -790,15 +811,15 @@ pub trait ViewExt: View + Sized {
     /// window), and its end (the release). Positions come from its top-left as it was at the
     /// press, logical pixels. It takes the pointer as a clickable view does; its `cursor` stays
     /// while it is dragged, `Grab` turning to `Grabbing`.
-    fn on_drag(self, f: impl FnMut(Drag) + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnDrag(Rc::new(RefCell::new(f))))
+    fn on_drag(self, f: impl FnMut(Drag) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnDrag(Rc::new(RefCell::new(f))))
     }
 
     /// Offers `f` the wheel (and touchpad scrolling) over it before any scroll area under the
     /// pointer moves: with its modifiers and where the pointer is. True takes it: nothing
     /// scrolls (Ctrl+wheel zooming an image). The nearest view's comes first.
-    fn on_wheel(self, f: impl FnMut(Wheel) -> bool + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnWheel(Rc::new(RefCell::new(f))))
+    fn on_wheel(self, f: impl FnMut(Wheel) -> bool + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnWheel(Rc::new(RefCell::new(f))))
     }
 
     /// While `open` holds, shows what `content` builds in a popup beside it: a raised card with
@@ -806,57 +827,57 @@ pub trait ViewExt: View + Sized {
     /// says (the compositor moves it to stay on screen). It fades and slides in, and fades out
     /// before it goes; what `content` built goes with it. Dismissed (a click outside a `grab`
     /// popup, Escape, this view gone), it sets `open` false.
-    fn popup<V: View + 'static>(self, open: Signal<bool>, spec: crate::widgets::Popup, content: impl Fn() -> V + 'static) -> Styled<Self> {
-        styled(self, Modifier::Popup(Rc::new(move |cx: &mut Cx| content().build(cx)), open, spec))
+    fn popup<V: View + 'static>(self, open: Signal<bool>, spec: crate::widgets::Popup, content: impl Fn() -> V + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::Popup(Rc::new(move |cx: &mut Cx| content().build(cx)), open, spec))
     }
 
     /// While `open` holds, a menu of what `items` makes, below it: it takes the keyboard (Up,
     /// Down, Enter), and choosing an item, Escape or a click elsewhere closes it (see
     /// `components::menus`). Open it from the view's `.on_click`.
-    fn menu(self, open: Signal<bool>, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled<Self> {
-        styled(self, Modifier::Menu(open, Rc::new(items)))
+    fn menu(self, open: Signal<bool>, items: impl Fn() -> Vec<crate::components::MenuItem> + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::Menu(open, Rc::new(items)))
     }
 
     /// A few words about it, shown above it once the pointer has rested on it for 600 ms (see
     /// `components::tooltip`). An empty text shows nothing.
-    fn tooltip(self, words: impl IntoProp<String>) -> Styled<Self> {
-        styled(self, Modifier::Tooltip(words.into_prop()))
+    fn tooltip(self, words: impl IntoProp<String>) -> Styled {
+        styled(self.into_styled(), Modifier::Tooltip(words.into_prop()))
     }
 
     /// Lets one selection run across the selectable texts it holds, as a chat's paragraphs, lists
     /// and code read as one: a drag goes from one into the next, Shift and a press extends it,
     /// Ctrl+A takes them all, Ctrl+C copies the parts a blank line apart, and Escape or a press
     /// elsewhere clears it. Texts far from the view (in a long list) are selected and copied too.
-    fn selection_group(self) -> Styled<Self> {
-        styled(self, Modifier::SelectionGroup)
+    fn selection_group(self) -> Styled {
+        styled(self.into_styled(), Modifier::SelectionGroup)
     }
 
     /// Takes an image pasted (Ctrl+V) while it, or a field inside it, has the focus: `f` gets its
     /// type (`image/png` first, then JPEG, WebP, GIF) and bytes. A clipboard with text as well is
     /// pasted as its text (spreadsheet cells come with a picture of them).
-    fn on_paste_image(self, f: impl FnMut(&str, Vec<u8>) + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnPasteImage(Rc::new(RefCell::new(f))))
+    fn on_paste_image(self, f: impl FnMut(&str, Vec<u8>) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnPasteImage(Rc::new(RefCell::new(f))))
     }
 
     /// Takes files, links or text dragged onto it from another window (a file manager, a
     /// browser): `f` gets what was dropped once it is read. A list of links (`text/uri-list`) is
     /// taken first, as local paths and other links; else text. The innermost view under the drag
     /// that takes drops gets it; a drop elsewhere is refused (the source shows that).
-    fn on_drop(self, f: impl FnMut(crate::ui::Dropped) + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnDrop(Rc::new(RefCell::new(f))))
+    fn on_drop(self, f: impl FnMut(crate::ui::Dropped) + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnDrop(Rc::new(RefCell::new(f))))
     }
 
     /// Sets `into` while a drag that a view's `.on_drop` would take is over it or over a view
     /// inside it ("Drop to attach"); it clears when the drag leaves or is let go.
-    fn drop_hover(self, into: Signal<bool>) -> Styled<Self> {
-        styled(self, Modifier::DropHover(into))
+    fn drop_hover(self, into: Signal<bool>) -> Styled {
+        styled(self.into_styled(), Modifier::DropHover(into))
     }
 
     /// Runs `f` for each key while it, or a view inside it, has the focus: the focused view's
     /// own first, then outward. True: handled, it goes no further.
-    fn on_key(self, f: impl FnMut(&KeyEvent) -> bool + 'static) -> Styled<Self> {
-        styled(self, Modifier::OnKey(Rc::new(RefCell::new(f))))
+    fn on_key(self, f: impl FnMut(&KeyEvent) -> bool + 'static) -> Styled {
+        styled(self.into_styled(), Modifier::OnKey(Rc::new(RefCell::new(f))))
     }
 }
 
-impl<V: View> ViewExt for V {}
+impl<V: View + 'static> ViewExt for V {}

@@ -40,9 +40,13 @@ impl<C: ViewSeq> View for Stack<C> {
     fn build(self, cx: &mut Cx) -> NodeId {
         let id = new_stack(cx, self.direction);
         let children = self.children.build_seq(cx);
-        cx.ui.borrow_mut().set_children(id, &children);
+        fill_stack(cx, id, children);
         id
     }
+}
+
+fn fill_stack(cx: &mut Cx, id: NodeId, children: Vec<NodeId>) {
+    cx.ui.borrow_mut().set_children(id, &children);
 }
 
 fn new_stack(cx: &mut Cx, direction: FlexDirection) -> NodeId {
@@ -503,9 +507,13 @@ impl View for Empty {
 
 // Switch.
 
-pub struct Switch<K, V> {
-    key: Box<dyn Fn() -> K>,
-    build: Box<dyn Fn(K) -> V>,
+/// What `switch` makes. Not generic over the key and the view, so that all it does is compiled
+/// once.
+pub struct Switch {
+    /// Works out the key again: whether it is another than last time.
+    changed: Box<dyn FnMut() -> bool>,
+    /// Builds the view of the key last worked out.
+    build: Box<dyn Fn(&mut Cx) -> NodeId>,
 }
 
 /// A view made again whenever `key` gives something new: the old one, and all it made, goes.
@@ -515,39 +523,53 @@ pub struct Switch<K, V> {
 /// column holding the view, and takes on how the view sits in a row or column (its grow and
 /// shrink, its least and most size, its own alignment): a switch is laid out as its view is. Its
 /// own modifiers win over that.
-pub fn switch<K, V>(key: impl Fn() -> K + 'static, build: impl Fn(K) -> V + 'static) -> Switch<K, V>
+pub fn switch<K, V>(key: impl Fn() -> K + 'static, build: impl Fn(K) -> V + 'static) -> Switch
 where
     K: PartialEq + Clone + 'static,
     V: View + 'static,
 {
-    Switch { key: Box::new(key), build: Box::new(build) }
+    erased(Box::new(key), Box::new(move |k, cx| build(k).build(cx)))
 }
 
-impl<K, V> View for Switch<K, V>
-where
-    K: PartialEq + Clone + 'static,
-    V: View + 'static,
-{
+/// `switch`, compiled once per type of key and not per closure.
+fn erased<K: PartialEq + Clone + 'static>(key: Box<dyn Fn() -> K>, build: Box<dyn Fn(K, &mut Cx) -> NodeId>) -> Switch {
+    let last: Rc<RefCell<Option<K>>> = Rc::new(RefCell::new(None));
+    let current = last.clone();
+    let changed = move || {
+        let k = key();
+        let changed = last.borrow().as_ref() != Some(&k);
+        if changed {
+            *last.borrow_mut() = Some(k);
+        }
+        changed
+    };
+    let build = move |cx: &mut Cx| {
+        let k = current.borrow().clone().expect("the key is worked out before the view is built");
+        build(k, cx)
+    };
+    Switch { changed: Box::new(changed), build: Box::new(build) }
+}
+
+impl View for Switch {
     fn build(self, cx: &mut Cx) -> NodeId {
         let holder = cx.ui.borrow_mut().new_box(BoxStyle::default(), Style { flex_direction: FlexDirection::Column, ..Style::default() });
         let owner = Scope::current();
         let mut cx = cx.fork();
-        let (key, build) = (self.key, self.build);
-        let mut shown: Option<(K, Scope, NodeId)> = None;
+        let (mut changed, build) = (self.changed, self.build);
+        let mut shown: Option<(Scope, NodeId)> = None;
         // How the view sits in its parent, as last taken on: a value the holder no longer has was
         // set on the switch itself (a modifier), and stays.
         let mut taken = ItemStyle::of(&Style::default());
         reactive::effect(move || {
-            let k = key();
-            if shown.as_ref().is_some_and(|(old, _, _)| *old == k) {
+            if !changed() {
                 return;
             }
-            if let Some((_, scope, node)) = shown.take() {
+            if let Some((scope, node)) = shown.take() {
                 scope.dispose();
                 cx.ui.borrow_mut().remove(node);
             }
             let scope = owner.child();
-            let node = scope.run(|| reactive::untrack(|| build(k.clone()).build(&mut cx)));
+            let node = scope.run(|| reactive::untrack(|| build(&mut cx)));
             let mut ui = cx.ui.borrow_mut();
             ui.set_children(holder, &[node]);
             // Showing nothing (`empty()`), it is nothing too: no gap around it.
@@ -556,7 +578,7 @@ where
             let wanted = ui.style(node).map(|s| ItemStyle::of(&s)).unwrap_or(taken);
             ui.update_style(holder, |s| taken = taken.take_on(s, wanted));
             drop(ui);
-            shown = Some((k, scope, node));
+            shown = Some((scope, node));
         });
         holder
     }

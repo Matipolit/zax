@@ -57,7 +57,7 @@ fn colours(theme: &Theme) -> impl View + use<> {
     wrap(row(swatches).gap(space::M))
 }
 
-fn wrap<V: View>(v: V) -> impl View {
+fn wrap<V: View + 'static>(v: V) -> impl View {
     v.layout(|s: &mut Style| s.flex_wrap = FlexWrap::Wrap)
 }
 

@@ -340,3 +340,21 @@ checked: `a_text_changed_in_place_is_as_one_shaped_anew` (random edits and spans
 left: opening shapes and rasterizes every line (100,000: 1.7 s, 880 MB), and a new width breaks
   them all; both need lines laid out only near the view. A styling hook still gets the whole text
   on each key
+
+## 26. A view's type is erased at its first modifier (2026-12-25)
+
+measured: Kapelle's window, the app with the most views: its crate's LLVM IR before optimising
+  (`--emit=llvm-ir -C no-prepopulate-passes`), the last step of its release build (fat LTO), old
+  and new at once, a P-core each; its window's bench (`zwin::bench`) interleaved
+found: after §20 each modifier was still a type around the view's (`Styled<Styled<Stack<…>>>`):
+  806 copies of `Styled::build`, 264 of `Switch::build` and 233 of `Stack::build`, 131k of the
+  crate's 1.91M lines
+change: `Styled` holds the view boxed, once, and a list of its modifiers; `switch` erases its key
+  and view, its work compiled once per type of key. Breaking: `Styled` and `Switch` take no type
+  arguments, and `ViewExt`'s methods want a view that borrows nothing (`'static`)
+result: 1.91 → 1.72M lines; the last step 154.9 → 147.8 s; the program 23.69 → 23.20 MB
+runtime: the window's bench −0.5% on an E-core (95%: −0.6 to +0.1), −0.1% on a P-core (−0.7 to
+  +0.5), 0.6% less memory; `heavy --bench` the same; pictures of the gallery, the demo and the
+  list the same to the pixel
+left: `Signal::with` and `update`, copied per closure: their shared part is a call already, and
+  erasing the rest would put a call through a pointer into every read
