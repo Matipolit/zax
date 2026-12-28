@@ -13,6 +13,7 @@
 //! whole, and not entered. Scrolling changes a scroll area's offset and damages its viewport;
 //! nothing is placed again. A setter that changes nothing damages nothing.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -180,7 +181,8 @@ fn ensure_block(text: &mut TextSystem, t: &mut TextNode, scale: f32) {
         return;
     }
     let band = t.want_ghosts.take().filter(|_| t.painted.is_none());
-    let (mut block, painted) = text.reshape(&t.text, &t.style, &t.spans, scale, Last { block: t.stale.take(), change: t.change.take(), band, lines: t.edit.as_deref().and_then(|e| e.lines.as_ref()) });
+    let (shown, spans) = if t.elide { elide_line(&t.text, &t.spans) } else { (Cow::Borrowed(t.text.as_str()), Cow::Borrowed(t.spans.as_slice())) };
+    let (mut block, painted) = text.reshape(&shown, &t.style, &spans, scale, Last { block: t.stale.take(), change: t.change.take(), band, lines: t.edit.as_deref().and_then(|e| e.lines.as_ref()) });
     if painted.is_some() {
         t.painted = painted;
     }
@@ -1746,7 +1748,7 @@ impl Ui {
             let band = self.placed_of(id).filter(|_| self.node(id).placed).map(|p| self.band_showing(id, &p).with_margin());
             if let Kind::Text(t) = &mut self.node_mut(id).kind {
                 // Known only from the text its last shape was made from, whole.
-                t.change = change.filter(|_| t.block.is_some() && t.elided.is_none()).map(|(old, new_len)| Change::new(old, new_len, &t.spans, &spans));
+                t.change = change.filter(|_| t.block.is_some() && !t.elide).map(|(old, new_len)| Change::new(old, new_len, &t.spans, &spans));
                 t.spans = spans;
                 t.elided = None;
                 // The old shape stays for the new one to keep what it can of; what was on screen
@@ -1792,7 +1794,11 @@ impl Ui {
     pub fn shown_text(&self, id: NodeId) -> Option<String> {
         let Kind::Text(t) = &self.get(id)?.kind else { return None };
         Some(match t.elided {
-            Some((k, _)) => elided_cut(t, k).0,
+            Some((k, _)) => {
+                let (line, spans) = elide_line(&t.text, &t.spans);
+                elided_cut(&line, &spans, t.elide_middle, k).0
+            }
+            None if t.elide => elide_line(&t.text, &t.spans).0.into_owned(),
             None => t.text.clone(),
         })
     }
@@ -2509,6 +2515,7 @@ impl Ui {
                 let content = (n.size.0 - left - right).max(0.0) * ui.scale;
                 if t.elide {
                     assert_eq!(block.broken_at, None, "{id:?}, elided, is one line");
+                    assert_eq!(block.paras.len(), 1, "{id:?}, elided, is one paragraph");
                     // At its narrowest the ellipsis alone may be wider than its box.
                     assert!(block.size.0 <= content + 0.5 || t.elided.is_none_or(|(kept, _)| kept == 0), "{id:?} is cut to its box");
                 } else {
@@ -3415,6 +3422,36 @@ fn block_natural(block: &TextBlock) -> f32 {
     if block.broken_at.is_none() { block.size.0 } else { 0.0 }
 }
 
+/// The single line an elided text is shaped from: line breaks (`\r\n`, `\n`, `\r`, line/paragraph
+/// separators) flattened to a space, and its spans moved to match. Borrowed as-is when there are
+/// none.
+fn elide_line<'a>(text: &'a str, spans: &'a [(std::ops::Range<usize>, SpanStyle)]) -> (Cow<'a, str>, Cow<'a, [(std::ops::Range<usize>, SpanStyle)]>) {
+    if !text.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return (Cow::Borrowed(text), Cow::Borrowed(spans));
+    }
+    let mut out = String::with_capacity(text.len());
+    // Where each byte position of `text` (`0..=text.len()`) lands in `out`.
+    let mut map = Vec::with_capacity(text.len() + 1);
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        let len = ch.len_utf8();
+        let at = out.len();
+        map.resize(i + len, at);
+        if ch == '\r' && chars.peek().is_some_and(|&(_, next)| next == '\n') {
+            chars.next();
+            map.push(at);
+            out.push(' ');
+        } else if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    map.push(out.len());
+    let spans: Vec<_> = spans.iter().map(|(r, s)| (map[r.start]..map[r.end], s.clone())).filter(|(r, _)| !r.is_empty()).collect();
+    (Cow::Owned(out), Cow::Owned(spans))
+}
+
 /// Cuts an elided text's shape to what fits `max` (physical pixels) with an ellipsis, or gives
 /// it back its whole text when that fits: the most characters that fit, by bisection (a few
 /// shapes, and only when its width or text changes). At its end, it keeps a prefix; in the
@@ -3430,9 +3467,10 @@ fn elide(text: &mut TextSystem, t: &mut TextNode, max: f32, scale: f32) {
     if t.elided.is_some_and(|(_, at)| at == max) {
         return;
     }
-    let n = t.text.chars().count();
+    let (line, spans) = elide_line(&t.text, &t.spans);
+    let n = line.chars().count();
     let shaped = |text: &mut TextSystem, k: usize| {
-        let (cut, spans) = elided_cut(t, k);
+        let (cut, spans) = elided_cut(&line, &spans, t.elide_middle, k);
         let mut block = text.shape(&cut, &t.style, &spans, scale);
         let w = TextSystem::size_at(&mut block, None).0;
         (block, w)
@@ -3449,23 +3487,23 @@ fn elide(text: &mut TextSystem, t: &mut TextNode, max: f32, scale: f32) {
 /// What an elided text shows keeping `k` of its characters, and its spans: a prefix and the
 /// ellipsis, or (`elide_middle`) a start, the ellipsis and an end. The spans within what is kept,
 /// the end's moved to where it now is; the ellipsis takes the style of the span before it.
-fn elided_cut(t: &TextNode, k: usize) -> (String, Vec<(std::ops::Range<usize>, SpanStyle)>) {
-    let n = t.text.chars().count();
-    let byte = |k: usize| t.text.char_indices().nth(k).map_or(t.text.len(), |(i, _)| i);
-    let (pre, suf) = if t.elide_middle { middle_split(k, file_name_chars(&t.text)) } else { (k, 0) };
-    let head = t.text[..byte(pre)].trim_end();
-    let tail = if suf == 0 { "" } else { t.text[byte(n - suf)..].trim_start() };
-    let tail_start = t.text.len() - tail.len();
+fn elided_cut(text: &str, spans: &[(std::ops::Range<usize>, SpanStyle)], middle: bool, k: usize) -> (String, Vec<(std::ops::Range<usize>, SpanStyle)>) {
+    let n = text.chars().count();
+    let byte = |k: usize| text.char_indices().nth(k).map_or(text.len(), |(i, _)| i);
+    let (pre, suf) = if middle { middle_split(k, file_name_chars(text)) } else { (k, 0) };
+    let head = text[..byte(pre)].trim_end();
+    let tail = if suf == 0 { "" } else { text[byte(n - suf)..].trim_start() };
+    let tail_start = text.len() - tail.len();
     let cut = format!("{head}{ELLIPSIS}{tail}");
     let (end, shift) = (head.len(), head.len() + ELLIPSIS.len());
-    let mut spans: Vec<_> = t.spans.iter().filter(|(r, _)| r.start < end).map(|(r, s)| (r.start..r.end.min(end), s.clone())).collect();
-    if let Some(last) = spans.last_mut() {
+    let mut kept: Vec<_> = spans.iter().filter(|(r, _)| r.start < end).map(|(r, s)| (r.start..r.end.min(end), s.clone())).collect();
+    if let Some(last) = kept.last_mut() {
         last.0.end = shift;
     }
     if !tail.is_empty() {
-        spans.extend(t.spans.iter().filter(|(r, _)| r.end > tail_start).map(|(r, s)| (r.start.max(tail_start) - tail_start + shift..r.end - tail_start + shift, s.clone())));
+        kept.extend(spans.iter().filter(|(r, _)| r.end > tail_start).map(|(r, s)| (r.start.max(tail_start) - tail_start + shift..r.end - tail_start + shift, s.clone())));
     }
-    (cut, spans)
+    (cut, kept)
 }
 
 /// How many characters a path's file name is: those after its last `/`; none without one.

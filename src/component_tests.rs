@@ -2981,6 +2981,39 @@ fn a_path_elided_in_the_middle_keeps_its_file_name() {
 }
 
 #[test]
+fn a_multiline_elided_text_stays_on_one_line_across_widths() {
+    let raw = "first line\r\nsecond line\nthird line with more words";
+    let width = crate::reactive::signal(140.0f32);
+    let mut d = Driver::new(1.0, (600, 200), Theme::default(), move |_| {
+        column((
+            rich(vec![span("first line\r\n").weight(600), span("second line\nthird line with more words")]).elide_middle().width(width),
+            text("below"),
+        ))
+        .padding(20.0)
+        .align_start()
+    });
+    d.update();
+    let line = Theme::default().type_scale.body.line;
+    let id = d.ui.borrow().find_text(raw).unwrap();
+    let below = d.ui.borrow().find_text("below").unwrap();
+    for w in [140.0, 520.0, 140.0] {
+        width.set(w);
+        d.update();
+        let ui = d.ui.borrow();
+        let b = ui.bounds(id);
+        let under = ui.bounds(below);
+        assert_eq!(b.h, line, "one line at width {w}: {b:?}");
+        assert!(under.y >= b.y + b.h - 0.5, "nothing below overlapped at width {w}: {b:?} {under:?}");
+        let shown = ui.shown_text(id).unwrap();
+        assert!(!shown.contains('\n') && !shown.contains('\r'), "no breaks in {shown:?}");
+        let glyphs = ui.text_glyphs(id);
+        let right = glyphs.iter().map(|g| g.rect[2]).fold(0.0f32, f32::max);
+        let bottom = glyphs.iter().map(|g| g.rect[3]).fold(0.0f32, f32::max);
+        assert!(right <= b.w + 0.5 && bottom <= b.h + 0.5, "glyphs stay in box at width {w}: ({right}, {bottom}) vs {b:?}");
+    }
+}
+
+#[test]
 fn a_wrapping_row_flows_onto_more_lines() {
     let d = button_driver(|_| crate::AnyView::new(crate::row((text("first chip"), text("second chip"), text("third chip"))).gap(8.0).wrap().width(180.0)));
     let ui = d.ui.borrow();
